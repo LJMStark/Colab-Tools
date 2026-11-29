@@ -3,7 +3,11 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [0.3.26] - 2026-11-29
+## [0.3.27] - 2026-11-29
+
+- Intel Mac 的首次设置可一键安装 Google 官方 Colab 工具。应用使用独立的 Python 环境，并从 conda-forge 获取适用于 Intel 的加密组件。已有可用的 Google Colab 工具时直接复用。
+
+## [0.3.26] - 2026-11-29（构建验证，安装包随 v0.3.27 发布）
 
 - Intel Mac 用户可以直接下载安装包。macOS 14 及以上的 Intel Mac 请选择 `macOS-x86_64.zip`，Apple 芯片 Mac 请选择 `macOS-arm64.zip`。
 - 源码打包默认使用本机架构。GitHub CI 在两种 Mac 上分别运行测试，并从 ZIP 解压启动应用、检查主窗口。

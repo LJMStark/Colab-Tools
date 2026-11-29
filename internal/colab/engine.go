@@ -1960,6 +1960,13 @@ func (e *Engine) ResolveColabURL(ctx context.Context, profile core.AccountProfil
 }
 
 func (e *Engine) ResolveColabPythonPath(ctx context.Context) string {
+	// pip can use a shell launcher for long paths or home directories with spaces.
+	// The managed Intel CLI and its Python interpreter share one environment.
+	if cli := e.Runner.LookPath("colab"); cli == filepath.Join(runner.IntelCLIBinDir(), "colab") {
+		if realCLI, err := filepath.EvalSymlinks(cli); err == nil {
+			return filepath.Join(filepath.Dir(realCLI), "python")
+		}
+	}
 	r := e.Runner.RunShell(ctx, `head -n 1 "$(command -v colab)" | sed 's/^#!//'`, runner.RunOptions{Timeout: 6 * time.Second})
 	p := strings.TrimSpace(r.Stdout)
 	if r.ExitCode != 0 || p == "" {

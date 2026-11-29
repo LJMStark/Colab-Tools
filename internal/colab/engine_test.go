@@ -13,9 +13,29 @@ import (
 
 	"github.com/LJMStark/Colab-Tools/internal/colab"
 	"github.com/LJMStark/Colab-Tools/internal/core"
+	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/LJMStark/Colab-Tools/internal/runner"
 	"github.com/LJMStark/Colab-Tools/internal/vault"
 )
+
+func TestInstalledIntelCLI(t *testing.T) {
+	if os.Getenv("COLAB_TOOLS_TEST_INTEL_CLI") != "1" {
+		t.Skip("requires the packaged Intel setup")
+	}
+	r := runner.NewOSRunner()
+	report := doctor.Inspect(t.Context(), r)
+	if report.RecommendedMethod != doctor.MethodIntelMac || !report.ColabInstalled || report.ColabPath != filepath.Join(runner.IntelCLIBinDir(), "colab") {
+		t.Fatalf("Intel setup was not detected: %+v", report)
+	}
+	ticket, err := colab.NewEngine(r, nil).BeginOfficialOAuthFlow(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(ticket.AuthURL, "https://accounts.google.com/") {
+		t.Fatal("expected a Google authorization URL")
+	}
+	t.Logf("Detected Colab %s and initialized Google sign-in", report.ColabVersion)
+}
 
 type mockRunner struct {
 	mu          sync.Mutex

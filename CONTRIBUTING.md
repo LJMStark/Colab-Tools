@@ -5,7 +5,7 @@ Thank you for your interest in improving **Colab Tools**!
 ## Development Setup
 
 - macOS 14.0+ with Go (`GOTOOLCHAIN=auto` manages Go 1.27+ automatically; `CGO_ENABLED=0`)
-- Official `google-colab-cli` (`0.8.x`): `uv tool install google-colab-cli`
+- The first-launch wizard installs the official `google-colab-cli`. On an Intel Mac it uses a private conda-forge Python environment for current Intel cryptography binaries and installs the Google CLI from PyPI.
 
 ```bash
 git clone https://github.com/LJMStark/Colab-Tools.git

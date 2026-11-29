@@ -91,7 +91,7 @@ func (s *Service) InstallColabCLIAutomatically() {
 	s.notifyUI()
 
 	go func() {
-		res := doctor.InstallColabCLI(ctx, s.OSRunner, method, 240*time.Second, func(line string) {
+		res := doctor.InstallColabCLI(ctx, s.OSRunner, method, 0, func(line string) {
 			s.mu.Lock()
 			if s.cliInstallToken != token {
 				s.mu.Unlock()

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.3.26)"
+        description: "Release tag to publish (e.g. v0.3.27)"
         required: true
         type: string
 
@@ -28,7 +28,7 @@ jobs:
 
       - name: Lint scripts, vet and run race-checked tests
         run: |
-          for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh docs/examples/*.sh; do
+          for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh resources/darwin-amd64/*.sh docs/examples/*.sh; do
             bash -n "$f" || exit 1
           done
           go vet ./...

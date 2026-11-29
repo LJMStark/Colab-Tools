@@ -81,16 +81,16 @@
 
 ### 准备条件
 - **macOS 14 或更高版本**，支持 Apple 芯片和 Intel 处理器的 Mac。
-- **官方 Google Colab CLI**（`uv tool install google-colab-cli`，**第一次打开 Colab Tools 会自动检查并带你一键装好**，不用提前折腾）
+- 首次打开会检查**官方 Google Colab 工具**，缺少时可以一键安装。Intel 版会给应用单独安装所需的 Python 环境。
 
 ### 方式一：直接下载安装包（推荐）
 
 点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
 
-| 「关于本机」显示的内容 | v0.3.26 安装包 |
+| 「关于本机」显示的内容 | v0.3.27 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.27/Colab-Tools-v0.3.27-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.27/Colab-Tools-v0.3.27-macOS-x86_64.zip) |
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点顶部中央的 **电源大标志（已关机 · 点击开机）** 就行。

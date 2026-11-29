@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/LJMStark/Colab-Tools/internal/core"
+	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -120,8 +121,10 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 		}
 		m.doctorRow(c, pal, "官方 google-colab-cli", vs.CLIInstalled, cliDetail)
 
-		pkgOK := env.UVPath != "" || env.PipxPath != "" || env.BrewPath != ""
-		m.doctorRow(c, pal, "包管理环境（uv / pipx / Homebrew）", pkgOK, env.PackageManagerSummary())
+		if env.RecommendedMethod != doctor.MethodIntelMac {
+			pkgOK := env.UVPath != "" || env.PipxPath != "" || env.BrewPath != ""
+			m.doctorRow(c, pal, "包管理环境（uv / pipx / Homebrew）", pkgOK, env.PackageManagerSummary())
+		}
 
 		accDetail := "尚未绑定账号（下一步可一键通过 Google 官方授权登录）"
 		if len(accounts) > 0 {

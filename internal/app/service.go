@@ -23,7 +23,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.26"
+const AppVersion = "0.3.27"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 

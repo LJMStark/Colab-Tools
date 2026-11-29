@@ -81,16 +81,16 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 ### Prerequisites
 - **macOS 14 or later** on an Apple silicon or Intel Mac.
-- **Official Google Colab CLI** (`uv tool install google-colab-cli`, **checked & installable right inside the first-launch wizard**)
+- The first-launch wizard checks for the **official Google Colab CLI** and installs it if needed. On Intel Macs it sets up a private Python environment for the app.
 
 ### Option 1: Download Prebuilt App (Recommended)
 
 Open **Apple menu → About This Mac** to choose your download.
 
-| What you see | v0.3.26 download |
+| What you see | v0.3.27 download |
 | --- | --- |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.27/Colab-Tools-v0.3.27-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.27/Colab-Tools-v0.3.27-macOS-x86_64.zip) |
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it.
 2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-center **Power button** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).

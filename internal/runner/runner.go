@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,6 +45,24 @@ func NewOSRunner() *OSRunner {
 	return &OSRunner{}
 }
 
+func IntelCLIBinDir() string {
+	dataDir := os.Getenv("XDG_DATA_HOME")
+	if !filepath.IsAbs(dataDir) {
+		home, _ := os.UserHomeDir()
+		dataDir = filepath.Join(home, ".local", "share")
+	}
+	return filepath.Join(dataDir, "colab-tools", "intel-cli", "bin")
+}
+
+func userToolDirs() []string {
+	home, _ := os.UserHomeDir()
+	dirs := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+		return append([]string{IntelCLIBinDir()}, dirs...)
+	}
+	return dirs
+}
+
 // BaseEnvironment builds a sanitized environment for `colab` CLI calls:
 // - Prepends standard user tool paths (~/.local/bin, /opt/homebrew/bin, /usr/local/bin)
 // - Removes all_proxy / ALL_PROXY (prevents urllib3/requests socks5 stalls)
@@ -59,16 +78,7 @@ func BaseEnvironment(extra map[string]string) []string {
 	delete(envMap, "ALL_PROXY")
 	envMap["COLAB_CLI_ASSIGN_RETRIES"] = "0"
 
-	home, _ := os.UserHomeDir()
-	extras := []string{
-		filepath.Join(home, ".local", "bin"),
-		"/opt/homebrew/bin",
-		"/usr/local/bin",
-		"/usr/bin",
-		"/bin",
-		"/usr/sbin",
-		"/sbin",
-	}
+	extras := append(userToolDirs(), "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 	cur := envMap["PATH"]
 	seen := make(map[string]bool)
 	var merged []string
@@ -100,13 +110,7 @@ func StripCR(s string) string {
 }
 
 func (r *OSRunner) LookPath(name string) string {
-	home, _ := os.UserHomeDir()
-	dirs := []string{
-		filepath.Join(home, ".local", "bin"),
-		"/opt/homebrew/bin",
-		"/usr/local/bin",
-	}
-	for _, d := range dirs {
+	for _, d := range userToolDirs() {
 		cand := filepath.Join(d, name)
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
 			return cand

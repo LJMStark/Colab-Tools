@@ -3,7 +3,10 @@ package doctor
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -13,6 +16,7 @@ import (
 type InstallMethod string
 
 const (
+	MethodIntelMac         InstallMethod = "intel_mac"
 	MethodUVTool           InstallMethod = "uv_tool"
 	MethodPipx             InstallMethod = "pipx"
 	MethodHomebrewThenUV   InstallMethod = "brew_uv"
@@ -21,6 +25,8 @@ const (
 
 func (m InstallMethod) DisplayTitle() string {
 	switch m {
+	case MethodIntelMac:
+		return "为 Intel Mac 安装独立的 Google Colab 运行环境"
 	case MethodUVTool:
 		return "使用本机 uv 安装（最快推荐）"
 	case MethodPipx:
@@ -36,6 +42,8 @@ func (m InstallMethod) DisplayTitle() string {
 
 func (m InstallMethod) ShortButtonTitle() string {
 	switch m {
+	case MethodIntelMac:
+		return "安装 Google Colab 工具"
 	case MethodUVTool:
 		return "一键安装 google-colab-cli"
 	case MethodPipx:
@@ -54,7 +62,18 @@ func (m InstallMethod) RequiresRemoteScriptConsent() bool {
 }
 
 func (m InstallMethod) ManualShellCommand() string {
+	return m.shellCommand("uv tool install google-colab-cli")
+}
+
+func (m InstallMethod) shellCommand(fallback string) string {
 	switch m {
+	case MethodIntelMac:
+		exe, _ := os.Executable()
+		script := filepath.Join("resources", "darwin-amd64", "install-intel-cli.sh")
+		if dir := filepath.Dir(exe); filepath.Base(dir) == "MacOS" {
+			script = filepath.Join(filepath.Dir(dir), "Resources", "install-intel-cli.sh")
+		}
+		return "/bin/bash " + runner.ShellEscapePOSIX(script)
 	case MethodUVTool:
 		return "uv tool install --upgrade google-colab-cli"
 	case MethodPipx:
@@ -64,7 +83,7 @@ func (m InstallMethod) ManualShellCommand() string {
 	case MethodOfficialUVScript:
 		return `curl -LsSf https://astral.sh/uv/install.sh | sh && "$HOME/.local/bin/uv" tool install --upgrade google-colab-cli`
 	default:
-		return "uv tool install google-colab-cli"
+		return fallback
 	}
 }
 
@@ -82,6 +101,9 @@ type Report struct {
 }
 
 func (r Report) PackageManagerSummary() string {
+	if r.RecommendedMethod == MethodIntelMac {
+		return "Intel Mac 使用随应用提供的安装程序"
+	}
 	if r.UVPath != "" {
 		return "已检测到 uv"
 	}
@@ -144,6 +166,10 @@ func Inspect(ctx context.Context, r *runner.OSRunner) Report {
 	py3Path := r.LookPath("python3")
 
 	healthy, version, broken := probeColabHealth(ctx, r, colabPath)
+	method := ChooseInstallMethod(uvPath, pipxPath, brewPath)
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+		method = MethodIntelMac
+	}
 	return Report{
 		ColabInstalled:    healthy,
 		ColabPath:         colabPath,
@@ -153,7 +179,7 @@ func Inspect(ctx context.Context, r *runner.OSRunner) Report {
 		PipxPath:          pipxPath,
 		BrewPath:          brewPath,
 		Python3Path:       py3Path,
-		RecommendedMethod: ChooseInstallMethod(uvPath, pipxPath, brewPath),
+		RecommendedMethod: method,
 		CheckedAt:         time.Now(),
 	}
 }
@@ -205,21 +231,12 @@ func InstallColabCLI(
 	}
 	if timeout <= 0 {
 		timeout = 240 * time.Second
+		if method == MethodIntelMac {
+			timeout = 12 * time.Minute
+		}
 	}
 
-	var shellCmd string
-	switch method {
-	case MethodUVTool:
-		shellCmd = "uv tool install --upgrade google-colab-cli"
-	case MethodPipx:
-		shellCmd = "pipx install --force google-colab-cli"
-	case MethodHomebrewThenUV:
-		shellCmd = "brew install uv && uv tool install --upgrade google-colab-cli"
-	case MethodOfficialUVScript:
-		shellCmd = `curl -LsSf https://astral.sh/uv/install.sh | sh && "$HOME/.local/bin/uv" tool install --upgrade google-colab-cli`
-	default:
-		shellCmd = "uv tool install --upgrade google-colab-cli"
-	}
+	shellCmd := method.shellCommand("uv tool install --upgrade google-colab-cli")
 
 	if onLine != nil {
 		onLine("$ " + shellCmd)

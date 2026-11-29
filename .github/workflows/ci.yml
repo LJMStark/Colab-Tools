@@ -29,7 +29,7 @@ jobs:
       - name: Lint shell scripts & embedded Python
         run: |
           cmp -s scripts/templates/llm-proxy.sh scripts/remote/start_server.sh
-          for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh docs/examples/*.sh; do
+          for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh resources/darwin-amd64/*.sh docs/examples/*.sh; do
             bash -n "$f" || exit 1
           done
           python3 - <<'PY'
@@ -62,3 +62,12 @@ jobs:
           app="$RUNNER_TEMP/colab-smoke/Colab Tools.app"
           codesign --verify --deep --strict "$app"
           swift scripts/smoke-macos.swift "$app"
+
+      - name: Verify first-time Colab setup on Intel
+        if: runner.arch == 'X64'
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/Intel CLI data
+          COLAB_TOOLS_TEST_INTEL_CLI: '1'
+        run: |
+          /bin/bash "$RUNNER_TEMP/colab-smoke/Colab Tools.app/Contents/Resources/install-intel-cli.sh"
+          go test -count=1 -run '^TestInstalledIntelCLI$' ./internal/colab
