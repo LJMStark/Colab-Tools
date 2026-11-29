@@ -8,7 +8,11 @@ on:
 
 jobs:
   macos:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     env:
       GOTOOLCHAIN: auto
     steps:
@@ -51,4 +55,10 @@ jobs:
         run: |
           chmod +x scripts/package.sh
           ./scripts/package.sh --mac --zip
-          ls -lh build/Colab-Tools-*.zip
+
+      - name: Launch the archived app on the native runner
+        run: |
+          ditto -x -k build/Colab-Tools-*-macOS-"$(uname -m)".zip "$RUNNER_TEMP/colab-smoke"
+          app="$RUNNER_TEMP/colab-smoke/Colab Tools.app"
+          codesign --verify --deep --strict "$app"
+          swift scripts/smoke-macos.swift "$app"

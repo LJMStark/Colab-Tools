@@ -15,6 +15,8 @@ chmod +x scripts/package.sh
 ./scripts/package.sh --mac --zip
 ```
 
+The script builds for the current Mac by default. To package for another Mac, use `--arch=arm64` for Apple silicon or `--arch=x86_64` for Intel. Each ZIP contains one architecture.
+
 ## Coding Guidelines
 
 1. **Official CLI Only**: Never add private/undocumented Colab web endpoints, cookie scrapers, or fake kernel keepalive loops.

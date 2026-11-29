@@ -3,6 +3,11 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.26] - 2026-11-29
+
+- Intel Mac 用户可以直接下载安装包。macOS 14 及以上的 Intel Mac 请选择 `macOS-x86_64.zip`，Apple 芯片 Mac 请选择 `macOS-arm64.zip`。
+- 源码打包默认使用本机架构。GitHub CI 在两种 Mac 上分别运行测试，并从 ZIP 解压启动应用、检查主窗口。
+
 ## [0.3.25] - 2026-11-29
 
 ### Added & Improved

@@ -12,7 +12,7 @@ No manual scripts or terminal juggling · Pick **H3 Original** or **H3 Flash** (
 
 [![CI](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LJMStark/Colab-Tools?color=f59e0b&logo=github)](https://github.com/LJMStark/Colab-Tools/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-arm64-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
+[![macOS on Apple silicon and Intel](https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.27%20%2B%20MyGo-00ADD8?logo=go&logoColor=white)](https://github.com/egoist/mygo)
 [![Colab CLI](https://img.shields.io/badge/google--colab--cli-0.8.x-4285F4)](https://github.com/googlecolab/google-colab-cli)
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
@@ -64,7 +64,7 @@ Renting A100 / G4 / H100 GPUs through Google Colab is great value for running vi
 3. **Symlinking 20GB+ weights straight from Google Drive FUSE causes stalls and disconnects**
    - **How Colab Tools helps**: When Google Drive is enabled, Colab Tools sequentially copies active H3 base weights onto the VM's fast local NVMe SSD (`rsync -ahW`) with zero double-copy HF downloads, mounts your custom `ColabTools/models/` subfolders zero-copy via `extra_model_paths.yaml`, seeds workflows on boot and backs up changes incrementally to `ColabTools/workflows/` (`flock`-guarded, plus pre-shutdown flush), pre-installs **ComfyUI-Manager v4** + **Workflow Models Downloader** for in-canvas missing model/node downloads, and **writes every finished video clip straight to Drive `outputs/`**. You can also turn Drive off for quick cloud-only trials.
 4. **Colab tabs drop connections and native port proxy breaks ComfyUI WebSockets**
-   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel (`127.0.0.1:8188`)** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. Built in pure Go with GPU-rendered UI (`~9 MB` zipped, zero Electron), fast and lightweight on **macOS**.
+   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel (`127.0.0.1:8188`)** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), fast and lightweight on **macOS**.
 
 ---
 
@@ -79,14 +79,20 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 ## Download & Install
 
-> **Platform focus:** Colab Tools targets **macOS** (`arm64` Apple Silicon prebuilt; Intel Mac builds from source).
-
 ### Prerequisites
-- **macOS 14.0+** (`arm64` Apple Silicon prebuilt; Intel Mac builds from source)
+- **macOS 14 or later** on an Apple silicon or Intel Mac.
 - **Official Google Colab CLI** (`uv tool install google-colab-cli`, **checked & installable right inside the first-launch wizard**)
 
 ### Option 1: Download Prebuilt App (Recommended)
-1. Download the latest macOS archive (`Colab-Tools-v0.3.25-macOS-arm64.zip`) from [GitHub Releases](https://github.com/LJMStark/Colab-Tools/releases/latest), unzip it, and drag **`Colab Tools.app`** to `/Applications`.
+
+Open **Apple menu → About This Mac** to choose your download.
+
+| What you see | v0.3.26 download |
+| --- | --- |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-x86_64.zip) |
+
+1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it.
 2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-center **Power button** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
 
 > **Signature note:** Community builds are self-signed. On first launch, right-click → **Open** (or run `xattr -cr "/Applications/Colab Tools.app"`).

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.3.24)"
+        description: "Release tag to publish (e.g. v0.3.26)"
         required: true
         type: string
 
@@ -34,14 +34,21 @@ jobs:
           go vet ./...
           go test -race ./...
 
-      - name: Build macOS release archive
+      - name: Build both macOS release archives
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          chmod +x scripts/package.sh
-          ./scripts/package.sh --mac --zip
+          version="$(plutil -extract version raw mygo.json)"
+          test "$RELEASE_TAG" = "v$version"
+          ./scripts/package.sh --mac --arch=arm64 --zip
+          ./scripts/package.sh --mac --arch=x86_64 --zip
 
-      - name: Upload macOS zip to GitHub Release
+      - name: Publish both macOS ZIPs together
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
           generate_release_notes: true
-          files: build/Colab-Tools-*-macOS-arm64.zip
+          fail_on_unmatched_files: true
+          files: |
+            build/Colab-Tools-${{ inputs.tag }}-macOS-arm64.zip
+            build/Colab-Tools-${{ inputs.tag }}-macOS-x86_64.zip

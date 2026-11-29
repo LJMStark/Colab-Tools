@@ -12,7 +12,7 @@
 
 [![CI](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LJMStark/Colab-Tools?color=f59e0b&logo=github)](https://github.com/LJMStark/Colab-Tools/releases/latest)
-[![Platform](https://img.shields.io/badge/macOS-arm64-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
+[![支持 Apple 芯片和 Intel Mac](https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.27%20%2B%20MyGo-00ADD8?logo=go&logoColor=white)](https://github.com/egoist/mygo)
 [![Colab CLI](https://img.shields.io/badge/google--colab--cli-0.8.x-4285F4)](https://github.com/googlecolab/google-colab-cli)
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
@@ -64,7 +64,7 @@
 3. **直接拿软链接挂 Google Drive 读几十 GB 大模型，慢到卡死还动不动掉盘**
    - **Colab Tools 怎么帮**：聪明分工——有 Google Drive 时，开机先把 H3 底座与主权重按需顺序拷到云端本地高速盘（并消除 HF 下载双倍占盘），你放进 `ColabTools/models/` 里的其他模型通过 `extra_model_paths.yaml` 零拷贝直挂立即可见；工作流开机从 `ColabTools/workflows/` 拷入本地高速盘，运行期加锁单向增量备份回 Drive 并在关机前冲刷落盘，同时预装官方 **ComfyUI-Manager v4** 与画布内服务端补模插件，**每生成完一条视频立刻自动写进 Drive 的 `outputs` 文件夹**。不想绑 Drive 也能直接纯云端试跑。
 4. **Colab 网页一关就断连，原生代理开 ComfyUI 动不动黑屏**
-   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道（`127.0.0.1:8188`）**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。纯 Go 零依赖打包（zip 仅约 9 MB，无 Electron），在 **macOS** 上轻量顺滑。
+   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道（`127.0.0.1:8188`）**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。纯 Go 零依赖打包（每个 ZIP 约 10 MB，无 Electron），在 **macOS** 上轻量顺滑。
 
 ---
 
@@ -79,14 +79,20 @@
 
 ## 下载与使用
 
-> **平台说明**：Colab Tools 专注 **macOS** 桌面体验（提供 Apple Silicon 预编译包，Intel Mac 可从源码编译）。
-
 ### 准备条件
-- **系统支持**：macOS 14.0+（提供 Apple Silicon 预编译包，Intel Mac 可从源码编译）
+- **macOS 14 或更高版本**，支持 Apple 芯片和 Intel 处理器的 Mac。
 - **官方 Google Colab CLI**（`uv tool install google-colab-cli`，**第一次打开 Colab Tools 会自动检查并带你一键装好**，不用提前折腾）
 
 ### 方式一：直接下载安装包（推荐）
-1. 去 [GitHub Releases](https://github.com/LJMStark/Colab-Tools/releases/latest) 下载最新版 **`Colab-Tools-v0.3.25-macOS-arm64.zip`**，解压后把 **`Colab Tools.app`** 拖进「应用程序」打开。
+
+点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
+
+| 「关于本机」显示的内容 | v0.3.26 安装包 |
+| --- | --- |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.26/Colab-Tools-v0.3.26-macOS-x86_64.zip) |
+
+1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点顶部中央的 **电源大标志（已关机 · 点击开机）** 就行。
 
 > **系统弹窗提示**：开源工具使用自签发布。首次打开如遇提示，请右键应用点「打开」（或在终端执行 `xattr -cr "/Applications/Colab Tools.app"`）。
