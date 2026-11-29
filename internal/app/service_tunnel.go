@@ -856,11 +856,10 @@ func (s *Service) DownloadLatestSessionVideo(accountID string) {
 		s.ShowToast("本次开机还没有可下载的新视频")
 		return
 	}
-	s.downloadSessionOutputs(accountID, []core.SessionVideoOutput{rt.SessionOutputs[0]})
+	s.downloadSessionOutputs(accountID, []core.SessionVideoOutput{rt.SessionOutputs[0]}, false)
 }
 
-// DownloadAllTempVideos enumerates ALL unsaved temporary videos on the cloud VM (no 10-item cap)
-// and downloads every single one to ~/Downloads/ColabTools/, reporting exact success/failure counts.
+// DownloadAllTempVideos saves listed files, falling back to session history when the list is unavailable.
 func (s *Service) DownloadAllTempVideos(accountID string) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
@@ -871,10 +870,12 @@ func (s *Service) DownloadAllTempVideos(accountID string) {
 		s.ShowToast("云端机器已停机，无法从临时盘下载")
 		return
 	}
-	var targets []core.SessionVideoOutput
-	if listed, err := s.Engine.ListRemoteTempVideos(context.Background(), acc); err == nil && len(listed) > 0 {
-		targets = listed
-	} else {
+	targets, listErr := s.Engine.ListRemoteTempVideos(context.Background(), acc)
+	if len(targets) == 0 {
+		if listErr == nil {
+			s.ShowToast("临时盘未发现成片")
+			return
+		}
 		for _, out := range rt.SessionOutputs {
 			if !out.SavedToDrive {
 				targets = append(targets, out)
@@ -885,14 +886,14 @@ func (s *Service) DownloadAllTempVideos(accountID string) {
 		}
 	}
 	if len(targets) == 0 {
-		s.ShowToast("未检测到可直下的成片列表，正在为你打开 ComfyUI 手动保存")
+		s.ShowToast("暂时无法确认临时盘有哪些成片，正在打开 ComfyUI，请在关机前手动核对并保存")
 		go s.OpenComfyUI(accountID)
 		return
 	}
-	s.downloadSessionOutputs(accountID, targets)
+	s.downloadSessionOutputs(accountID, targets, listErr != nil)
 }
 
-func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionVideoOutput) {
+func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionVideoOutput, incompleteInventory bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok || len(items) == 0 {
 		return
@@ -935,14 +936,14 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 	var savedPaths []string
 	var failedNames []string
 	var lastErr error
-	totalRequested := 0
 
 	for _, item := range items {
 		safeName := sanitizeLocalOutputFilename(item.Filename)
 		if safeName == "" {
+			failedNames = append(failedNames, "无法识别文件名的成片")
+			lastErr = errors.New("无法识别成片文件名")
 			continue
 		}
-		totalRequested++
 		downloaded := false
 		var publishedPath string
 
@@ -1035,20 +1036,26 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 		}
 	}
 
+	inventoryWarning := ""
+	if incompleteInventory {
+		inventoryWarning = "；暂无法确认临时盘其余成片，请在关机前重试"
+	}
 	if len(savedPaths) == 0 {
 		errMsg := "下载失败"
 		if lastErr != nil {
 			errMsg = lastErr.Error()
 		}
-		s.ShowToast("下载成片失败：" + errMsg)
+		s.ShowToast("下载成片失败：" + errMsg + inventoryWarning)
 		return
 	}
 	if len(failedNames) > 0 {
-		s.ShowToast(fmt.Sprintf("仅成功保存 %d/%d 条，以下未保存：%s（暂勿关机）", len(savedPaths), totalRequested, strings.Join(failedNames, "、")))
+		s.ShowToast(fmt.Sprintf("仅成功保存 %d/%d 条，以下未保存：%s（暂勿关机）", len(savedPaths), len(items), strings.Join(failedNames, "、")) + inventoryWarning)
+	} else if incompleteInventory {
+		s.ShowToast(fmt.Sprintf("已保存 %d 条", len(savedPaths)) + inventoryWarning)
 	} else if len(savedPaths) == 1 {
 		s.ShowToast("已下回本机：" + filepath.Base(savedPaths[0]))
 	} else {
-		s.ShowToast(fmt.Sprintf("已全部下回本机（%d/%d 条，位于 ~/Downloads/ColabTools）", len(savedPaths), totalRequested))
+		s.ShowToast(fmt.Sprintf("已全部下回本机（%d/%d 条，位于 ~/Downloads/ColabTools）", len(savedPaths), len(items)))
 	}
 	if s.revealFileFn != nil {
 		s.revealFileFn(savedPaths[0])

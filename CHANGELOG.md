@@ -3,6 +3,10 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.28] - 2026-11-29
+
+- 修复「一键下回本机」在临时盘清单读取失败时误报「已全部下回本机」的问题。现在会显示实际保存条数，提醒在关机前重试。只有完整扫描确认空盘时，才会提示「临时盘未发现成片」。
+
 ## [0.3.27] - 2026-11-29
 
 - Intel Mac 的首次设置可一键安装 Google 官方 Colab 工具。应用使用独立的 Python 环境，并从 conda-forge 获取适用于 Intel 的加密组件。已有可用的 Google Colab 工具时直接复用。

@@ -89,6 +89,44 @@ func (m *mockRunner) recordedCommands() []string {
 	return cp
 }
 
+func TestListRemoteTempVideosReportsPartialScan(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires python3 to run the remote scan locally")
+	}
+	root := t.TempDir()
+	output := filepath.Join(root, "output")
+	if err := os.Mkdir(output, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(output, "known.mp4"), []byte("video"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acc := core.NewDefaultAccountProfile("Media", "media@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	engine := colab.NewEngine(&mockRunner{onShellOpts: func(_ string, opts runner.RunOptions) runner.Result {
+		// Redirect both cloud output directories to the temporary fixture.
+		script := strings.ReplaceAll(opts.Stdin, `"/content/`, fmt.Sprintf(`"%s/`, root))
+		cmd := exec.Command(python, "-")
+		cmd.Stdin = strings.NewReader(script)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("scan failed: %v: %s", err, out)
+		}
+		return runner.Result{Stdout: string(out)}
+	}}, nil)
+	files, err := engine.ListRemoteTempVideos(t.Context(), acc)
+	if err != nil || len(files) != 1 || files[0].Filename != "known.mp4" {
+		t.Fatalf("complete scan: files %v, error %v", files, err)
+	}
+	if err := os.Symlink("absent", filepath.Join(output, "unreadable.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	files, err = engine.ListRemoteTempVideos(t.Context(), acc)
+	if err == nil || len(files) != 1 || files[0].Filename != "known.mp4" {
+		t.Fatalf("partial scan: files %v, error %v", files, err)
+	}
+}
+
 func TestStrictParsersHandleNamedSessionsAndRejectPartialUsage(t *testing.T) {
 	// Partial usage must return false instead of silent zero
 	if _, ok := colab.ParseUsage("Current balance: 120.5 compute units\n"); ok {

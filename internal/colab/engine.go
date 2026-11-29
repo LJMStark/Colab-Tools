@@ -902,19 +902,31 @@ func (e *Engine) DownloadRemoteFile(ctx context.Context, profile core.AccountPro
 	return errors.New(classifySafeDownloadError(r.Stdout, r.Stderr))
 }
 
-// ListRemoteTempVideos enumerates all actual video files stored on ephemeral cloud disk so bulk save never misses files.
+// ListRemoteTempVideos returns the files found on temporary disk. An error means
+// the list may be incomplete, but any returned files can still be downloaded.
 func (e *Engine) ListRemoteTempVideos(ctx context.Context, profile core.AccountProfile) ([]core.SessionVideoOutput, error) {
 	if !core.IsValidSessionName(profile.SessionName) {
 		return nil, errors.New("会话名不合法")
 	}
-	py := `import json, os, pathlib
+	py := `import json, os, pathlib, stat
 video_exts = (".mp4", ".webm", ".mov", ".mkv", ".gif")
 found = []
+complete = True
+def scan_error(_err):
+    global complete
+    complete = False
 for root_s in ("/content/output", "/content/ComfyUI/output"):
     rp = pathlib.Path(root_s)
-    if not rp.is_dir():
+    try:
+        if not stat.S_ISDIR(rp.stat().st_mode):
+            complete = False
+            continue
+    except FileNotFoundError:
         continue
-    for cur_root, dirs, files in os.walk(rp, topdown=True, followlinks=False):
+    except OSError as err:
+        scan_error(err)
+        continue
+    for cur_root, dirs, files in os.walk(rp, topdown=True, onerror=scan_error, followlinks=False):
         dirs[:] = [d for d in dirs if not d.startswith(".")]
         for fn in files:
             if fn.startswith(".") or not fn.lower().endswith(video_exts):
@@ -922,7 +934,8 @@ for root_s in ("/content/output", "/content/ComfyUI/output"):
             fp = pathlib.Path(cur_root) / fn
             try:
                 st = fp.stat()
-            except Exception:
+            except OSError as err:
+                scan_error(err)
                 continue
             if st.st_size <= 0:
                 continue
@@ -939,22 +952,25 @@ for _mt, root_s, sub, fn in found:
         continue
     seen.add(key)
     out.append({"filename": fn, "subfolder": sub, "type": root_s, "savedToDrive": False})
-print("TEMP_LIST_JSON=" + json.dumps(out, ensure_ascii=False))
+print("TEMP_LIST_JSON=" + json.dumps({"files": out, "complete": complete}, ensure_ascii=False))
 `
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 25*time.Second)
-	if r.ExitCode != 0 {
+	if r.ExitCode != 0 || r.TimedOut || r.Canceled {
 		return nil, errors.New("读取云端临时盘文件列表失败")
 	}
 	for _, raw := range strings.Split(runner.StripCR(r.Stdout), "\n") {
 		if !strings.HasPrefix(raw, "TEMP_LIST_JSON=") {
 			continue
 		}
-		var items []core.SessionVideoOutput
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, "TEMP_LIST_JSON=")), &items); err != nil {
+		var listing struct {
+			Files    []core.SessionVideoOutput `json:"files"`
+			Complete bool                      `json:"complete"`
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(raw, "TEMP_LIST_JSON=")), &listing); err != nil {
 			return nil, err
 		}
-		valid := make([]core.SessionVideoOutput, 0, len(items))
-		for _, it := range items {
+		valid := make([]core.SessionVideoOutput, 0, len(listing.Files))
+		for _, it := range listing.Files {
 			fn := strings.TrimSpace(it.Filename)
 			if fn == "" || strings.Contains(fn, "/") || strings.Contains(fn, `\`) || strings.Contains(fn, "..") || strings.HasPrefix(fn, ".") {
 				continue
@@ -974,13 +990,14 @@ print("TEMP_LIST_JSON=" + json.dumps(out, ensure_ascii=False))
 					continue
 				}
 			}
-			it.Filename = fn
-			it.Subfolder = sub
 			valid = append(valid, it)
+		}
+		if !listing.Complete || listing.Files == nil || len(valid) != len(listing.Files) {
+			return valid, errors.New("云端临时盘文件列表不完整")
 		}
 		return valid, nil
 	}
-	return nil, nil
+	return nil, errors.New("未收到云端临时盘文件列表")
 }
 
 // StopRemoteManagedServices cleanly terminates managed ComfyUI / LLM / tunnel processes when switching to bare compute mode.
