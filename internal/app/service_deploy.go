@@ -13,30 +13,15 @@ import (
 
 // Post-Allocation Dispatch, Interactive Drive Mount, Video/LLM Deploy & Logs
 
-func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string, usedFallback, usedStandardRAM bool) {
+func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string, usedFallback, usedStandardRAM bool, requestedOpt core.AcceleratorOption) {
 	estRate := core.EstimatedHourlyCU(hardware)
 	hwTitle := strings.TrimSpace(hardware)
 	if hwTitle == "" {
 		hwTitle = "云端显卡"
 	}
-	downgraded := core.ShouldCrossModelDowngrade(acc, hardware)
-	willAutoDeploy := acc.DeployRecipe.IsVideoComfy() ||
-		acc.EnableLLMModule ||
-		(acc.WorkloadKind != core.WorkloadGeneral && strings.TrimSpace(acc.DriveScriptPath) != "")
-	notifyTitle := fmt.Sprintf("抢到 %s 了！", hwTitle)
-	notifyBody := fmt.Sprintf("%s 已开机就绪（约 %.2f CU/h），可以开始使用", acc.DisplayName, estRate)
-	if willAutoDeploy {
-		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正在自动装好环境，完成后会自动打开", acc.DisplayName, estRate)
-	}
-	if downgraded {
-		notifyTitle = fmt.Sprintf("抢到保底 %s（已自动切轻量 GGUF）", hwTitle)
-		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），已自动切轻量 GGUF 部署，完成后会自动打开", acc.DisplayName, estRate)
-	} else if usedFallback {
-		notifyBody += "（保底显卡）"
-	}
-	s.SendNotification(notifyTitle, notifyBody, true)
 
-	// Always settle transitional PhaseStarting / PhaseQueuing via authoritative server fetch
+	// Always settle transitional PhaseStarting / PhaseQueuing via authoritative server fetch first
+	// so we also collect live measured VRAM (needed to distinguish 80GB vs 40GB A100 before dispatching overrides).
 	if !s.refreshAccount(acc.ID, true) {
 		usage, sessions, err := s.Engine.FetchUsageAndSessions(context.Background(), acc)
 		if err == nil {
@@ -73,6 +58,84 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 		}
 	}
 
+	rtAfter := s.StateFor(acc.ID)
+	hwProbe := strings.TrimSpace(rtAfter.GPUName)
+	if hwProbe == "" {
+		hwProbe = strings.TrimSpace(rtAfter.ActiveHardware)
+	}
+	if hwProbe == "" {
+		hwProbe = hardware
+	}
+	// If A100 VRAM was not yet measured on the first telemetry attempt, retry once before dispatching overrides
+	if strings.Contains(strings.ToUpper(hwProbe), "A100") && rtAfter.VRAMTotalMB == 0 && rtAfter.ActiveEndpoint != "" {
+		s.fetchAndApplyTelemetry(acc, rtAfter.ActiveEndpoint)
+		rtAfter = s.StateFor(acc.ID)
+		if name := strings.TrimSpace(rtAfter.GPUName); name != "" {
+			hwProbe = name
+		}
+	}
+	actualOpt := core.ResolveAllocatedAccelerator(hwProbe, rtAfter.VRAMTotalMB, usedStandardRAM, requestedOpt)
+	// Conservative VRAM guard: when A100 VRAM could not be measured and rules distinguish 40G vs 80G,
+	// prefer AccA100Std so we never blindly launch an 80GB-only payload on an unverified 40GB card.
+	vramProbeFallback40G := false
+	if strings.Contains(strings.ToUpper(hwProbe), "A100") && rtAfter.VRAMTotalMB == 0 && acc.EnableGPUOverrides && actualOpt == core.AccA100High {
+		_, highRule := core.ResolveProfileForAccelerator(acc, core.AccA100High)
+		_, stdRule := core.ResolveProfileForAccelerator(acc, core.AccA100Std)
+		if (highRule != nil && stdRule == nil) || (stdRule != nil && (highRule == nil || highRule.ID != stdRule.ID)) {
+			actualOpt = core.AccA100Std
+			vramProbeFallback40G = true
+		}
+	}
+	deployAcc, matchedRule := core.ResolveProfileForAccelerator(acc, actualOpt)
+
+	downgraded := false
+	if matchedRule == nil && core.ShouldCrossModelDowngrade(acc, hwProbe) {
+		downgraded = true
+		deployAcc.H3Variant = core.H3VariantFlashGGUF
+	} else if matchedRule != nil && acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal && deployAcc.DeployRecipe == core.RecipeH3Video && deployAcc.H3Variant == core.H3VariantFlashGGUF {
+		downgraded = true
+	}
+
+	a100Actual40G := requestedOpt == core.AccA100High && actualOpt == core.AccA100Std && (rtAfter.VRAMTotalMB > 0 || vramProbeFallback40G)
+	matchedRuleID := ""
+	if matchedRule != nil {
+		matchedRuleID = matchedRule.ID
+	}
+
+	willAutoDeploy := deployAcc.DeployRecipe.IsVideoComfy() ||
+		deployAcc.EnableLLMModule ||
+		(deployAcc.WorkloadKind != core.WorkloadGeneral && strings.TrimSpace(deployAcc.DriveScriptPath) != "") ||
+		(matchedRule != nil && deployAcc.DeployRecipe == core.RecipeNone && strings.TrimSpace(deployAcc.DriveScriptPath) != "")
+
+	notifyTitle := fmt.Sprintf("抢到 %s 了！", hwTitle)
+	notifyBody := fmt.Sprintf("%s 已开机就绪（约 %.2f CU/h），可以开始使用", acc.DisplayName, estRate)
+	if willAutoDeploy {
+		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正在自动装好环境，完成后会自动打开", acc.DisplayName, estRate)
+	}
+	if a100Actual40G {
+		if vramProbeFallback40G {
+			notifyTitle = "已抢到 A100（未测得显存，按 40G 保守分流）"
+		} else {
+			notifyTitle = "已抢到 A100（实测 40G 显存）"
+		}
+		if matchedRule != nil {
+			notifyBody = fmt.Sprintf("%s 已自动按「%s」配置部署以防爆显存", acc.DisplayName, matchedRule.DisplaySummary())
+		} else {
+			notifyBody = fmt.Sprintf("%s 已自动回退按默认配置部署以防爆显存", acc.DisplayName)
+		}
+	} else if downgraded {
+		notifyTitle = fmt.Sprintf("抢到保底 %s（已自动切轻量 GGUF）", hwTitle)
+		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），已自动切轻量 GGUF 部署，完成后会自动打开", acc.DisplayName, estRate)
+	} else if matchedRule != nil {
+		notifyTitle = fmt.Sprintf("抢到 %s（已命中专属配置）", actualOpt.ShortChipLabel())
+		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正按显卡指定规则加载「%s」", acc.DisplayName, estRate, matchedRule.DisplaySummary())
+	} else if usedFallback {
+		notifyBody += "（保底显卡）"
+	}
+	s.SendNotification(notifyTitle, notifyBody, true)
+
+	// Lock the resolved deployment profile onto the active session without mutating next-boot defaults.
+	var inFlightSnap *core.HistoryRecord
 	s.mu.Lock()
 	if cur, ok := s.Runtime[acc.ID]; ok {
 		cur.LastAllocHadShortage = false
@@ -80,32 +143,65 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 			cur.SessionFallbackUsed = usedFallback
 			cur.SessionModelDowngraded = downgraded
 			cur.SessionUsedStandardRAM = usedStandardRAM
+			cur.SessionLocked = true
+			cur.SessionProfileComplete = true
+			cur.SessionRecipe = deployAcc.DeployRecipe
+			cur.SessionH3Variant = deployAcc.H3Variant
+			cur.SessionH3GGUFQuant = deployAcc.H3GGUFQuant
+			cur.SessionH3CustomHFRepo = deployAcc.H3CustomHFRepo
+			cur.SessionH3CustomHFFiles = deployAcc.H3CustomHFFiles
+			cur.SessionH3DriveOnly = deployAcc.H3DriveOnly
+			cur.SessionWorkloadKind = deployAcc.WorkloadKind
+			cur.SessionEnableLLM = deployAcc.EnableLLMModule
+			cur.SessionIsVideoComfy = !deployAcc.EnableLLMModule && deployAcc.DeployRecipe.IsVideoComfy()
+			cur.SessionRemoteServicePort = deployAcc.RemoteServicePort
+			cur.SessionDriveScriptPath = deployAcc.DriveScriptPath
+			cur.SessionLLMPreset = deployAcc.LLMPreset
+			cur.SessionLLMHFRepo = deployAcc.LLMHFRepo
+			cur.SessionLLMModelAlias = deployAcc.LLMModelAlias
+			cur.SessionLLMModelFile = deployAcc.LLMModelFile
+			cur.SessionLLMContextSize = deployAcc.LLMContextSize
+			cur.SessionMatchedRuleID = matchedRuleID
+			cur.SessionAllocatedOpt = actualOpt
+			if cur.SessionIdleTimeoutMin < 5 {
+				cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(deployAcc)
+			}
+			inFlightSnap = buildInFlightRecordLocked(acc, cur, time.Now())
 		}
 		s.Runtime[acc.ID] = cur
 	}
 	s.mu.Unlock()
+	if inFlightSnap != nil {
+		s.upsertInFlight(*inFlightSnap)
+	}
 	s.notifyUI()
 
-	if acc.DeployRecipe.IsVideoComfy() {
-		deployAcc := acc
-		if downgraded {
-			deployAcc.H3Variant = core.H3VariantFlashGGUF
-		}
-		s.launchVideoDeployFlow(deployAcc)
+	runtimeEnv := map[string]string{
+		"COLAB_ALLOCATED_GPU": hwProbe,
+	}
+	if rtAfter.VRAMTotalMB > 0 {
+		runtimeEnv["COLAB_VRAM_MB"] = fmt.Sprintf("%d", rtAfter.VRAMTotalMB)
+	}
+	if matchedRuleID != "" {
+		runtimeEnv["COLAB_MATCHED_RULE_ID"] = matchedRuleID
+	}
+
+	if deployAcc.DeployRecipe.IsVideoComfy() {
+		s.launchVideoDeployFlowWithEnv(deployAcc, runtimeEnv)
 		return
 	}
 
-	if acc.EnableLLMModule {
-		s.launchLLMDeployFlow(acc)
+	if deployAcc.EnableLLMModule {
+		s.launchLLMDeployFlowWithEnv(deployAcc, runtimeEnv)
 		return
 	}
 
-	if acc.DeployRecipe == core.RecipeNone && strings.TrimSpace(acc.DriveScriptPath) != "" {
+	if deployAcc.DeployRecipe == core.RecipeNone && strings.TrimSpace(deployAcc.DriveScriptPath) != "" {
 		svcCtx, cancelSvcCtx := s.serviceContext()
-		mounted, reason := s.runInteractiveDriveMountWithPrompt(svcCtx, acc, "", "", false)
-		cancelSvcCtx()
+		defer cancelSvcCtx()
+		mounted, reason := s.runInteractiveDriveMountWithPrompt(svcCtx, deployAcc, "", "", false)
 		if mounted {
-			ok, _, errMsg := s.Engine.RunDriveStartScript(context.Background(), acc)
+			ok, _, errMsg := s.Engine.RunDriveStartScriptWithEnv(svcCtx, deployAcc, runtimeEnv)
 			if ok {
 				_ = s.refreshAccount(acc.ID, true)
 			} else if errMsg != "" {
@@ -280,6 +376,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	s.cancelDeployWatcher(accountID)
 	s.StopSSHTunnel(accountID)
 
+	var switchedInFlight *core.HistoryRecord
 	s.mu.Lock()
 	cur := s.Runtime[accountID]
 	if !cur.Phase.IsRunning() || (expectedEndpoint != "" && cur.ActiveEndpoint != "" && cur.ActiveEndpoint != expectedEndpoint) {
@@ -287,12 +384,25 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 		return
 	}
 	cur.SessionLocked = true
+	cur.SessionProfileComplete = true
 	cur.SessionRecipe = updated.DeployRecipe
 	cur.SessionH3Variant = updated.H3Variant
+	cur.SessionH3GGUFQuant = updated.H3GGUFQuant
+	cur.SessionH3CustomHFRepo = updated.H3CustomHFRepo
+	cur.SessionH3CustomHFFiles = updated.H3CustomHFFiles
+	cur.SessionH3DriveOnly = updated.H3DriveOnly
 	cur.SessionWorkloadKind = updated.WorkloadKind
 	cur.SessionEnableLLM = updated.EnableLLMModule
 	cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(updated)
 	cur.SessionIsVideoComfy = updated.DeployRecipe.IsVideoComfy()
+	cur.SessionRemoteServicePort = updated.RemoteServicePort
+	cur.SessionDriveScriptPath = updated.DriveScriptPath
+	cur.SessionLLMPreset = updated.LLMPreset
+	cur.SessionLLMHFRepo = updated.LLMHFRepo
+	cur.SessionLLMModelAlias = updated.LLMModelAlias
+	cur.SessionLLMModelFile = updated.LLMModelFile
+	cur.SessionLLMContextSize = updated.LLMContextSize
+	cur.SessionMatchedRuleID = ""
 	cur.DeployRunning = false
 	cur.DeployPreLaunch = false
 	cur.DeployFailed = false
@@ -311,7 +421,11 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	cur.ActivitySignal = core.ActivitySignal{Kind: core.SignalUnknown}
 	cur.SignalSource = core.SignalSourceNone
 	s.Runtime[accountID] = cur
+	switchedInFlight = buildInFlightRecordLocked(updated, cur, time.Now())
 	s.mu.Unlock()
+	if switchedInFlight != nil {
+		s.upsertInFlight(*switchedInFlight)
+	}
 	s.notifyUI()
 
 	if updated.DeployRecipe.IsVideoComfy() {
@@ -341,25 +455,36 @@ func (s *Service) DeployNow(accountID string) {
 	if !ok {
 		return
 	}
-	if acc.DeployRecipe == core.RecipeH3Video {
-		if _, err := core.BuildDeployEnv(acc); err != nil {
-			s.ShowToast(err.Error())
-			return
-		}
-	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
+		if acc.DeployRecipe == core.RecipeH3Video {
+			if _, err := core.BuildDeployEnv(acc); err != nil {
+				s.ShowToast(err.Error())
+				return
+			}
+		}
 		s.StartAccountSession(accountID)
 		return
 	}
 	if rt.HasPendingModeSwitch(acc) {
-		go s.redeploySwitchedMode(accountID, acc.DeployRecipe, acc.H3Variant, rt.ActiveEndpoint)
+		target := acc
+		if rt.SessionMatchedRuleID != "" && rt.SessionAllocatedOpt != "" {
+			target, _ = core.ResolveProfileForAccelerator(acc, rt.SessionAllocatedOpt)
+		}
+		go s.redeploySwitchedMode(accountID, target.DeployRecipe, target.H3Variant, rt.ActiveEndpoint)
 		return
 	}
-	if acc.DeployRecipe.IsVideoComfy() {
-		go s.launchVideoDeployFlow(acc)
-	} else if acc.EnableLLMModule {
-		go s.launchLLMDeployFlow(acc)
+	eff := core.SessionEffectiveProfile(acc, rt)
+	if eff.DeployRecipe == core.RecipeH3Video {
+		if _, err := core.BuildDeployEnv(eff); err != nil {
+			s.ShowToast(err.Error())
+			return
+		}
+	}
+	if eff.DeployRecipe.IsVideoComfy() {
+		go s.launchVideoDeployFlow(eff)
+	} else if eff.EnableLLMModule {
+		go s.launchLLMDeployFlow(eff)
 	} else {
 		s.ShowToast("机器已在运行中")
 	}
@@ -778,10 +903,17 @@ func (s *Service) startDeployProgressWatcher(accountID string) {
 }
 
 func (s *Service) launchVideoDeployFlow(acc core.AccountProfile) {
+	s.launchVideoDeployFlowWithEnv(acc, nil)
+}
+
+func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
 	envVars, err := core.BuildDeployEnv(acc)
 	if err != nil {
 		s.ShowToast(err.Error())
 		return
+	}
+	for k, v := range extraEnv {
+		envVars[k] = v
 	}
 
 	s.mu.Lock()
@@ -933,6 +1065,10 @@ func (s *Service) launchVideoDeployFlow(acc core.AccountProfile) {
 // launchLLMDeployFlow starts an OpenAI/Anthropic-compatible llama.cpp proxy:
 // prefers a user's custom Drive script when present, otherwise pushes the built-in generic LLMProxyScript.
 func (s *Service) launchLLMDeployFlow(acc core.AccountProfile) {
+	s.launchLLMDeployFlowWithEnv(acc, nil)
+}
+
+func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
 	s.mu.Lock()
 	cur := s.Runtime[acc.ID]
 	if !cur.Phase.IsRunning() {
@@ -1004,7 +1140,7 @@ func (s *Service) launchLLMDeployFlow(acc core.AccountProfile) {
 	// If user placed a custom start_server.sh on Drive, honor it first.
 	customScript := strings.TrimSpace(acc.DriveScriptPath)
 	if mounted && customScript != "" && s.Engine.RemoteFileExists(flowCtx, acc, customScript) {
-		ok, _, errMsg := s.Engine.RunDriveStartScript(flowCtx, acc)
+		ok, _, errMsg := s.Engine.RunDriveStartScriptWithEnv(flowCtx, acc, extraEnv)
 		s.mu.Lock()
 		if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) {
 			s.mu.Unlock()
@@ -1037,6 +1173,9 @@ func (s *Service) launchLLMDeployFlow(acc core.AccountProfile) {
 
 	// Otherwise launch built-in generic LLM proxy script (zero manual Drive upload required).
 	envVars := core.BuildLLMDeployEnv(acc)
+	for k, v := range extraEnv {
+		envVars[k] = v
+	}
 	if err := s.Engine.StartBuiltinDeployScript(flowCtx, acc, templates.LLMProxyScript, envVars); err != nil {
 		s.handleDeployPushFailure(acc, flowToken, expectedEndpoint, flowCtx, err)
 		return

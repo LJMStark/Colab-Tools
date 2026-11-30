@@ -256,10 +256,26 @@ func pickAvailableLocalPort(preferred int, used map[int]bool) int {
 }
 
 func (s *Service) startSSHTunnelInternal(accountID string) (int, *tunnelStderrBuffer, error) {
+	return s.startSSHTunnelInternalWithPreferredPort(accountID, "", 0)
+}
+
+func (s *Service) startSSHTunnelInternalWithPreferredPort(accountID, expectedEndpoint string, preferredPort int) (int, *tunnelStderrBuffer, error) {
 	s.mu.Lock()
 	if s.sshStarting[accountID] {
 		s.mu.Unlock()
 		return 0, nil, errSSHTunnelStarting
+	}
+	if expectedEndpoint != "" {
+		curRT := s.Runtime[accountID]
+		if !curRT.Phase.IsRunning() || curRT.ActiveEndpoint != expectedEndpoint {
+			s.mu.Unlock()
+			return 0, nil, context.Canceled
+		}
+		if curRT.SSHTunnelActive && curRT.ActiveSSHTunnelPort != nil {
+			existingPort := *curRT.ActiveSSHTunnelPort
+			s.mu.Unlock()
+			return existingPort, nil, nil
+		}
 	}
 	s.sshStarting[accountID] = true
 	usedPorts := map[int]bool{}
@@ -276,7 +292,7 @@ func (s *Service) startSSHTunnelInternal(accountID string) (int, *tunnelStderrBu
 		delete(s.sshStarting, accountID)
 		s.mu.Unlock()
 	}()
-	if hadExisting {
+	if hadExisting && expectedEndpoint == "" {
 		s.StopSSHTunnel(accountID)
 	}
 	if starter == nil {
@@ -291,11 +307,19 @@ func (s *Service) startSSHTunnelInternal(accountID string) (int, *tunnelStderrBu
 	if !rt.Phase.IsRunning() || rt.IsFreeRuntimeRestricted(acc) {
 		return 0, nil, fmt.Errorf("当前实例未运行或受免费版配额限制")
 	}
-	remotePort := acc.RemoteServicePort
+	if expectedEndpoint != "" && rt.ActiveEndpoint != expectedEndpoint {
+		return 0, nil, context.Canceled
+	}
+	effAcc := core.SessionEffectiveProfile(acc, rt)
+	remotePort := effAcc.RemoteServicePort
 	if rt.DetectedServicePort != nil {
 		remotePort = *rt.DetectedServicePort
 	}
-	localPort := pickAvailableLocalPort(acc.LocalSSHTunnelPort, usedPorts)
+	targetLocalPort := effAcc.LocalSSHTunnelPort
+	if preferredPort >= 1024 && preferredPort <= 65535 {
+		targetLocalPort = preferredPort
+	}
+	localPort := pickAvailableLocalPort(targetLocalPort, usedPorts)
 	adcPath := ""
 	if acc.AuthMode == core.AuthIsolatedVaultADC {
 		raw, err := s.Vault.LoadADCCredentials(acc.ID)
@@ -429,13 +453,32 @@ func (s *Service) establishLocalSSHTunnel(
 	retryPause time.Duration,
 	requireHTTP bool,
 ) (int, string, error) {
+	return s.establishLocalSSHTunnelOpts(accountID, "", 0, maxAttempts, waitTimeout, retryPause, requireHTTP, false)
+}
+
+func (s *Service) establishLocalSSHTunnelOpts(
+	accountID string,
+	expectedEndpoint string,
+	preferredPort int,
+	maxAttempts int,
+	waitTimeout time.Duration,
+	retryPause time.Duration,
+	requireHTTP bool,
+	silent bool,
+) (int, string, error) {
 	if maxAttempts < 1 {
 		maxAttempts = 1
 	}
 	var lastErrText string
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		port, errBuf, startErr := s.startSSHTunnelInternal(accountID)
-		if errors.Is(startErr, errSSHTunnelStarting) {
+		if expectedEndpoint != "" {
+			cur := s.StateFor(accountID)
+			if !cur.Phase.IsRunning() || cur.ActiveEndpoint != expectedEndpoint {
+				return 0, "", context.Canceled
+			}
+		}
+		port, errBuf, startErr := s.startSSHTunnelInternalWithPreferredPort(accountID, expectedEndpoint, preferredPort)
+		if errors.Is(startErr, errSSHTunnelStarting) || errors.Is(startErr, context.Canceled) {
 			return 0, startErr.Error(), startErr
 		}
 		if startErr != nil {
@@ -451,7 +494,11 @@ func (s *Service) establishLocalSSHTunnel(
 				}
 				s.mu.RLock()
 				_, stillAlive := s.sshTunnels[accountID]
+				curEP := s.Runtime[accountID].ActiveEndpoint
 				s.mu.RUnlock()
+				if expectedEndpoint != "" && curEP != expectedEndpoint {
+					return 0, "", context.Canceled
+				}
 				if !stillAlive {
 					break
 				}
@@ -470,12 +517,19 @@ func (s *Service) establishLocalSSHTunnel(
 			}
 		}
 
-		s.StopSSHTunnel(accountID)
+		// Never tear down a tunnel belonging to a newer endpoint
+		if expectedEndpoint == "" || s.StateFor(accountID).ActiveEndpoint == expectedEndpoint {
+			s.StopSSHTunnel(accountID)
+		} else {
+			return 0, "", context.Canceled
+		}
 		if attempt < maxAttempts {
-			if strings.Contains(strings.ToLower(lastErrText), "already-active ssh session") || strings.Contains(lastErrText, "429") {
-				s.ShowToast("检测到旧 SSH 连接占坑，正在自动清理并在几秒后重连…")
-			} else {
-				s.ShowToast("本机加密通道暂未连通，正在清理旧连接并自动重试…")
+			if !silent {
+				if strings.Contains(strings.ToLower(lastErrText), "already-active ssh session") || strings.Contains(lastErrText, "429") {
+					s.ShowToast("检测到旧 SSH 连接占坑，正在自动清理并在几秒后重连…")
+				} else {
+					s.ShowToast("本机加密通道暂未连通，正在清理旧连接并自动重试…")
+				}
 			}
 			select {
 			case <-time.After(retryPause):
@@ -485,6 +539,42 @@ func (s *Service) establishLocalSSHTunnel(
 		}
 	}
 	return 0, lastErrText, errors.New("tunnel unreachable")
+}
+
+// ReconnectSSHTunnelSilently restores a local SSH tunnel on preferredPort after an in-app restart upgrade
+// for the exact expectedEndpoint, without invoking URLOpener or presenting blocking error dialogs.
+func (s *Service) ReconnectSSHTunnelSilently(accountID, expectedEndpoint string, preferredPort int) bool {
+	acc, ok := s.accountByID(accountID)
+	if !ok {
+		return false
+	}
+	s.mu.Lock()
+	rt := s.Runtime[accountID]
+	if !rt.Phase.IsRunning() || (expectedEndpoint != "" && rt.ActiveEndpoint != expectedEndpoint) || rt.DeployRunning || !rt.ServerHealthy || rt.IsFreeRuntimeRestricted(acc) {
+		s.mu.Unlock()
+		return false
+	}
+	if rt.SSHTunnelActive && rt.ActiveSSHTunnelPort != nil {
+		s.mu.Unlock()
+		return true
+	}
+	waitTimeout := s.comfyTunnelWaitTimeout
+	retryPause := s.comfyRetryPause
+	s.mu.Unlock()
+
+	if waitTimeout <= 0 {
+		waitTimeout = 22 * time.Second
+	}
+	if retryPause <= 0 {
+		retryPause = 4 * time.Second
+	}
+
+	port, _, err := s.establishLocalSSHTunnelOpts(accountID, expectedEndpoint, preferredPort, 2, waitTimeout, retryPause, true, true)
+	if err != nil {
+		return false
+	}
+	s.ShowToast(fmt.Sprintf("重启升级完成，已静默恢复本地通道（127.0.0.1:%d）", port))
+	return true
 }
 
 // OpenComfyUI 一键通过本机加密 SSH 隧道直达 ComfyUI（严禁暴露无密码公网 cloudflared 链接）。

@@ -155,7 +155,11 @@ func inferInitialTierNote(usage *colab.UsageSnapshot) core.SubscriptionTier {
 	}
 	if len(usage.EligibleAccelerators) > 0 {
 		hasHigh := slices.Contains(usage.EligibleAccelerators, core.AccG4) || slices.Contains(usage.EligibleAccelerators, core.AccH100)
-		hasPaid := hasHigh || slices.Contains(usage.EligibleAccelerators, core.AccA100) || slices.Contains(usage.EligibleAccelerators, core.AccL4)
+		hasPaid := hasHigh ||
+			slices.Contains(usage.EligibleAccelerators, core.AccA100High) ||
+			slices.Contains(usage.EligibleAccelerators, core.AccA100Std) ||
+			slices.Contains(usage.EligibleAccelerators, core.AccA100) ||
+			slices.Contains(usage.EligibleAccelerators, core.AccL4)
 		if hasHigh {
 			if usage.Balance > 700 {
 				return core.TierAIUltra
@@ -499,6 +503,7 @@ func (s *Service) refreshAccount(accountID string, settleBusy bool) bool {
 
 	if isRunning {
 		s.fetchAndApplyTelemetry(acc, primaryEndpoint)
+		s.handlePostTelemetryHandover(acc, primaryEndpoint)
 	}
 	return true
 }

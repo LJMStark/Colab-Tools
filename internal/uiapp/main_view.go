@@ -15,6 +15,17 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+type gpuRuleDraft struct {
+	H3Repo      string
+	H3Files     string
+	LLMRepo     string
+	LLMAlias    string
+	LLMFile     string
+	LLMCtx      string
+	DriveScript string
+	RemotePort  string
+}
+
 // MainUI holds transient form/editor state for the desktop console window.
 type MainUI struct {
 	Svc         *app.Service
@@ -46,10 +57,15 @@ type MainUI struct {
 	LocalPortDraft     string
 	H3CustomRepoDraft  string
 	H3CustomFilesDraft string
+	LLMRepoDraft       string
+	LLMAliasDraft      string
+	LLMFileDraft       string
+	LLMCtxDraft        string
 	DriveModelsDraft   string
 	DriveOutputDraft   string
 	DraftAccountID     string
 	PortValidationErr  string
+	RuleDrafts         map[string]*gpuRuleDraft
 
 	// History tab filter & pagination state
 	HistoryKindFilter core.HistoryEntryKind
@@ -97,10 +113,44 @@ func (m *MainUI) syncDraftsIfNeeded(acc core.AccountProfile) {
 		m.LocalPortDraft = fmt.Sprintf("%d", acc.LocalSSHTunnelPort)
 		m.H3CustomRepoDraft = acc.H3CustomHFRepo
 		m.H3CustomFilesDraft = acc.H3CustomHFFiles
+		m.LLMRepoDraft = acc.LLMHFRepo
+		m.LLMAliasDraft = acc.LLMModelAlias
+		m.LLMFileDraft = acc.LLMModelFile
+		if acc.LLMContextSize > 0 {
+			m.LLMCtxDraft = fmt.Sprintf("%d", acc.LLMContextSize)
+		} else {
+			m.LLMCtxDraft = ""
+		}
 		m.DriveModelsDraft = acc.DriveModelsDir
 		m.DriveOutputDraft = acc.DriveOutputDir
 		m.PortValidationErr = ""
+		m.RuleDrafts = map[string]*gpuRuleDraft{}
 	}
+}
+
+func (m *MainUI) draftForRule(rule core.GPUOverrideRule) *gpuRuleDraft {
+	if m.RuleDrafts == nil {
+		m.RuleDrafts = map[string]*gpuRuleDraft{}
+	}
+	if d, ok := m.RuleDrafts[rule.ID]; ok {
+		return d
+	}
+	d := &gpuRuleDraft{
+		H3Repo:      rule.H3CustomHFRepo,
+		H3Files:     rule.H3CustomHFFiles,
+		LLMRepo:     rule.LLMHFRepo,
+		LLMAlias:    rule.LLMModelAlias,
+		LLMFile:     rule.LLMModelFile,
+		DriveScript: rule.DriveScriptPath,
+	}
+	if rule.LLMContextSize > 0 {
+		d.LLMCtx = fmt.Sprintf("%d", rule.LLMContextSize)
+	}
+	if rule.RemoteServicePort > 0 {
+		d.RemotePort = fmt.Sprintf("%d", rule.RemoteServicePort)
+	}
+	m.RuleDrafts[rule.ID] = d
+	return d
 }
 
 // View builds the full Mole-inspired desktop console UI on every frame.
@@ -131,6 +181,7 @@ func (m *MainUI) View(c *ui.Context) {
 		} else {
 			m.renderTopCapsuleBar(c, pal)
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+			m.renderUpdateBanner(c, pal, vs)
 
 			body := func() {
 				ui.Column(c).FillWidth().Padding(16, 24, 22, 24).Gap(14).Children(func() {
@@ -369,10 +420,13 @@ func (m *MainUI) renderActionPromptOverlay(c *ui.Context, pal Palette, prompt *c
 					led := pal.Amber
 					dangerPrimary := false
 					switch prompt.Kind {
-					case core.PromptComfyHelp:
+					case core.PromptComfyHelp, core.PromptUpdateManualGuide:
 						led = pal.Sky
 					case core.PromptConfirmStop, core.PromptConfirmStopAll, core.PromptConfirmRemoveAccount, core.PromptConfirmQuit:
 						led = pal.Coral
+						dangerPrimary = true
+					case core.PromptConfirmUpgrade:
+						led = pal.Amber
 						dangerPrimary = true
 					case core.PromptTempOutputGuard, core.PromptWebStopGuide, core.PromptSwitchModeWhileRunning:
 						led = pal.Amber
@@ -485,6 +539,68 @@ func renderActionPromptMessage(c *ui.Context, pal Palette, message string) {
 func (m *MainUI) centeredWorkbench(c *ui.Context, fn func()) {
 	ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
 		ui.Column(c).FillWidth().MaxWidth(920).Gap(16).Children(fn)
+	})
+}
+
+func (m *MainUI) renderUpdateBanner(c *ui.Context, pal Palette, vs app.ViewStateSnapshot) {
+	if vs.AvailableUpdate == nil && !vs.UpdateInstalling {
+		return
+	}
+	// On Settings page, the dedicated Application Update card already displays the update controls.
+	if vs.SelectedSection == app.SectionSettings && !vs.UpdateInstalling {
+		return
+	}
+	ui.Column(c).FillWidth().Padding(10, 24, 0, 24).Children(func() {
+		ui.Row(c).FillWidth().Padding(10, 14).Radius(12).
+			Background(pal.CardBg).
+			Border(1, pal.SubtleBorder).
+			AlignItems(ui.Center).
+			Gap(12).Children(func() {
+			led := pal.Amber
+			if vs.UpdateInstalling {
+				led = pal.Emerald
+			}
+			DrawPrecisionLED(c, led, 10)
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
+				title := "正在准备升级…"
+				subtitle := vs.UpdateStatusText
+				if vs.AvailableUpdate != nil {
+					title = fmt.Sprintf("发现新版本 v%s（当前 v%s）", vs.AvailableUpdate.Version, app.AppVersion)
+					if !vs.UpdateInstalling {
+						subtitle = vs.AvailableUpdate.SummaryLine()
+					}
+				}
+				ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
+				if subtitle != "" {
+					ui.Text(c, subtitle).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
+				}
+				if vs.UpdateInstalling {
+					pct := vs.UpdateProgress
+					if pct < 0 {
+						pct = 0
+					}
+					if pct > 1 {
+						pct = 1
+					}
+					ui.Box(c).FillWidth().Height(4).Radius(2).Background(pal.RecessedBg).Margin(4, 0, 0, 0).Children(func() {
+						ui.Box(c).WidthPercent(float32(pct * 100)).Height(4).Radius(2).Background(pal.Emerald)
+					})
+				}
+			})
+
+			if vs.UpdateInstalling {
+				e := pal.Emerald
+				StatusPill(c, pal, &e, fmt.Sprintf("%.0f%%", vs.UpdateProgress*100))
+			} else {
+				SmallActionButton(c, pal, "跳过此版本", nil, false, func() {
+					m.Svc.SkipAvailableUpdate()
+				})
+				a := pal.Amber
+				ActionBtn(c, pal, "立即下载并重启升级", &a, "", false, false, func() {
+					m.Svc.RequestInstallUpdate()
+				})
+			}
+		})
 	})
 }
 

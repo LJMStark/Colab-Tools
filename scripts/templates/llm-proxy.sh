@@ -170,11 +170,20 @@ export LD_LIBRARY_PATH="$BIN_DIR:/usr/lib64-nvidia:/usr/local/nvidia/lib64:/usr/
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
 VRAM_MB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | tr -d " ")
 echo "[gpu] Detected: $GPU_NAME (${VRAM_MB} MiB)"
+if [ -n "${COLAB_ALLOCATED_GPU:-}" ] || [ -n "${COLAB_MATCHED_RULE_ID:-}" ]; then
+  echo "[profile] Allocated=${COLAB_ALLOCATED_GPU:-$GPU_NAME} Rule=${COLAB_MATCHED_RULE_ID:-default} Repo=${HF_REPO} Alias=${ALIAS}"
+fi
 
 # Auto-pick single-file GGUF matching GPU VRAM when FORCE_MODEL_FILE is not explicitly provided
 if [ -n "${FORCE_MODEL_FILE:-}" ]; then
-  MODEL_FILE="$FORCE_MODEL_FILE"
-else
+  if [[ "$FORCE_MODEL_FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$ ]] && [[ "$FORCE_MODEL_FILE" != *".."* ]]; then
+    MODEL_FILE="$FORCE_MODEL_FILE"
+  else
+    echo "[warn] Ignoring invalid FORCE_MODEL_FILE=$FORCE_MODEL_FILE"
+    FORCE_MODEL_FILE=""
+  fi
+fi
+if [ -z "${MODEL_FILE:-}" ]; then
   MODEL_FILE="$(python3 - "$HF_REPO" "$VRAM_MB" <<'PY'
 import json, re, sys, urllib.request
 repo, vram_s = sys.argv[1], sys.argv[2]
@@ -212,7 +221,7 @@ PY
 )"
 fi
 
-if [ -n "${FORCE_CTX:-}" ]; then
+if [ -n "${FORCE_CTX:-}" ] && [[ "$FORCE_CTX" =~ ^[0-9]+:[a-z0-9_]+([[:space:]]+[0-9]+:[a-z0-9_]+)*$ ]]; then
   CTX_CANDIDATES="$FORCE_CTX"
 elif [ "$VRAM_MB" -ge 36000 ]; then
   CTX_CANDIDATES="131072:q8_0 65536:q8_0 32768:q8_0"
@@ -223,7 +232,7 @@ else
 fi
 
 write_status "拉取模型权重" "50%" "$ALIAS" "0.50" "true" "准备 ${MODEL_FILE}…"
-MODEL_BASENAME="$(basename "$MODEL_FILE")"
+MODEL_BASENAME="$(basename -- "$MODEL_FILE")"
 LOCAL_MODEL="$MODEL_DIR/$MODEL_BASENAME"
 DRIVE_MODEL="$DRIVE_ROOT/models/$MODEL_BASENAME"
 if [ ! -f "$LOCAL_MODEL" ]; then

@@ -74,6 +74,7 @@ type ProvisionRoundResult struct {
 	Outcome           core.ProvisionOutcome
 	UnsupportedValues map[string]bool
 	UsedStandardRAM   bool
+	AllocatedOption   core.AcceleratorOption
 }
 
 type OAuthSessionTicket struct {
@@ -1199,15 +1200,29 @@ func (e *Engine) ProvisionSession(
 		if onProgress != nil {
 			onProgress(fmt.Sprintf("正在申请 %s…", target.Display))
 		}
+		targetUseHighMem := useHighMem
+		allowStdFallback := useHighMem
+		switch target.HighMemMode {
+		case core.ProbeHighMemStrict:
+			targetUseHighMem = true
+			allowStdFallback = false
+		case core.ProbeHighMemDisable:
+			targetUseHighMem = false
+			allowStdFallback = false
+		}
 		args := []string{"new", "-s", profile.SessionName}
 		if target.Flag != "" && target.Value != "" {
 			args = append(args, target.Flag, target.Value)
 		}
-		if useHighMem {
+		if targetUseHighMem {
 			args = append(args, "--high-mem")
 		}
 		r := e.RunColab(ctx, profile, args, "", stepTimeout)
 		if r.ExitCode == 0 {
+			if target.Option == core.AccA100Std {
+				res.UsedStandardRAM = true
+			}
+			res.AllocatedOption = target.Option
 			res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
 			return res
 		}
@@ -1221,9 +1236,10 @@ func (e *Engine) ProvisionSession(
 						if hw == "" {
 							hw = target.Display
 						}
-						if standardRAM {
+						if standardRAM || target.Option == core.AccA100Std {
 							res.UsedStandardRAM = true
 						}
+						res.AllocatedOption = target.Option
 						res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: hw}
 						return true, false
 					}
@@ -1279,6 +1295,10 @@ func (e *Engine) ProvisionSession(
 		}
 		switch outcome.Kind {
 		case core.OutcomeAllocated:
+			if target.HighMemMode == core.ProbeHighMemDisable {
+				res.UsedStandardRAM = true
+			}
+			res.AllocatedOption = target.Option
 			res.Outcome = outcome
 			return res
 		case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted:
@@ -1293,7 +1313,7 @@ func (e *Engine) ProvisionSession(
 				continue
 			}
 		case core.OutcomeCapacity503:
-			if useHighMem {
+			if allowStdFallback {
 				waitDur := 2 * time.Second
 				canRetryStd := deadline == nil || time.Until(*deadline)-waitDur >= core.QueueMinProvisionBudget
 				if canRetryStd {
@@ -1324,6 +1344,7 @@ func (e *Engine) ProvisionSession(
 					stdR := e.RunColab(ctx, profile, stdArgs, "", stdTimeout)
 					if stdR.ExitCode == 0 {
 						res.UsedStandardRAM = true
+						res.AllocatedOption = target.Option
 						res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
 						return res
 					}
@@ -1331,6 +1352,7 @@ func (e *Engine) ProvisionSession(
 					switch stdOutcome.Kind {
 					case core.OutcomeAllocated:
 						res.UsedStandardRAM = true
+						res.AllocatedOption = target.Option
 						res.Outcome = stdOutcome
 						return res
 					case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted:
@@ -1865,18 +1887,46 @@ raise SystemExit(r.returncode)
 }
 
 func (e *Engine) RunDriveStartScript(ctx context.Context, profile core.AccountProfile) (bool, string, string) {
-	escaped := strings.ReplaceAll(strings.ReplaceAll(profile.DriveScriptPath, `\`, `\\`), `"`, `\"`)
-	py := fmt.Sprintf(`import subprocess, os
+	return e.RunDriveStartScriptWithEnv(ctx, profile, nil)
+}
+
+func (e *Engine) RunDriveStartScriptWithEnv(ctx context.Context, profile core.AccountProfile, extraEnv map[string]string) (bool, string, string) {
+	if !core.IsValidSessionName(profile.SessionName) {
+		return false, "", "会话名称格式无效，已取消执行远端启动脚本"
+	}
+	scriptPath := strings.TrimSpace(profile.DriveScriptPath)
+	if scriptPath == "" || strings.ContainsAny(scriptPath, "\r\n\x00") {
+		return false, "", "远端启动脚本路径无效"
+	}
+	merged := map[string]string{
+		"LLAMA_PORT":    fmt.Sprintf("%d", profile.RemoteServicePort),
+		"SERVICE_PORT":  fmt.Sprintf("%d", profile.RemoteServicePort),
+		"WORKLOAD_KIND": string(profile.WorkloadKind),
+	}
+	if profile.EnableLLMModule || profile.DeployRecipe == core.RecipeLLMProxy {
+		for k, v := range core.BuildLLMDeployEnv(profile) {
+			merged[k] = v
+		}
+	}
+	for k, v := range extraEnv {
+		merged[k] = v
+	}
+	payloadJSON, _ := json.Marshal(map[string]any{
+		"script": scriptPath,
+		"env":    merged,
+	})
+	payloadB64 := base64.StdEncoding.EncodeToString(payloadJSON)
+	py := fmt.Sprintf(`import base64, json, subprocess, os
+cfg = json.loads(base64.b64decode("%s").decode("utf-8"))
 env = os.environ.copy()
-env["LLAMA_PORT"] = "%d"
-env["SERVICE_PORT"] = "%d"
-env["WORKLOAD_KIND"] = "%s"
-p = subprocess.Popen(["bash", "%s"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+for k, v in (cfg.get("env") or {}).items():
+    env[str(k)] = str(v)
+p = subprocess.Popen(["bash", str(cfg["script"])], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
 for line in p.stdout:
     print(line, end="", flush=True)
 rc = p.wait()
 print(f"SCRIPT_EXIT_CODE={rc}", flush=True)
-`, profile.RemoteServicePort, profile.RemoteServicePort, profile.WorkloadKind, escaped)
+`, payloadB64)
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 240*time.Second)
 	if r.ExitCode == 0 && strings.Contains(r.Stdout, "SCRIPT_EXIT_CODE=0") &&
 		(strings.Contains(r.Stdout, "SERVER_READY=1") || strings.Contains(r.Stdout, "WORKLOAD_READY=1")) {

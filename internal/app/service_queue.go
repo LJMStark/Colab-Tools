@@ -150,9 +150,15 @@ func isHardwareFromOption(hardware string, opt core.AcceleratorOption) bool {
 	return false
 }
 
-func isFallbackAllocation(hardware string, attempt int, primaryTargets []core.AcceleratorOption, fbEnabled bool, fbAfter int, fbTarget core.AcceleratorOption) bool {
+func isFallbackAllocation(hardware string, allocatedOpt core.AcceleratorOption, attempt int, primaryTargets []core.AcceleratorOption, fbEnabled bool, fbAfter int, fbTarget core.AcceleratorOption) bool {
 	if !fbEnabled || attempt <= max(1, fbAfter) {
 		return false
+	}
+	if allocatedOpt != "" {
+		if slices.Contains(primaryTargets, allocatedOpt) {
+			return false
+		}
+		return allocatedOpt == fbTarget
 	}
 	for _, pt := range primaryTargets {
 		if pt == fbTarget || isHardwareFromOption(hardware, pt) {
@@ -259,7 +265,7 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 						return
 					}
 					logQueueOnce(sess.Hardware, false, false, core.AllocTagSuccess, "检测到目标会话已在线")
-					s.handlePostAllocation(acc, sess.Hardware, false, false)
+					s.handlePostAllocation(acc, sess.Hardware, false, false, "")
 					return
 				}
 			}
@@ -404,16 +410,16 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				s.SendNotification("排队已取消，但实例已分配", warn, true)
 				return
 			}
-			usedFallback := isFallbackAllocation(res.Outcome.Hardware, attempt, primaryTargets, fbEnabled, fbAfter, fbTarget)
+			usedFallback := isFallbackAllocation(res.Outcome.Hardware, res.AllocatedOption, attempt, primaryTargets, fbEnabled, fbAfter, fbTarget)
 			detail := fmt.Sprintf("第 %d 轮抢到 %s", attempt, res.Outcome.Hardware)
 			if usedFallback {
 				detail += "（保底显卡）"
 			}
-			if res.UsedStandardRAM {
+			if res.UsedStandardRAM && res.AllocatedOption != core.AccA100Std {
 				detail += "（标准内存）"
 			}
 			logQueueOnce(res.Outcome.Hardware, usedFallback, res.UsedStandardRAM, core.AllocTagSuccess, detail)
-			s.handlePostAllocation(acc, res.Outcome.Hardware, usedFallback, res.UsedStandardRAM)
+			s.handlePostAllocation(acc, res.Outcome.Hardware, usedFallback, res.UsedStandardRAM, res.AllocatedOption)
 			return
 		}
 		if !owned || ctx.Err() != nil {

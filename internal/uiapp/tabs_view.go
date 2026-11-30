@@ -24,10 +24,13 @@ func (m *MainUI) renderSmartStrategyDetails(c *ui.Context, pal Palette, acc core
 	var note string
 	var noteCol ui.Color = pal.TextMuted
 	switch {
-	case isH3Orig && !acc.AllowCrossModelFallback:
-		note = "显存保护已开启：H3 原版 (31B) 仅抢高显存大卡，不会自动降级到 L4。"
-	case isH3Orig && acc.AllowCrossModelFallback:
-		note = fmt.Sprintf("已允许跨模型保底：前 %d 轮主攻大卡，第 %d 轮起自动加入 %s 保底并切轻量 GGUF。", fbRounds, fbRounds+1, fbTarget.ShortChipLabel())
+	case acc.EnableGPUOverrides && len(acc.GPUOverrides) > 0:
+		note = fmt.Sprintf("已开启按显卡切换配置（%d 条规则），开机后将按实测显卡规格自动加载对应方案，未指定显卡沿用默认配置。", len(acc.GPUOverrides))
+		noteCol = pal.Amber
+	case isH3Orig && !fbOn:
+		note = "显存保护已开启：H3 原版 (31B) 仅抢高显存大卡，不会自动降级到 L4；如需 L4 保底自动切轻量版，可在下方「按抢到的显卡切换配置」添加规则。"
+	case isH3Orig && fbOn:
+		note = fmt.Sprintf("已允许跨模型保底：前 %d 轮主攻大卡，第 %d 轮起自动加入 %s 保底并按对应显卡规则部署。", fbRounds, fbRounds+1, fbTarget.ShortChipLabel())
 		noteCol = pal.Amber
 	case fbOn:
 		note = fmt.Sprintf("已启用安全保底：前 %d 轮主攻大卡，第 %d 轮起自动加入 %s 保底。", fbRounds, fbRounds+1, fbTarget.ShortChipLabel())
@@ -39,25 +42,6 @@ func (m *MainUI) renderSmartStrategyDetails(c *ui.Context, pal Palette, acc core
 		DrawPrecisionLED(c, pal.Amber, 10)
 		ui.Text(c, note).FontSize(12).TextColor(noteCol).Grow(1)
 	})
-
-	if isH3Orig {
-		allowFB := acc.AllowCrossModelFallback
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Cursor(ui.CursorPointer).OnClick(func() {
-				cp := acc
-				cp.AllowCrossModelFallback = !acc.AllowCrossModelFallback
-				m.Svc.UpdateAccount(cp)
-			}).Children(func() {
-				ui.Text(c, "大卡 2 轮无货时，允许保底开 L4 并自动切轻量 GGUF").FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "默认关闭以保留 31B 原版满血画质；开启后若大卡抢不到，将改开 L4 并自动切为轻量 GGUF").FontSize(11.5).TextColor(pal.TextMuted)
-			})
-			if ui.Switch(c, &allowFB).Clicked() || allowFB != acc.AllowCrossModelFallback {
-				cp := acc
-				cp.AllowCrossModelFallback = allowFB
-				m.Svc.UpdateAccount(cp)
-			}
-		})
-	}
 }
 
 func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc core.AccountProfile) {
@@ -142,7 +126,7 @@ func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc 
 
 	if acc.SupportsHighMem() {
 		hm := acc.HighMem
-		if ui.Checkbox(c, &hm, "申请时同时请求高内存形态 (High-RAM)").Clicked() || hm != acc.HighMem {
+		if ui.Checkbox(c, &hm, "申请时同时请求高内存形态 (High-RAM · 作用于 G4 / H100 / T4)").Clicked() || hm != acc.HighMem {
 			cp := acc
 			cp.HighMem = hm
 			m.Svc.UpdateAccount(cp)
@@ -166,35 +150,39 @@ func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc 
 	})
 
 	if acc.QueueFallbackEnabled {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "前").FontSize(12.5).TextColor(pal.TextMuted)
-			for _, r := range []int{1, 2, 3, 4} {
-				rVal := r
-				var tint *ui.Color
-				if acc.QueueFallbackAfterRounds == rVal {
-					t := pal.Amber
-					tint = &t
+		ui.Column(c).FillWidth().Gap(8).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "前").FontSize(12.5).TextColor(pal.TextMuted)
+				for _, r := range []int{1, 2, 3, 4} {
+					rVal := r
+					var tint *ui.Color
+					if acc.QueueFallbackAfterRounds == rVal {
+						t := pal.Amber
+						tint = &t
+					}
+					SmallActionButton(c, pal, fmt.Sprintf("%d轮", rVal), tint, false, func() {
+						cp := acc
+						cp.QueueFallbackAfterRounds = rVal
+						m.Svc.UpdateAccount(cp)
+					})
 				}
-				SmallActionButton(c, pal, fmt.Sprintf("%d轮", rVal), tint, false, func() {
-					cp := acc
-					cp.QueueFallbackAfterRounds = rVal
-					m.Svc.UpdateAccount(cp)
-				})
-			}
-			ui.Text(c, "后加入保底：").FontSize(12.5).TextColor(pal.TextMuted)
-			for _, cand := range core.EligibleFallbackTargetsWithAllowed(acc.QueueTargets, queueables) {
-				cOpt := cand
-				var tint *ui.Color
-				if acc.QueueFallbackTarget == cOpt {
-					t := pal.Emerald
-					tint = &t
+				ui.Text(c, "未抢到后加入保底显卡：").FontSize(12.5).TextColor(pal.TextMuted)
+			})
+			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				for _, cand := range core.EligibleFallbackTargetsWithAllowed(acc.QueueTargets, queueables) {
+					cOpt := cand
+					var tint *ui.Color
+					if acc.QueueFallbackTarget == cOpt {
+						t := pal.Emerald
+						tint = &t
+					}
+					SmallActionButton(c, pal, cOpt.ShortChipLabel(), tint, false, func() {
+						cp := acc
+						cp.QueueFallbackTarget = cOpt
+						m.Svc.UpdateAccount(cp)
+					})
 				}
-				SmallActionButton(c, pal, cOpt.ShortChipLabel(), tint, false, func() {
-					cp := acc
-					cp.QueueFallbackTarget = cOpt
-					m.Svc.UpdateAccount(cp)
-				})
-			}
+			})
 		})
 	}
 }
@@ -856,7 +844,63 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		})
 	}
 
-	// 4. Compact About Strip
+	// 4. Application Auto-Update Card
+	SectionCard(c, pal, "应用更新", "当前版本 v"+app.AppVersion, func() {
+		autoUp := vs.AutoCheckUpdates
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
+				ui.Text(c, "自动检查新版本").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, "启动与每 12 小时自动检测 GitHub Releases，发现新版在顶部提示（不会后台偷偷下载或强行重启）").FontSize(12).TextColor(pal.TextMuted)
+			})
+			if ui.Switch(c, &autoUp).Clicked() || autoUp != vs.AutoCheckUpdates {
+				m.Svc.UpdateSettings(func(s *core.AppSettings) { s.AutoCheckUpdates = autoUp })
+			}
+		})
+
+		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
+				statusLine := "点击右侧可立即检查 GitHub Releases 新版本"
+				statusColor := pal.TextMuted
+				switch {
+				case vs.UpdateInstalling:
+					statusLine = vs.UpdateStatusText
+					if statusLine == "" {
+						statusLine = "正在下载校验并准备重启升级…"
+					}
+					statusColor = pal.Emerald
+				case vs.UpdateChecking:
+					statusLine = "正在检查新版本…"
+					statusColor = pal.TextPrimary
+				case vs.AvailableUpdate != nil:
+					statusLine = fmt.Sprintf("发现新版本 v%s：%s", vs.AvailableUpdate.Version, vs.AvailableUpdate.SummaryLine())
+					statusColor = pal.Amber
+				case vs.UpdateError != "":
+					statusLine = "上次检查异常：" + vs.UpdateError
+					statusColor = pal.Coral
+				case vs.LastUpdateCheckAt != nil:
+					statusLine = fmt.Sprintf("已是最新版本 v%s（上次检查 %s）", app.AppVersion, vs.LastUpdateCheckAt.Format("15:04"))
+					statusColor = pal.TextPrimary
+				}
+				ui.Text(c, statusLine).FontSize(12.5).TextColor(statusColor)
+				if vs.SkippedUpdateVersion != "" && vs.AvailableUpdate == nil {
+					ui.Text(c, fmt.Sprintf("已忽略 v%s 的自动提示，点击「立即检查更新」可重新显示", vs.SkippedUpdateVersion)).FontSize(11.5).TextColor(pal.TextFaint)
+				}
+			})
+			ActionBtn(c, pal, "立即检查更新", nil, "refresh", false, vs.UpdateChecking || vs.UpdateInstalling, func() {
+				go m.Svc.CheckForUpdates(true)
+			})
+			if vs.AvailableUpdate != nil && !vs.UpdateInstalling {
+				a := pal.Amber
+				ActionBtn(c, pal, "立即下载并重启升级", &a, "", false, false, func() {
+					m.Svc.RequestInstallUpdate()
+				})
+			}
+		})
+	})
+
+	// 5. Compact About Strip
 	SectionCard(c, pal, "", "", func() {
 		ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
 			if appIconBitmap != nil {

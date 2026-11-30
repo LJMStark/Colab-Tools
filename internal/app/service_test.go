@@ -108,7 +108,7 @@ func TestPhaseSettlementPostAllocAndStopVerification(t *testing.T) {
 	svc.Engine = colab.NewEngine(fr, svc.Vault)
 
 	// 1. handlePostAllocation must settle PhaseStarting -> PhaseRunning
-	svc.handlePostAllocation(acc, "L4", false, false)
+	svc.handlePostAllocation(acc, "L4", false, false, core.AccL4)
 	got := svc.StateFor(acc.ID)
 	if !got.Phase.IsRunning() || got.ActiveEndpoint != "m-s-abc123" {
 		t.Fatalf("expected PhaseStarting to settle into PhaseRunning, got phase=%+v ep=%q", got.Phase, got.ActiveEndpoint)
@@ -456,7 +456,7 @@ func TestFailureNotificationsTestNotificationAndTrayLiveStatus(t *testing.T) {
 	mu.Lock()
 	notices = nil
 	mu.Unlock()
-	svc.handlePostAllocation(pureAcc, "L4", false, false)
+	svc.handlePostAllocation(pureAcc, "L4", false, false, core.AccL4)
 	mu.Lock()
 	if len(notices) != 1 || notices[0].title != "抢到 L4 了！" || !strings.Contains(notices[0].body, "已开机就绪") {
 		t.Fatalf("unexpected pure-boot post-alloc notice: %+v", notices)
@@ -806,7 +806,7 @@ func TestCrossModelFallbackDoesNotMutateAccountAndQuickActions(t *testing.T) {
 	}
 	svc.Engine = colab.NewEngine(fr, svc.Vault)
 
-	svc.handlePostAllocation(acc, "L4", true, false)
+	svc.handlePostAllocation(acc, "L4", true, false, core.AccL4)
 	defer svc.Shutdown()
 
 	// Original account config MUST still be H3VariantOriginal (31B)
@@ -2276,8 +2276,8 @@ func TestBindingUsesEligibleGPUsAndPopulatesInitialBalance(t *testing.T) {
 	if acc.HasHighTierGPU() {
 		t.Fatalf("expected HasHighTierGPU=false, eligible=%v", acc.EligibleAccelerators)
 	}
-	if targets := core.EffectiveQueueTargets(acc); len(targets) != 2 || targets[0] != core.AccA100 || targets[1] != core.AccL4 {
-		t.Fatalf("expected A100->L4 queue targets, got %v", targets)
+	if targets := core.EffectiveQueueTargets(acc); len(targets) != 3 || targets[0] != core.AccA100High || targets[1] != core.AccA100Std || targets[2] != core.AccL4 {
+		t.Fatalf("expected A100_HIGH->A100_STD->L4 queue targets, got %v", targets)
 	}
 	rt := svc.StateFor(acc.ID)
 	if rt.LastUsageFetchAt == nil || rt.CUBalance != 200.0 {
@@ -2624,5 +2624,87 @@ func TestCodexReviewHardeningGraceDownloadStalePromptAndIncompatibleHardware(t *
 	svc.StartAccountSession(incompat.ID)
 	if svc.StateFor(incompat.ID).Phase.IsQueuing() {
 		t.Fatal("StartAccountSession must block H3 31B Original when account only has L4/T4 and cross-model fallback is off")
+	}
+}
+
+func TestGPUOverridePostAllocationVRAMDispatchAndSessionLock(t *testing.T) {
+	svc := NewService(true)
+	defer svc.Shutdown()
+	var notifications []string
+	svc.NotifySender = func(title, body string) {
+		notifications = append(notifications, title+"|"+body)
+	}
+
+	// Default preset is H3 Flash, but A100_HIGH maps to Qwen3-32B LLM and A100_STD maps to Qwen2.5-Coder-14B LLM.
+	// Simulate requesting A100_HIGH and Colab allocating a 40GB VRAM A100 -> must dispatch A100_STD rule (14B) without mutating default preset!
+	acc := core.NewDefaultAccountProfile("OverrideUser", "ov@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	acc.DeployRecipe = core.RecipeH3Video
+	acc.H3Variant = core.H3VariantFlash
+	acc.UseGoogleDrive = false
+	acc.EnableGPUOverrides = true
+	acc.GPUOverrides = []core.GPUOverrideRule{
+		{ID: "r-a100-80", Accelerators: []core.AcceleratorOption{core.AccA100High}, DeployRecipe: core.RecipeLLMProxy, LLMPreset: core.LLMPresetQwen3_32B},
+		{ID: "r-a100-40", Accelerators: []core.AcceleratorOption{core.AccA100Std}, DeployRecipe: core.RecipeLLMProxy, LLMPreset: core.LLMPresetCoder14B},
+	}
+	acc.Sanitize()
+	svc.Settings.Accounts = []core.AccountProfile{acc}
+	svc.Settings.SelectedAccountID = acc.ID
+	svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+	var capturedDeployEnv map[string]string
+	b64Re := regexp.MustCompile(`base64\.b64decode\("([A-Za-z0-9+/=]+)"\)`)
+	fr := &fakeRunner{}
+	fr.onShellOpts = func(cmd string, opts runner.RunOptions) runner.Result {
+		switch {
+		case strings.Contains(cmd, "usage"):
+			return runner.Result{ExitCode: 0, Stdout: "Current balance: 500.00 compute units\nUsage rate: 12.00/hr\nActive assignments: 1\n"}
+		case strings.Contains(cmd, "sessions"):
+			return runner.Result{ExitCode: 0, Stdout: "[" + acc.SessionName + "] ep-a100-40 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"}
+		case strings.Contains(cmd, "exec") && strings.Contains(opts.Stdin, "nvidia-smi"):
+			return runner.Result{ExitCode: 0, Stdout: "NV=NVIDIA A100-SXM4-40GB, 512, 40960, 2\nCPU=5\nMEM=4096,85504\nUPTIME=30\nHEALTH=\nDEPLOY_ALIVE=0\nDRIVE_MOUNTED=0\nTEMP_OUT_VIDEOS=0\n"}
+		case strings.Contains(cmd, "exec") && strings.Contains(opts.Stdin, "DEPLOY_LAUNCHED=1"):
+			matches := b64Re.FindAllStringSubmatch(opts.Stdin, -1)
+			if len(matches) >= 2 {
+				if rawEnv, err := base64.StdEncoding.DecodeString(matches[1][1]); err == nil {
+					_ = json.Unmarshal(rawEnv, &capturedDeployEnv)
+				}
+			}
+			return runner.Result{ExitCode: 0, Stdout: "DEPLOY_LAUNCHED=1\n"}
+		default:
+			return runner.Result{ExitCode: 0}
+		}
+	}
+	svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+	svc.handlePostAllocation(acc, "A100 高配", false, false, core.AccA100High)
+
+	if capturedDeployEnv == nil {
+		t.Fatal("expected built-in LLM deploy script launched for matched A100_STD rule")
+	}
+	if capturedDeployEnv["HF_REPO"] != "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF" || capturedDeployEnv["MODEL_ALIAS"] != "qwen2.5-coder-14b" {
+		t.Fatalf("expected 40GB A100 to dispatch A100_STD 14B rule instead of 32B, got env=%+v", capturedDeployEnv)
+	}
+	if capturedDeployEnv["COLAB_MATCHED_RULE_ID"] != "r-a100-40" {
+		t.Fatalf("expected COLAB_MATCHED_RULE_ID=r-a100-40, got %+v", capturedDeployEnv)
+	}
+	// Verify default next-boot preset on AccountProfile remained H3 Flash untouched
+	savedAcc, _ := svc.SelectedAccount()
+	if savedAcc.DeployRecipe != core.RecipeH3Video || savedAcc.H3Variant != core.H3VariantFlash {
+		t.Fatalf("default account preset must NOT be mutated by GPU override dispatch, got recipe=%v variant=%v", savedAcc.DeployRecipe, savedAcc.H3Variant)
+	}
+	// Verify running session is locked to LLM Proxy + matched rule + InFlight persisted
+	rt := svc.StateFor(acc.ID)
+	if !rt.SessionLocked || rt.SessionRecipe != core.RecipeLLMProxy || !rt.SessionEnableLLM || rt.SessionMatchedRuleID != "r-a100-40" {
+		t.Fatalf("expected session locked to matched LLM rule, got locked=%v recipe=%v llm=%v rule=%q", rt.SessionLocked, rt.SessionRecipe, rt.SessionEnableLLM, rt.SessionMatchedRuleID)
+	}
+	found40GNotice := false
+	for _, n := range notifications {
+		if strings.Contains(n, "40G") {
+			found40GNotice = true
+			break
+		}
+	}
+	if !found40GNotice {
+		t.Fatalf("expected notification explaining 40G actual VRAM match, got %v", notifications)
 	}
 }

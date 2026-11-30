@@ -15,11 +15,11 @@ import (
 
 func TestHistoryEnumDisplayNamesAndPath(t *testing.T) {
 	shutdownCases := map[core.ShutdownReason]string{
-		core.ShutdownManual:         "手动关机",
-		core.ShutdownAutoIdle:       "空闲自动关机",
-		core.ShutdownBatchStop:      "全部关机止损",
-		core.ShutdownCapReached:     "24h 上限",
-		core.ShutdownExternalOrLost: "外部或异常断开",
+		core.ShutdownManual:          "手动关机",
+		core.ShutdownAutoIdle:        "空闲自动关机",
+		core.ShutdownBatchStop:       "全部关机止损",
+		core.ShutdownCapReached:      "24h 上限",
+		core.ShutdownExternalOrLost:  "外部或异常断开",
 		core.ShutdownReason("other"): "other",
 	}
 	for in, want := range shutdownCases {
@@ -29,11 +29,11 @@ func TestHistoryEnumDisplayNamesAndPath(t *testing.T) {
 	}
 
 	allocCases := map[core.AllocationOutcomeTag]string{
-		core.AllocTagSuccess:     "抢到",
-		core.AllocTagShortage:    "缺货",
-		core.AllocTagRateLimited: "限流冷却",
-		core.AllocTagCancelled:   "已取消",
-		core.AllocTagError:       "异常失败",
+		core.AllocTagSuccess:           "抢到",
+		core.AllocTagShortage:          "缺货",
+		core.AllocTagRateLimited:       "限流冷却",
+		core.AllocTagCancelled:         "已取消",
+		core.AllocTagError:             "异常失败",
 		core.AllocationOutcomeTag("x"): "x",
 	}
 	for in, want := range allocCases {
@@ -43,9 +43,9 @@ func TestHistoryEnumDisplayNamesAndPath(t *testing.T) {
 	}
 
 	billingCases := map[core.BillingBasis]string{
-		core.BillingMeasured:  "实测",
-		core.BillingEstimated: "估算",
-		core.BillingFree:      "免费",
+		core.BillingMeasured:   "实测",
+		core.BillingEstimated:  "估算",
+		core.BillingFree:       "免费",
 		core.BillingBasis("y"): "y",
 	}
 	for in, want := range billingCases {

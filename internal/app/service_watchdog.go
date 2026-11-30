@@ -31,9 +31,9 @@ func (s *Service) upsertInFlight(rec core.HistoryRecord) {
 	}
 }
 
-func (s *Service) flushInFlightSessions() {
+func (s *Service) flushInFlightSessions() error {
 	if s.History == nil {
-		return
+		return nil
 	}
 	now := time.Now()
 	s.mu.RLock()
@@ -45,9 +45,13 @@ func (s *Service) flushInFlightSessions() {
 		}
 	}
 	s.mu.RUnlock()
+	var firstErr error
 	for _, rec := range recs {
-		_ = s.History.UpsertInFlight(rec)
+		if err := s.History.UpsertInFlight(rec); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
+	return firstErr
 }
 
 func mapShutdownReason(reason string) core.ShutdownReason {
@@ -146,35 +150,49 @@ func buildInFlightRecordLocked(acc core.AccountProfile, rt core.AccountRuntimeSt
 		gracePtr = &g
 	}
 	return &core.HistoryRecord{
-		ID:                    deterministicSessionRecordID(acc.ID, rt.ActiveEndpoint, startedAt),
-		Kind:                  core.HistoryKindSession,
-		InFlight:              true,
-		AccountID:             acc.ID,
-		AccountName:           acc.DisplayName,
-		AccountColor:          acc.ColorTag,
-		SessionName:           acc.SessionName,
-		Endpoint:              rt.ActiveEndpoint,
-		StartedAt:             startedAt,
-		Hardware:              hw,
-		HighMem:               core.EffectiveUseHighMem(effAcc) && !rt.SessionUsedStandardRAM,
-		RecipeLabel:           recipeLabelForSession(effAcc, rt.SessionModelDowngraded),
-		ConsumedCU:            estCU,
-		FallbackUsed:          rt.SessionFallbackUsed,
-		ModelDowngraded:       rt.SessionModelDowngraded,
-		StartBalance:          rt.SessionStartBalance,
-		StartBalanceValid:     rt.SessionStartBalanceValid,
-		Adopted:               rt.SessionAdopted,
-		MaxAssignments:        rt.SessionMaxAssignments,
-		MeasuredSingleRate:    rt.SessionMeasuredSingleRate,
-		LastSampleAt:          &sampleAt,
-		LastUptimeSec:         rt.SessionUptimeSec,
-		UsedStandardRAM:       rt.SessionUsedStandardRAM,
-		SessionRecipe:         effAcc.DeployRecipe,
-		SessionH3Variant:      effAcc.H3Variant,
-		SessionWorkloadKind:   effAcc.WorkloadKind,
-		SessionEnableLLM:      effAcc.EnableLLMModule,
-		SessionIdleTimeoutMin: rt.EffectiveSessionIdleTimeout(acc),
-		TempGuardGraceUntil:   gracePtr,
+		ID:                       deterministicSessionRecordID(acc.ID, rt.ActiveEndpoint, startedAt),
+		Kind:                     core.HistoryKindSession,
+		InFlight:                 true,
+		AccountID:                acc.ID,
+		AccountName:              acc.DisplayName,
+		AccountColor:             acc.ColorTag,
+		SessionName:              acc.SessionName,
+		Endpoint:                 rt.ActiveEndpoint,
+		StartedAt:                startedAt,
+		Hardware:                 hw,
+		HighMem:                  core.EffectiveUseHighMem(effAcc) && !rt.SessionUsedStandardRAM,
+		RecipeLabel:              recipeLabelForSession(effAcc, rt.SessionModelDowngraded),
+		ConsumedCU:               estCU,
+		FallbackUsed:             rt.SessionFallbackUsed,
+		ModelDowngraded:          rt.SessionModelDowngraded,
+		StartBalance:             rt.SessionStartBalance,
+		StartBalanceValid:        rt.SessionStartBalanceValid,
+		Adopted:                  rt.SessionAdopted,
+		MaxAssignments:           rt.SessionMaxAssignments,
+		MeasuredSingleRate:       rt.SessionMeasuredSingleRate,
+		LastSampleAt:             &sampleAt,
+		LastUptimeSec:            rt.SessionUptimeSec,
+		UsedStandardRAM:          rt.SessionUsedStandardRAM,
+		SessionRecipe:            effAcc.DeployRecipe,
+		SessionH3Variant:         effAcc.H3Variant,
+		SessionH3GGUFQuant:       effAcc.H3GGUFQuant,
+		SessionH3CustomHFRepo:    effAcc.H3CustomHFRepo,
+		SessionH3CustomHFFiles:   effAcc.H3CustomHFFiles,
+		SessionH3DriveOnly:       effAcc.H3DriveOnly,
+		SessionProfileComplete:   rt.SessionProfileComplete,
+		SessionWorkloadKind:      effAcc.WorkloadKind,
+		SessionEnableLLM:         effAcc.EnableLLMModule,
+		SessionIdleTimeoutMin:    rt.EffectiveSessionIdleTimeout(acc),
+		SessionRemoteServicePort: effAcc.RemoteServicePort,
+		SessionDriveScriptPath:   effAcc.DriveScriptPath,
+		SessionLLMPreset:         effAcc.LLMPreset,
+		SessionLLMHFRepo:         effAcc.LLMHFRepo,
+		SessionLLMModelAlias:     effAcc.LLMModelAlias,
+		SessionLLMModelFile:      effAcc.LLMModelFile,
+		SessionLLMContextSize:    effAcc.LLMContextSize,
+		SessionMatchedRuleID:     rt.SessionMatchedRuleID,
+		SessionAllocatedOpt:      rt.SessionAllocatedOpt,
+		TempGuardGraceUntil:      gracePtr,
 	}
 }
 
@@ -477,6 +495,13 @@ func (s *Service) applyServerSnapshotLocked(
 
 			s.cancelDeployFlowLocked(accountID)
 			s.clearStaleEndpointPromptsLocked(accountID, primary.Endpoint)
+			// Clear prior endpoint hardware telemetry so a newly assigned GPU never inherits an old 80GB VRAM reading
+			rt.GPUName = ""
+			rt.VRAMUsedMB = 0
+			rt.VRAMTotalMB = 0
+			rt.RAMUsedMB = 0
+			rt.RAMTotalMB = 0
+			rt.GPUUtilPercent = 0
 			rt.PublicURL = ""
 			rt.LLMURLBoundEndpoint = ""
 			rt.DisplayUIURL = ""
@@ -497,12 +522,26 @@ func (s *Service) applyServerSnapshotLocked(
 			if inFlight != nil && inFlight.Endpoint == primary.Endpoint && inFlight.SessionRecipe != "" {
 				rt.SessionRecipe = inFlight.SessionRecipe
 				rt.SessionH3Variant = inFlight.SessionH3Variant
+				rt.SessionH3GGUFQuant = inFlight.SessionH3GGUFQuant
+				rt.SessionH3CustomHFRepo = inFlight.SessionH3CustomHFRepo
+				rt.SessionH3CustomHFFiles = inFlight.SessionH3CustomHFFiles
+				rt.SessionH3DriveOnly = inFlight.SessionH3DriveOnly
+				rt.SessionProfileComplete = inFlight.SessionProfileComplete
 				rt.SessionWorkloadKind = inFlight.SessionWorkloadKind
 				rt.SessionEnableLLM = inFlight.SessionEnableLLM
 				rt.SessionIdleTimeoutMin = inFlight.SessionIdleTimeoutMin
 				if rt.SessionIdleTimeoutMin < 5 {
 					rt.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(acc)
 				}
+				rt.SessionRemoteServicePort = inFlight.SessionRemoteServicePort
+				rt.SessionDriveScriptPath = inFlight.SessionDriveScriptPath
+				rt.SessionLLMPreset = inFlight.SessionLLMPreset
+				rt.SessionLLMHFRepo = inFlight.SessionLLMHFRepo
+				rt.SessionLLMModelAlias = inFlight.SessionLLMModelAlias
+				rt.SessionLLMModelFile = inFlight.SessionLLMModelFile
+				rt.SessionLLMContextSize = inFlight.SessionLLMContextSize
+				rt.SessionMatchedRuleID = inFlight.SessionMatchedRuleID
+				rt.SessionAllocatedOpt = inFlight.SessionAllocatedOpt
 				rt.SessionIsVideoComfy = !rt.SessionEnableLLM && rt.SessionRecipe.IsVideoComfy()
 				if inFlight.TempGuardGraceUntil != nil && !inFlight.TempGuardGraceUntil.IsZero() {
 					rt.WatchdogDeferredForTempOutputs = true
@@ -515,13 +554,49 @@ func (s *Service) applyServerSnapshotLocked(
 				rt.SessionIsVideoComfy = !acc.EnableLLMModule && acc.DeployRecipe.IsVideoComfy()
 				rt.SessionRecipe = acc.DeployRecipe
 				rt.SessionH3Variant = acc.H3Variant
+				rt.SessionH3GGUFQuant = acc.H3GGUFQuant
+				rt.SessionH3CustomHFRepo = acc.H3CustomHFRepo
+				rt.SessionH3CustomHFFiles = acc.H3CustomHFFiles
+				rt.SessionH3DriveOnly = acc.H3DriveOnly
+				rt.SessionProfileComplete = true
 				rt.SessionWorkloadKind = acc.WorkloadKind
 				rt.SessionEnableLLM = acc.EnableLLMModule
 				rt.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(acc)
+				rt.SessionRemoteServicePort = acc.RemoteServicePort
+				rt.SessionDriveScriptPath = acc.DriveScriptPath
+				rt.SessionLLMPreset = acc.LLMPreset
+				rt.SessionLLMHFRepo = acc.LLMHFRepo
+				rt.SessionLLMModelAlias = acc.LLMModelAlias
+				rt.SessionLLMModelFile = acc.LLMModelFile
+				rt.SessionLLMContextSize = acc.LLMContextSize
+				rt.SessionMatchedRuleID = ""
+				rt.SessionAllocatedOpt = ""
 				rt.WatchdogDeferredForTempOutputs = false
 				rt.TempGuardGraceUntil = time.Time{}
 			}
 			rt.AutoOpenedEndpoint = ""
+			if h, ok := s.upgradeHandover[accountID]; ok {
+				delete(s.upgradeHandover, accountID)
+				if h.Endpoint == "" || h.Endpoint == primary.Endpoint {
+					// Suppress redundant browser auto-open / ready alert right after an in-app restart upgrade.
+					rt.AutoOpenedEndpoint = primary.Endpoint
+					if h.WasSSHTunnel && h.IsVideoComfy && h.LocalSSHPort > 0 {
+						if s.pendingHandoverTunnel == nil {
+							s.pendingHandoverTunnel = map[string]upgradeHandoverTunnelTask{}
+						}
+						s.pendingHandoverTunnel[accountID] = upgradeHandoverTunnelTask{
+							endpoint: primary.Endpoint,
+							port:     h.LocalSSHPort,
+						}
+					}
+					if h.IsLLMProxy {
+						if s.pendingHandoverLLMKey == nil {
+							s.pendingHandoverLLMKey = map[string]string{}
+						}
+						s.pendingHandoverLLMKey[accountID] = primary.Endpoint
+					}
+				}
+			}
 			rt.DriveMountedKnown = false
 			rt.DriveActuallyMounted = false
 			rt.EffectiveOutputDir = ""
@@ -593,12 +668,30 @@ func (s *Service) applyServerSnapshotLocked(
 	rt.DownloadingOutput = false
 	rt.SessionIsVideoComfy = false
 	rt.SessionLocked = false
+	rt.SessionProfileComplete = false
 	rt.SessionRecipe = ""
 	rt.SessionH3Variant = ""
+	rt.SessionH3GGUFQuant = ""
+	rt.SessionH3CustomHFRepo = ""
+	rt.SessionH3CustomHFFiles = ""
+	rt.SessionH3DriveOnly = false
 	rt.SessionWorkloadKind = ""
 	rt.SessionEnableLLM = false
 	rt.SessionIdleTimeoutMin = 0
+	rt.SessionRemoteServicePort = 0
+	rt.SessionDriveScriptPath = ""
+	rt.SessionLLMPreset = ""
+	rt.SessionLLMHFRepo = ""
+	rt.SessionLLMModelAlias = ""
+	rt.SessionLLMModelFile = ""
+	rt.SessionLLMContextSize = 0
+	rt.SessionMatchedRuleID = ""
+	rt.SessionAllocatedOpt = ""
 	rt.AutoOpenedEndpoint = ""
+	delete(s.upgradeHandover, accountID)
+	delete(s.pendingHandoverTunnel, accountID)
+	delete(s.handoverTunnelInFlight, accountID)
+	delete(s.pendingHandoverLLMKey, accountID)
 	rt.DriveMountedKnown = false
 	rt.DriveActuallyMounted = false
 	rt.EffectiveOutputDir = ""
@@ -1628,6 +1721,20 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		s.notifyUI()
 		if action == "primary" && promptCopy.AccountID != "" {
 			s.OpenColabWebHome(promptCopy.AccountID)
+		}
+	case core.PromptConfirmUpgrade:
+		s.actionPrompt = nil
+		s.mu.Unlock()
+		s.notifyUI()
+		if action == "primary" {
+			go s.performUpdateInstall()
+		}
+	case core.PromptUpdateManualGuide:
+		s.actionPrompt = nil
+		s.mu.Unlock()
+		s.notifyUI()
+		if (action == "primary" || action == "open_url") && promptCopy.URL != "" && opener != nil {
+			opener(promptCopy.URL)
 		}
 	default:
 		s.actionPrompt = nil

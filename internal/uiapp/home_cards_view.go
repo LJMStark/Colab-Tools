@@ -3,12 +3,15 @@ package uiapp
 import (
 	"fmt"
 	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/LJMStark/Colab-Tools/internal/app"
 	"github.com/LJMStark/Colab-Tools/internal/core"
 	"github.com/egoist/mygo/ui"
+	"github.com/google/uuid"
 )
 
 const homeBentoCardHeight float32 = 196
@@ -773,6 +776,90 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 				})
 			}
 		})
+	} else if acc.DeployRecipe == core.RecipeLLMProxy {
+		curPreset := acc.LLMPreset
+		if curPreset == "" {
+			if strings.TrimSpace(acc.LLMHFRepo) != "" {
+				curPreset = core.LLMPresetCustom
+			} else {
+				curPreset = core.LLMPresetDefault14B
+			}
+		}
+		_, effAlias, _, _ := core.EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
+		if effAlias == "" {
+			effAlias = "qwen2.5-14b"
+		}
+		SectionCard(c, pal, "大模型代理模型配置", effAlias, func() {
+			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+				for _, spec := range core.AllLLMPresets {
+					sp := spec
+					ChipToggle(c, pal, sp.Label, curPreset == sp.ID, false, func() {
+						cp := acc
+						cp.LLMPreset = sp.ID
+						cp.LLMHFRepo = ""
+						cp.LLMModelAlias = ""
+						m.LLMRepoDraft = ""
+						m.LLMAliasDraft = ""
+						m.Svc.UpdateAccount(cp)
+					})
+				}
+				ChipToggle(c, pal, "自定义 HF 仓库", curPreset == core.LLMPresetCustom, false, func() {
+					cp := acc
+					cp.LLMPreset = core.LLMPresetCustom
+					m.Svc.UpdateAccount(cp)
+				})
+			})
+			if sp, ok := core.LookupLLMPreset(curPreset); ok {
+				ui.Text(c, fmt.Sprintf("%s · 仓库 %s（按显存自动匹配量化与上下文，下方可覆盖文件/上下文）", sp.Subtitle, sp.HFRepo)).FontSize(11.5).TextColor(pal.TextMuted)
+			}
+			if curPreset == core.LLMPresetCustom {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.TextInput(c, &m.LLMRepoDraft).Placeholder("HuggingFace GGUF 仓库，如 owner/repo").Grow(1)
+					ui.TextInput(c, &m.LLMAliasDraft).Placeholder("模型别名，如 qwen3-32b").Width(180)
+				})
+			}
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.TextInput(c, &m.LLMFileDraft).Placeholder("可选指定 .gguf 文件名（留空自动挑量化）").Grow(1)
+				ui.TextInput(c, &m.LLMCtxDraft).Placeholder("可选上下文如 65536").Width(150)
+				SmallActionButton(c, pal, "保存模型配置", &pal.Amber, false, func() {
+					cp := acc
+					if curPreset == core.LLMPresetCustom {
+						repo := strings.TrimSpace(m.LLMRepoDraft)
+						alias := strings.TrimSpace(m.LLMAliasDraft)
+						if !core.IsValidHFRepo(repo) {
+							m.Svc.ShowToast("请输入合法的 HuggingFace 仓库（格式 owner/repo）")
+							return
+						}
+						if alias != "" && !core.IsValidModelAlias(alias) {
+							m.Svc.ShowToast("模型别名包含非法字符")
+							return
+						}
+						cp.LLMPreset = core.LLMPresetCustom
+						cp.LLMHFRepo = repo
+						cp.LLMModelAlias = alias
+					}
+					file := strings.TrimSpace(m.LLMFileDraft)
+					if file != "" && !core.IsValidGGUFFileName(file) {
+						m.Svc.ShowToast("指定文件名须为合法单文件 .gguf 名称（不可含路径分隔符）")
+						return
+					}
+					cp.LLMModelFile = file
+					ctxRaw := strings.TrimSpace(m.LLMCtxDraft)
+					if ctxRaw == "" {
+						cp.LLMContextSize = 0
+					} else {
+						ctxVal, err := strconv.Atoi(ctxRaw)
+						if err != nil || core.SanitizeLLMContextSize(ctxVal) == 0 {
+							m.Svc.ShowToast("上下文上限须在 4096 至 524288 之间，或留空自动适配")
+							return
+						}
+						cp.LLMContextSize = ctxVal
+					}
+					m.Svc.UpdateAccount(cp)
+					m.Svc.ShowToast("已保存大模型代理配置")
+				})
+			})
+		})
 	}
 
 	// GPU Strategy & Persistent Queue
@@ -831,6 +918,8 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 		m.renderPersistentQueueSection(c, pal, acc)
 	})
 
+	m.renderGPUOverridesCard(c, pal, acc)
+
 	if acc.DeployRecipe == core.RecipeLLMProxy {
 		m.renderIntegrationsPanel(c, pal, acc, rt)
 	}
@@ -859,6 +948,345 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 			})
 		})
 	}
+}
+
+func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.AccountProfile) {
+	sub := "未开启（全部显卡按主页默认配置加载）"
+	if acc.EnableGPUOverrides {
+		sub = fmt.Sprintf("已开启 · %d 条显卡规则（未指定显卡走默认配置）", len(acc.GPUOverrides))
+	}
+	SectionCard(c, pal, "按抢到的显卡切换配置", sub, func() {
+		enabled := acc.EnableGPUOverrides
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Cursor(ui.CursorPointer).OnClick(func() {
+				cp := acc
+				cp.EnableGPUOverrides = !acc.EnableGPUOverrides
+				m.Svc.UpdateAccount(cp)
+			}).Children(func() {
+				ui.Text(c, "按抢到的显卡自动切换部署方案").FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, "为指定显卡（如 A100 高配 / A100 标准 / L4）绑定专属视频、大模型或脚本配置；A100 开机前按实测显存区分 80G 与 40G。").FontSize(11.5).TextColor(pal.TextMuted)
+			})
+			if ui.Switch(c, &enabled).Clicked() || enabled != acc.EnableGPUOverrides {
+				cp := acc
+				cp.EnableGPUOverrides = enabled
+				m.Svc.UpdateAccount(cp)
+			}
+		})
+
+		if !acc.EnableGPUOverrides {
+			return
+		}
+
+		queueables := acc.EffectiveQueueableAccelerators()
+		claimedBy := map[core.AcceleratorOption]string{}
+		for _, r := range acc.GPUOverrides {
+			for _, opt := range r.Accelerators {
+				claimedBy[opt] = r.ID
+			}
+		}
+
+		for idx, rule := range acc.GPUOverrides {
+			rIdx := idx
+			rCopy := rule
+			draft := m.draftForRule(rCopy)
+			ui.Column(c.Key(rCopy.ID)).FillWidth().Padding(10, 12).Radius(10).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Gap(8).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					aTint := pal.Amber
+					Badge(c, pal, fmt.Sprintf("规则 #%d", rIdx+1), &aTint)
+					ui.Text(c, rCopy.DisplaySummary()).FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary).Grow(1).MaxLines(1).Ellipsis("…")
+					SmallActionButton(c, pal, fmt.Sprintf("删除 #%d", rIdx+1), nil, false, func() {
+						cp := acc
+						rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+						if rIdx >= 0 && rIdx < len(rules) {
+							rules = append(rules[:rIdx], rules[rIdx+1:]...)
+						}
+						cp.GPUOverrides = rules
+						delete(m.RuleDrafts, rCopy.ID)
+						m.Svc.UpdateAccount(cp)
+					})
+				})
+
+				ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "命中显卡：").FontSize(11.5).TextColor(pal.TextMuted)
+					for _, hw := range queueables {
+						hwOpt := hw
+						inThis := slices.Contains(rCopy.Accelerators, hwOpt)
+						owner, taken := claimedBy[hwOpt]
+						takenByOther := taken && owner != rCopy.ID
+						lbl := hwOpt.ShortChipLabel()
+						if takenByOther {
+							lbl += "（已占）"
+						}
+						ChipToggle(c, pal, lbl, inThis, false, func() {
+							if takenByOther {
+								m.Svc.ShowToast(fmt.Sprintf("%s 已被其他规则占用，请先在对应规则取消勾选", hwOpt.ShortChipLabel()))
+								return
+							}
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx < 0 || rIdx >= len(rules) {
+								return
+							}
+							if pos := slices.Index(rules[rIdx].Accelerators, hwOpt); pos >= 0 {
+								rules[rIdx].Accelerators = append(rules[rIdx].Accelerators[:pos], rules[rIdx].Accelerators[pos+1:]...)
+							} else {
+								rules[rIdx].Accelerators = append(rules[rIdx].Accelerators, hwOpt)
+							}
+							cp.GPUOverrides = rules
+							m.Svc.UpdateAccount(cp)
+						})
+					}
+				})
+
+				isScriptMode := rCopy.DeployRecipe == core.RecipeNone && (strings.TrimSpace(rCopy.DriveScriptPath) != "" || strings.TrimSpace(draft.DriveScript) != "")
+				type modeOpt struct {
+					label   string
+					active  bool
+					recipe  core.DeployRecipe
+					variant core.H3Variant
+					script  bool
+				}
+				modeOpts := []modeOpt{
+					{"H3 Flash", rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantFlash, core.RecipeH3Video, core.H3VariantFlash, false},
+					{"H3 原版 31B", rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantOriginal, core.RecipeH3Video, core.H3VariantOriginal, false},
+					{"轻量 GGUF", rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantFlashGGUF, core.RecipeH3Video, core.H3VariantFlashGGUF, false},
+					{"自定义 H3", rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantCustom, core.RecipeH3Video, core.H3VariantCustom, false},
+					{"通用 ComfyUI", rCopy.DeployRecipe == core.RecipeComfyUIGeneral, core.RecipeComfyUIGeneral, "", false},
+					{"大模型代理", rCopy.DeployRecipe == core.RecipeLLMProxy, core.RecipeLLMProxy, "", false},
+					{"自定义脚本", isScriptMode, core.RecipeNone, "", true},
+					{"纯开机", rCopy.DeployRecipe == core.RecipeNone && !isScriptMode, core.RecipeNone, "", false},
+				}
+				ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "加载方案：").FontSize(11.5).TextColor(pal.TextMuted)
+					for _, mo := range modeOpts {
+						opt := mo
+						ChipToggle(c, pal, opt.label, opt.active, false, func() {
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx < 0 || rIdx >= len(rules) {
+								return
+							}
+							rules[rIdx].DeployRecipe = opt.recipe
+							if opt.recipe == core.RecipeH3Video {
+								rules[rIdx].H3Variant = opt.variant
+							}
+							if opt.recipe == core.RecipeLLMProxy && strings.TrimSpace(rules[rIdx].LLMPreset) == "" && strings.TrimSpace(rules[rIdx].LLMHFRepo) == "" {
+								rules[rIdx].LLMPreset = core.LLMPresetCoder14B
+							}
+							if opt.script {
+								if strings.TrimSpace(rules[rIdx].DriveScriptPath) == "" {
+									rules[rIdx].DriveScriptPath = "/content/drive/MyDrive/colab-llm/scripts/start_server.sh"
+								}
+								draft.DriveScript = rules[rIdx].DriveScriptPath
+							} else {
+								rules[rIdx].DriveScriptPath = ""
+								draft.DriveScript = ""
+							}
+							cp.GPUOverrides = rules
+							m.Svc.UpdateAccount(cp)
+						})
+					}
+				})
+
+				// Contextual rule sub-parameters
+				switch {
+				case rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantFlashGGUF:
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "GGUF 精度：").FontSize(11.5).TextColor(pal.TextMuted)
+						for _, q := range []string{"Q4_K_M", "Q6_K", "Q8_0"} {
+							qv := q
+							ChipToggle(c, pal, qv, rCopy.H3GGUFQuant == qv, false, func() {
+								cp := acc
+								rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+								if rIdx < len(rules) {
+									rules[rIdx].H3GGUFQuant = qv
+									cp.GPUOverrides = rules
+									m.Svc.UpdateAccount(cp)
+								}
+							})
+						}
+					})
+				case rCopy.DeployRecipe == core.RecipeH3Video && rCopy.H3Variant == core.H3VariantCustom:
+					driveOnly := rCopy.H3DriveOnly
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						if ui.Checkbox(c, &driveOnly, "仅用 Drive 现成模型").Clicked() || driveOnly != rCopy.H3DriveOnly {
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx < len(rules) {
+								rules[rIdx].H3DriveOnly = driveOnly
+								cp.GPUOverrides = rules
+								m.Svc.UpdateAccount(cp)
+							}
+						}
+					})
+					if !rCopy.H3DriveOnly {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.TextInput(c, &draft.H3Repo).Placeholder("HF 仓库 owner/repo").Width(190)
+							ui.TextInput(c, &draft.H3Files).Placeholder("模型文件名（逗号分隔）").Grow(1)
+							SmallActionButton(c, pal, fmt.Sprintf("保存 #%d", rIdx+1), &pal.Amber, false, func() {
+								repo := strings.TrimSpace(draft.H3Repo)
+								files := core.SanitizeCustomHFFiles(draft.H3Files)
+								if !core.IsValidHFRepo(repo) || files == "" {
+									m.Svc.ShowToast("请填合法 HF 仓库与模型文件名")
+									return
+								}
+								cp := acc
+								rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+								if rIdx < len(rules) {
+									rules[rIdx].H3CustomHFRepo = repo
+									rules[rIdx].H3CustomHFFiles = files
+									cp.GPUOverrides = rules
+									m.Svc.UpdateAccount(cp)
+									m.Svc.ShowToast("已保存该规则的自定义 H3 来源")
+								}
+							})
+						})
+					}
+				case rCopy.DeployRecipe == core.RecipeLLMProxy:
+					curP := rCopy.LLMPreset
+					if curP == "" {
+						if strings.TrimSpace(rCopy.LLMHFRepo) != "" {
+							curP = core.LLMPresetCustom
+						} else {
+							curP = core.LLMPresetCoder14B
+						}
+					}
+					ui.Row(c).FillWidth().Gap(5).Wrap().AlignItems(ui.Center).Children(func() {
+						for _, sp := range core.AllLLMPresets {
+							spec := sp
+							ChipToggle(c, pal, spec.Label, curP == spec.ID, false, func() {
+								cp := acc
+								rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+								if rIdx < len(rules) {
+									rules[rIdx].LLMPreset = spec.ID
+									rules[rIdx].LLMHFRepo = ""
+									rules[rIdx].LLMModelAlias = ""
+									draft.LLMRepo = ""
+									draft.LLMAlias = ""
+									cp.GPUOverrides = rules
+									m.Svc.UpdateAccount(cp)
+								}
+							})
+						}
+						ChipToggle(c, pal, "自定义仓库", curP == core.LLMPresetCustom, false, func() {
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx < len(rules) {
+								rules[rIdx].LLMPreset = core.LLMPresetCustom
+								cp.GPUOverrides = rules
+								m.Svc.UpdateAccount(cp)
+							}
+						})
+					})
+					if curP == core.LLMPresetCustom {
+						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.TextInput(c, &draft.LLMRepo).Placeholder("HF GGUF 仓库 owner/repo").Grow(1)
+							ui.TextInput(c, &draft.LLMAlias).Placeholder("模型别名").Width(140)
+						})
+					}
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c, &draft.LLMFile).Placeholder("可选 .gguf 文件名").Grow(1)
+						ui.TextInput(c, &draft.LLMCtx).Placeholder("可选上下文").Width(110)
+						SmallActionButton(c, pal, fmt.Sprintf("保存 #%d", rIdx+1), &pal.Amber, false, func() {
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx >= len(rules) {
+								return
+							}
+							if curP == core.LLMPresetCustom {
+								repo := strings.TrimSpace(draft.LLMRepo)
+								alias := strings.TrimSpace(draft.LLMAlias)
+								if !core.IsValidHFRepo(repo) {
+									m.Svc.ShowToast("请填写合法的 HF 仓库 owner/repo")
+									return
+								}
+								if alias != "" && !core.IsValidModelAlias(alias) {
+									m.Svc.ShowToast("模型别名格式不合法")
+									return
+								}
+								rules[rIdx].LLMPreset = core.LLMPresetCustom
+								rules[rIdx].LLMHFRepo = repo
+								rules[rIdx].LLMModelAlias = alias
+							} else if rules[rIdx].LLMPreset == "" {
+								rules[rIdx].LLMPreset = curP
+							}
+							f := strings.TrimSpace(draft.LLMFile)
+							if f != "" && !core.IsValidGGUFFileName(f) {
+								m.Svc.ShowToast("指定文件名须为合法 .gguf 单文件名")
+								return
+							}
+							rules[rIdx].LLMModelFile = f
+							ctxS := strings.TrimSpace(draft.LLMCtx)
+							if ctxS == "" {
+								rules[rIdx].LLMContextSize = 0
+							} else {
+								v, err := strconv.Atoi(ctxS)
+								if err != nil || core.SanitizeLLMContextSize(v) == 0 {
+									m.Svc.ShowToast("上下文上限须在 4096 至 524288 之间")
+									return
+								}
+								rules[rIdx].LLMContextSize = v
+							}
+							cp.GPUOverrides = rules
+							m.Svc.UpdateAccount(cp)
+							m.Svc.ShowToast("已保存该显卡规则的模型配置")
+						})
+					})
+				case isScriptMode:
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c, &draft.DriveScript).Placeholder("/content/drive/MyDrive/.../start.sh").Grow(1)
+						ui.TextInput(c, &draft.RemotePort).Placeholder("端口").Width(72)
+						SmallActionButton(c, pal, fmt.Sprintf("保存 #%d", rIdx+1), &pal.Amber, false, func() {
+							cp := acc
+							rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+							if rIdx >= len(rules) {
+								return
+							}
+							rules[rIdx].DriveScriptPath = strings.TrimSpace(draft.DriveScript)
+							if ps := strings.TrimSpace(draft.RemotePort); ps != "" {
+								p, err := strconv.Atoi(ps)
+								if err != nil || p < 1024 || p > 65535 {
+									m.Svc.ShowToast("端口须在 1024–65535 之间")
+									return
+								}
+								rules[rIdx].RemoteServicePort = p
+							} else {
+								rules[rIdx].RemoteServicePort = 0
+							}
+							cp.GPUOverrides = rules
+							m.Svc.UpdateAccount(cp)
+							m.Svc.ShowToast("已保存该显卡规则的启动脚本")
+						})
+					})
+				}
+			})
+		}
+
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			SmallActionButton(c, pal, "+ 添加显卡指定规则", &pal.Amber, false, func() {
+				cp := acc
+				rules := core.CloneGPUOverrideRules(cp.GPUOverrides)
+				var pick []core.AcceleratorOption
+				for _, hw := range queueables {
+					if _, taken := claimedBy[hw]; !taken {
+						pick = []core.AcceleratorOption{hw}
+						break
+					}
+				}
+				rules = append(rules, core.GPUOverrideRule{
+					ID:           "gpu-rule-" + uuid.New().String()[:8],
+					Accelerators: pick,
+					DeployRecipe: core.RecipeH3Video,
+					H3Variant:    core.H3VariantFlashGGUF,
+					H3GGUFQuant:  "Q4_K_M",
+				})
+				cp.GPUOverrides = rules
+				m.Svc.UpdateAccount(cp)
+			})
+			ui.Spacer(c)
+			ui.Text(c, "每张显卡最多归属一条规则，其余走主页默认配置").FontSize(11.5).TextColor(pal.TextMuted)
+		})
+	})
 }
 
 // MARK: - Unified Bottom Table: Accounts & Running Cloud Machines
@@ -1020,10 +1448,10 @@ func (m *MainUI) collectRunningMachineRows(accounts []core.AccountProfile) ([]ru
 }
 
 // renderAccountsAndMachinesTable renders a single unified bottom table on the Home page:
-// - Hidden when single-account and 0 running machines.
-// - Single-account with running machines: shows running machines (including web-manual ones).
-// - Multi-account (2+): shows every bound account in one row with its primary GPU/VRAM/CU/rate,
-//   plus any extra/web-manual machines nested right underneath as distinct sub-rows.
+//   - Hidden when single-account and 0 running machines.
+//   - Single-account with running machines: shows running machines (including web-manual ones).
+//   - Multi-account (2+): shows every bound account in one row with its primary GPU/VRAM/CU/rate,
+//     plus any extra/web-manual machines nested right underneath as distinct sub-rows.
 func (m *MainUI) renderAccountsAndMachinesTable(c *ui.Context, pal Palette, selected core.AccountProfile) {
 	accounts := m.Svc.AccountsSnapshot()
 	runningRows, totalRate, hasRateSample := m.collectRunningMachineRows(accounts)

@@ -19,6 +19,7 @@ import (
 	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/LJMStark/Colab-Tools/internal/integrations"
 	"github.com/LJMStark/Colab-Tools/internal/runner"
+	"github.com/LJMStark/Colab-Tools/internal/updater"
 	"github.com/LJMStark/Colab-Tools/internal/vault"
 	"github.com/egoist/mygo"
 )
@@ -52,6 +53,15 @@ type ViewStateSnapshot struct {
 	ThemePreference        string
 	StatusBarMode          core.StatusBarDisplayMode
 	EnableNotifications    bool
+	AutoCheckUpdates       bool
+	SkippedUpdateVersion   string
+	AvailableUpdate        *updater.ReleaseInfo
+	UpdateChecking         bool
+	UpdateInstalling       bool
+	UpdateProgress         float64
+	UpdateStatusText       string
+	UpdateError            string
+	LastUpdateCheckAt      *time.Time
 	CLIInstalled           bool
 	IsCheckingEnv          bool
 	IsInstallingCLI        bool
@@ -97,6 +107,23 @@ type Service struct {
 	ToastMessage string
 	toastTimer   *time.Timer
 
+	AvailableUpdate        *updater.ReleaseInfo
+	UpdateChecking         bool
+	UpdateInstalling       bool
+	UpdateProgress         float64
+	UpdateStatusText       string
+	UpdateError            string
+	LastUpdateCheckAt      *time.Time
+	UpdateClient           *updater.Client
+	UpdateInstaller        func(ctx context.Context, info updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
+	OnRequestUpgradeQuit   func()
+	upgradeHandover        map[string]updater.UpgradeHandoverAccount
+	pendingHandoverTunnel  map[string]upgradeHandoverTunnelTask
+	handoverTunnelInFlight map[string]string
+	pendingHandoverLLMKey  map[string]string
+	updateCheckInitDelay   time.Duration
+	updateCheckInterval    time.Duration
+
 	ActiveQueueAccountID string
 	activeQueueToken     string
 	queueCancels         map[string]queueHandle
@@ -104,21 +131,21 @@ type Service struct {
 	cliInstallCancel context.CancelFunc
 	cliInstallToken  string
 
-	refreshing             map[string]bool
-	stoppingSessions       map[string]bool
-	sshStarting            map[string]bool
-	lastManualFetch        time.Time
-	sshTunnels             map[string]*exec.Cmd
-	sshADCPaths            map[string]string
-	sshStderrs             map[string]*tunnelStderrBuffer
-	deployFlowCancels      map[string]deployWatchHandle
-	deployWatchCancels     map[string]deployWatchHandle
-	driveMountCancels      map[string]deployWatchHandle
-	skipNextDriveMount     map[string]bool
-	pendingOAuth           *colab.OAuthSessionTicket
-	actionPrompt           *core.UserActionPrompt
-	pendingQuitCallback    func()
-	driveAuthResultCh      chan bool
+	refreshing              map[string]bool
+	stoppingSessions        map[string]bool
+	sshStarting             map[string]bool
+	lastManualFetch         time.Time
+	sshTunnels              map[string]*exec.Cmd
+	sshADCPaths             map[string]string
+	sshStderrs              map[string]*tunnelStderrBuffer
+	deployFlowCancels       map[string]deployWatchHandle
+	deployWatchCancels      map[string]deployWatchHandle
+	driveMountCancels       map[string]deployWatchHandle
+	skipNextDriveMount      map[string]bool
+	pendingOAuth            *colab.OAuthSessionTicket
+	actionPrompt            *core.UserActionPrompt
+	pendingQuitCallback     func()
+	driveAuthResultCh       chan bool
 	comfyTunnelWaitTimeout  time.Duration
 	comfyRetryPause         time.Duration
 	tempOutputGraceDuration time.Duration
@@ -158,35 +185,39 @@ func NewService(skipBootstrap bool) *Service {
 		_ = hist.ImportLegacyActiveSessions(filepath.Join(core.ConfigDir(), "active_sessions.json"))
 	}
 	s := &Service{
-		Settings:           core.DefaultAppSettings(),
-		Runtime:            map[string]core.AccountRuntimeState{},
-		History:            hist,
-		CLIInstalled:       true,
-		OnboardingStep:     1,
-		queueCancels:       map[string]queueHandle{},
-		refreshing:         map[string]bool{},
-		stoppingSessions:   map[string]bool{},
-		sshStarting:        map[string]bool{},
-		sshTunnels:         map[string]*exec.Cmd{},
-		sshADCPaths:        map[string]string{},
-		sshStderrs:         map[string]*tunnelStderrBuffer{},
-		deployFlowCancels:  map[string]deployWatchHandle{},
-		deployWatchCancels: map[string]deployWatchHandle{},
-		driveMountCancels:  map[string]deployWatchHandle{},
-		skipNextDriveMount: map[string]bool{},
-		sshStarter:         startSSHTunnelProcess,
-		terminalOpener:     openTerminalCommand,
+		Settings:               core.DefaultAppSettings(),
+		Runtime:                map[string]core.AccountRuntimeState{},
+		History:                hist,
+		CLIInstalled:           true,
+		OnboardingStep:         1,
+		queueCancels:           map[string]queueHandle{},
+		refreshing:             map[string]bool{},
+		stoppingSessions:       map[string]bool{},
+		sshStarting:            map[string]bool{},
+		sshTunnels:             map[string]*exec.Cmd{},
+		sshADCPaths:            map[string]string{},
+		sshStderrs:             map[string]*tunnelStderrBuffer{},
+		deployFlowCancels:      map[string]deployWatchHandle{},
+		deployWatchCancels:     map[string]deployWatchHandle{},
+		driveMountCancels:      map[string]deployWatchHandle{},
+		skipNextDriveMount:     map[string]bool{},
+		upgradeHandover:        map[string]updater.UpgradeHandoverAccount{},
+		pendingHandoverTunnel:  map[string]upgradeHandoverTunnelTask{},
+		handoverTunnelInFlight: map[string]string{},
+		pendingHandoverLLMKey:  map[string]string{},
+		sshStarter:             startSSHTunnelProcess,
+		terminalOpener:         openTerminalCommand,
 		revealFileFn: func(localPath string) {
 			if !skipBootstrap && runtime.GOOS == "darwin" && strings.TrimSpace(localPath) != "" {
 				_ = exec.Command("open", "-R", localPath).Start()
 			}
 		},
-		OSRunner:           r,
-		Engine:             colab.NewEngine(r, v),
-		Vault:              v,
-		persistChanges:     !skipBootstrap,
-		configPath:         core.DefaultConfigPath(),
-		stopLoops:          make(chan struct{}),
+		OSRunner:       r,
+		Engine:         colab.NewEngine(r, v),
+		Vault:          v,
+		persistChanges: !skipBootstrap,
+		configPath:     core.DefaultConfigPath(),
+		stopLoops:      make(chan struct{}),
 		ClipboardWriter: func(text string) {
 			if mygo.App.IsReady() {
 				mygo.Clipboard.WriteText(text)
@@ -262,6 +293,7 @@ func (s *Service) cloneSettingsLocked() core.AppSettings {
 	for i, acc := range s.Settings.Accounts {
 		acc.QueueTargets = slices.Clone(acc.QueueTargets)
 		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
+		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
 		cp.Accounts[i] = acc
 	}
 	if s.Settings.QueueCooldownsByAccount != nil {
@@ -306,6 +338,7 @@ func (s *Service) serviceContext() (context.Context, context.CancelFunc) {
 // StartBackgroundServices runs startup environment inspection, system account import,
 // and background watchdog/polling loops.
 func (s *Service) StartBackgroundServices() {
+	s.LoadUpgradeHandover()
 	if s.persistChanges && s.Vault != nil {
 		s.Vault.CleanupStaleEphemeralFiles()
 	}
@@ -384,6 +417,8 @@ func (s *Service) StartBackgroundServices() {
 			}
 		}
 	}()
+
+	s.startUpdateCheckLoop()
 }
 
 func (s *Service) Shutdown() {
@@ -569,6 +604,16 @@ func (s *Service) TrayLiveStatus() TrayStatusSnapshot {
 func (s *Service) ViewState() ViewStateSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var availCopy *updater.ReleaseInfo
+	if s.AvailableUpdate != nil {
+		cp := *s.AvailableUpdate
+		availCopy = &cp
+	}
+	var lastCheckCopy *time.Time
+	if s.LastUpdateCheckAt != nil {
+		t := *s.LastUpdateCheckAt
+		lastCheckCopy = &t
+	}
 	return ViewStateSnapshot{
 		SelectedSection:        s.SelectedSection,
 		ShowingOnboarding:      s.ShowingOnboarding,
@@ -576,6 +621,15 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		ThemePreference:        s.Settings.ThemePreference,
 		StatusBarMode:          s.Settings.StatusBarMode,
 		EnableNotifications:    s.Settings.EnableNotifications,
+		AutoCheckUpdates:       s.Settings.AutoCheckUpdates,
+		SkippedUpdateVersion:   s.Settings.SkippedUpdateVersion,
+		AvailableUpdate:        availCopy,
+		UpdateChecking:         s.UpdateChecking,
+		UpdateInstalling:       s.UpdateInstalling,
+		UpdateProgress:         s.UpdateProgress,
+		UpdateStatusText:       s.UpdateStatusText,
+		UpdateError:            s.UpdateError,
+		LastUpdateCheckAt:      lastCheckCopy,
 		CLIInstalled:           s.CLIInstalled,
 		IsCheckingEnv:          s.IsCheckingEnv,
 		IsInstallingCLI:        s.IsInstallingCLI,
@@ -610,6 +664,7 @@ func (s *Service) AccountsSnapshot() []core.AccountProfile {
 	for i, acc := range s.Settings.Accounts {
 		acc.QueueTargets = slices.Clone(acc.QueueTargets)
 		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
+		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
 		out[i] = acc
 	}
 	return out
@@ -622,6 +677,7 @@ func (s *Service) SelectedAccount() (core.AccountProfile, bool) {
 		if acc.ID == s.Settings.SelectedAccountID {
 			acc.QueueTargets = slices.Clone(acc.QueueTargets)
 			acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
+			acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
 			return acc, true
 		}
 	}
@@ -629,6 +685,7 @@ func (s *Service) SelectedAccount() (core.AccountProfile, bool) {
 		acc := s.Settings.Accounts[0]
 		acc.QueueTargets = slices.Clone(acc.QueueTargets)
 		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
+		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
 		return acc, true
 	}
 	return core.AccountProfile{}, false
@@ -840,6 +897,9 @@ func (s *Service) accountByID(id string) (core.AccountProfile, bool) {
 	defer s.mu.RUnlock()
 	for _, a := range s.Settings.Accounts {
 		if a.ID == id {
+			a.QueueTargets = slices.Clone(a.QueueTargets)
+			a.EligibleAccelerators = slices.Clone(a.EligibleAccelerators)
+			a.GPUOverrides = core.CloneGPUOverrideRules(a.GPUOverrides)
 			return a, true
 		}
 	}

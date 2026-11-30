@@ -61,40 +61,40 @@ func TestSubscriptionTierAndOfflineHoursEstimation(t *testing.T) {
 	}
 
 	// Smart strategy auto-adapts GPU priority per scenario:
-	// H3 Flash / ComfyUI / LLM / None -> primary [G4, A100] with L4 fallback from round 3;
-	// H3 Original -> G4 -> A100 -> H100 (no fallback by default); GGUF -> L4 -> G4 -> A100 (no fallback)
+	// H3 Flash / ComfyUI / LLM / None -> primary [G4, A100_HIGH, A100_STD] with L4 fallback from round 3;
+	// H3 Original -> G4 -> A100_HIGH -> H100 (no fallback by default); GGUF -> L4 -> G4 -> A100_HIGH -> A100_STD (no fallback)
 	acc.GPUStrategy = core.GPUStrategyAutoSmart
 	acc.DeployRecipe = core.RecipeH3Video
 	acc.H3Variant = core.H3VariantFlash
-	if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccG4 || got[1] != core.AccA100 {
-		t.Fatalf("expected H3 Flash smart primary order G4->A100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+		t.Fatalf("expected H3 Flash smart primary order G4->A100_HIGH->A100_STD, got %v", got)
 	}
 	if fbOn, fbAfter, fbTarget := core.EffectiveFallback(acc); !fbOn || fbAfter != 2 || fbTarget != core.AccL4 {
 		t.Fatalf("expected H3 Flash Ultra fallback (true, 2, L4), got (%v, %d, %v)", fbOn, fbAfter, fbTarget)
 	}
 	acc.DeployRecipe = core.RecipeComfyUIGeneral
-	if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccG4 || got[1] != core.AccA100 {
-		t.Fatalf("expected General ComfyUI smart primary order G4->A100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+		t.Fatalf("expected General ComfyUI smart primary order G4->A100_HIGH->A100_STD, got %v", got)
 	}
 	acc.DeployRecipe = core.RecipeLLMProxy
-	if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccG4 || got[1] != core.AccA100 {
-		t.Fatalf("expected LLM Proxy smart primary order G4->A100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+		t.Fatalf("expected LLM Proxy smart primary order G4->A100_HIGH->A100_STD, got %v", got)
 	}
 	acc.DeployRecipe = core.RecipeNone
-	if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccG4 || got[1] != core.AccA100 {
-		t.Fatalf("expected Pure Compute smart primary order G4->A100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+		t.Fatalf("expected Pure Compute smart primary order G4->A100_HIGH->A100_STD, got %v", got)
 	}
 	acc.DeployRecipe = core.RecipeH3Video
 	acc.H3Variant = core.H3VariantOriginal
-	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100 || got[2] != core.AccH100 {
-		t.Fatalf("expected H3 Original smart order G4->A100->H100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccH100 {
+		t.Fatalf("expected H3 Original smart order G4->A100_HIGH->H100, got %v", got)
 	}
 	if fbEnabled, _, _ := core.EffectiveFallback(acc); fbEnabled {
 		t.Fatal("expected EffectiveFallback to stay disabled for H3 Original under auto_smart by default")
 	}
 	acc.H3Variant = core.H3VariantFlashGGUF
-	if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccL4 || got[1] != core.AccG4 || got[2] != core.AccA100 {
-		t.Fatalf("expected H3 GGUF smart order L4->G4->A100, got %v", got)
+	if got := core.EffectiveQueueTargets(acc); len(got) != 4 || got[0] != core.AccL4 || got[1] != core.AccG4 || got[2] != core.AccA100High || got[3] != core.AccA100Std {
+		t.Fatalf("expected H3 GGUF smart order L4->G4->A100_HIGH->A100_STD, got %v", got)
 	}
 	if fbEnabled, _, _ := core.EffectiveFallback(acc); fbEnabled {
 		t.Fatal("expected EffectiveFallback to stay disabled for H3 GGUF under auto_smart")
@@ -373,49 +373,49 @@ func TestVRAMProtectionCrossModelFallbackAndEcoSaver(t *testing.T) {
 		acc.GPUStrategy = core.GPUStrategyAutoSmart
 		acc.DeployRecipe = core.RecipeH3Video
 
-		// 31B Original: strictly [A100], no L4/T4; fallback disabled by default
+		// 31B Original: strictly [A100_HIGH], no L4/T4; fallback disabled by default
 		acc.H3Variant = core.H3VariantOriginal
 		acc.AllowCrossModelFallback = false
-		if got := core.EffectiveQueueTargets(acc); len(got) != 1 || got[0] != core.AccA100 {
-			t.Fatalf("tier %s 31B must only queue [A100], got %v", tier, got)
+		if got := core.EffectiveQueueTargets(acc); len(got) != 1 || got[0] != core.AccA100High {
+			t.Fatalf("tier %s 31B must only queue [A100_HIGH], got %v", tier, got)
 		}
 		if fbOn, after, target := core.EffectiveFallback(acc); fbOn || after != 2 || target != core.AccL4 {
 			t.Fatalf("tier %s 31B default fallback = (%v,%d,%v), want (false,2,L4)", tier, fbOn, after, target)
 		}
 
-		// 31B Original with AllowCrossModelFallback=true: primary [A100], round 3+ adds L4
+		// 31B Original with AllowCrossModelFallback=true: primary [A100_HIGH], round 3+ adds L4
 		acc.AllowCrossModelFallback = true
 		if fbOn, after, target := core.EffectiveFallback(acc); !fbOn || after != 2 || target != core.AccL4 {
 			t.Fatalf("tier %s 31B cross-model fallback = (%v,%d,%v), want (true,2,L4)", tier, fbOn, after, target)
 		}
 		r3 := core.QueueTargetsForRound(3, core.EffectiveQueueTargets(acc), true, 2, core.AccL4, tier)
-		if len(r3) != 2 || r3[0] != core.AccA100 || r3[1] != core.AccL4 {
-			t.Fatalf("tier %s 31B round 3 expected [A100, L4], got %v", tier, r3)
+		if len(r3) != 2 || r3[0] != core.AccA100High || r3[1] != core.AccL4 {
+			t.Fatalf("tier %s 31B round 3 expected [A100_HIGH, L4], got %v", tier, r3)
 		}
 
-		// H3 Flash: [A100, L4], never T4
+		// H3 Flash: [A100_HIGH, A100_STD, L4], never T4
 		acc.H3Variant = core.H3VariantFlash
-		if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccA100 || got[1] != core.AccL4 {
-			t.Fatalf("tier %s H3 Flash expected [A100, L4], got %v", tier, got)
+		if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccA100High || got[1] != core.AccA100Std || got[2] != core.AccL4 {
+			t.Fatalf("tier %s H3 Flash expected [A100_HIGH, A100_STD, L4], got %v", tier, got)
 		}
 		if fbOn, _, _ := core.EffectiveFallback(acc); fbOn {
 			t.Fatalf("tier %s H3 Flash must not fall back to T4", tier)
 		}
 
-		// H3 GGUF: [L4, A100], no T4 fallback
+		// H3 GGUF: [L4, A100_HIGH, A100_STD], no T4 fallback
 		acc.H3Variant = core.H3VariantFlashGGUF
-		if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccL4 || got[1] != core.AccA100 {
-			t.Fatalf("tier %s GGUF expected [L4, A100], got %v", tier, got)
+		if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccL4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+			t.Fatalf("tier %s GGUF expected [L4, A100_HIGH, A100_STD], got %v", tier, got)
 		}
 		if fbOn, _, _ := core.EffectiveFallback(acc); fbOn {
 			t.Fatalf("tier %s GGUF must disable fallback", tier)
 		}
 
-		// General ComfyUI / LLM Proxy / Pure Compute: [A100, L4] with T4 fallback
+		// General ComfyUI / LLM Proxy / Pure Compute: [A100_HIGH, A100_STD, L4] with T4 fallback
 		for _, recipe := range []core.DeployRecipe{core.RecipeComfyUIGeneral, core.RecipeLLMProxy, core.RecipeNone} {
 			acc.DeployRecipe = recipe
-			if got := core.EffectiveQueueTargets(acc); len(got) != 2 || got[0] != core.AccA100 || got[1] != core.AccL4 {
-				t.Fatalf("tier %s recipe %s expected [A100, L4], got %v", tier, recipe, got)
+			if got := core.EffectiveQueueTargets(acc); len(got) != 3 || got[0] != core.AccA100High || got[1] != core.AccA100Std || got[2] != core.AccL4 {
+				t.Fatalf("tier %s recipe %s expected [A100_HIGH, A100_STD, L4], got %v", tier, recipe, got)
 			}
 			if fbOn, after, target := core.EffectiveFallback(acc); !fbOn || after != 2 || target != core.AccT4 {
 				t.Fatalf("tier %s recipe %s expected fallback (true,2,T4), got (%v,%d,%v)", tier, recipe, fbOn, after, target)
@@ -438,15 +438,15 @@ func TestVRAMProtectionCrossModelFallbackAndEcoSaver(t *testing.T) {
 	ultraEco.GPUStrategy = core.GPUStrategyEcoSaver
 	ultraEco.DeployRecipe = core.RecipeH3Video
 	ultraEco.H3Variant = core.H3VariantOriginal
-	if got := core.EffectiveQueueTargets(ultraEco); len(got) != 2 || got[0] != core.AccA100 || got[1] != core.AccG4 {
-		t.Fatalf("Ultra eco 31B expected [A100, G4], got %v", got)
+	if got := core.EffectiveQueueTargets(ultraEco); len(got) != 2 || got[0] != core.AccA100High || got[1] != core.AccG4 {
+		t.Fatalf("Ultra eco 31B expected [A100_HIGH, G4], got %v", got)
 	}
 	proEco := core.NewDefaultAccountProfile("ProEco", "pe@example.com", core.TierColabPro, core.AuthSystemDefaultOAuth2)
 	proEco.GPUStrategy = core.GPUStrategyEcoSaver
 	proEco.DeployRecipe = core.RecipeH3Video
 	proEco.H3Variant = core.H3VariantOriginal
-	if got := core.EffectiveQueueTargets(proEco); len(got) != 1 || got[0] != core.AccA100 {
-		t.Fatalf("Pro eco 31B expected [A100], got %v", got)
+	if got := core.EffectiveQueueTargets(proEco); len(got) != 1 || got[0] != core.AccA100High {
+		t.Fatalf("Pro eco 31B expected [A100_HIGH], got %v", got)
 	}
 	proEco.H3Variant = core.H3VariantFlash
 	if got := core.EffectiveQueueTargets(proEco); len(got) != 1 || got[0] != core.AccL4 {
@@ -679,7 +679,7 @@ func TestSettingsSchemaVersionAndHistoryInFlightPersistence(t *testing.T) {
 
 func TestEligibleAcceleratorsPrelaunchSummaryAndSessionLock(t *testing.T) {
 	norm := core.NormalizeEligibleAccelerators([]string{"T4", "h100", "A100", "g4", "L4", "v6e-1", "V5E1", "A100", "unknown"})
-	wantNorm := []core.AcceleratorOption{core.AccG4, core.AccH100, core.AccA100, core.AccL4, core.AccT4, core.AccTPUV6e1, core.AccTPUV5e1}
+	wantNorm := []core.AcceleratorOption{core.AccG4, core.AccH100, core.AccA100High, core.AccA100Std, core.AccL4, core.AccT4, core.AccTPUV6e1, core.AccTPUV5e1}
 	if len(norm) != len(wantNorm) {
 		t.Fatalf("expected %v, got %v", wantNorm, norm)
 	}
@@ -701,8 +701,8 @@ func TestEligibleAcceleratorsPrelaunchSummaryAndSessionLock(t *testing.T) {
 		t.Fatal("account without G4/H100 in EligibleAccelerators must NOT report HasHighTierGPU")
 	}
 	targets := core.EffectiveQueueTargets(aiPro)
-	if len(targets) != 2 || targets[0] != core.AccA100 || targets[1] != core.AccL4 {
-		t.Fatalf("expected A100->L4 for eligible-only standard paid account, got %v", targets)
+	if len(targets) != 3 || targets[0] != core.AccA100High || targets[1] != core.AccA100Std || targets[2] != core.AccL4 {
+		t.Fatalf("expected A100_HIGH->A100_STD->L4 for eligible-only standard paid account, got %v", targets)
 	}
 	if badge := aiPro.DisplayTierBadge(); badge != "付费卡池" {
 		t.Fatalf("expected unconfirmed eligible standard paid badge 付费卡池, got %q", badge)
@@ -713,7 +713,7 @@ func TestEligibleAcceleratorsPrelaunchSummaryAndSessionLock(t *testing.T) {
 	}
 
 	summaryDrive := core.PrelaunchSummary(aiPro)
-	if !strings.Contains(summaryDrive, "A100 → L4") || !strings.Contains(summaryDrive, "CU/h") || !strings.Contains(summaryDrive, "成片存 Google Drive") {
+	if !strings.Contains(summaryDrive, "优先抢 A100 高配 → A100 标准 → L4") || !strings.Contains(summaryDrive, "约 12/2.3 CU/h") || !strings.Contains(summaryDrive, "成片存 Google Drive") {
 		t.Fatalf("unexpected Drive PrelaunchSummary: %q", summaryDrive)
 	}
 	aiPro.UseGoogleDrive = false
@@ -755,5 +755,261 @@ func TestEligibleAcceleratorsPrelaunchSummaryAndSessionLock(t *testing.T) {
 	rt.TempGuardGraceUntil = now.Add(9 * time.Minute)
 	if rem := rt.RemainingTempGuardGraceSeconds(now); rem < 530 || rem > 550 {
 		t.Fatalf("unexpected remaining grace seconds: %d", rem)
+	}
+}
+
+func TestA100SplitTargetsAndLegacyMigration(t *testing.T) {
+	// 1. NormalizeEligibleAccelerators expands server "A100" into A100_HIGH + A100_STD
+	norm := core.NormalizeEligibleAccelerators([]string{"A100", "L4", "T4"})
+	want := []core.AcceleratorOption{core.AccA100High, core.AccA100Std, core.AccL4, core.AccT4}
+	if len(norm) != len(want) {
+		t.Fatalf("expected %v, got %v", want, norm)
+	}
+	for i := range want {
+		if norm[i] != want[i] {
+			t.Fatalf("index %d: expected %v, got %v", i, want[i], norm[i])
+		}
+	}
+
+	// 2. SmartQueueTargets for Ultra & Pro tiers
+	ultraOrig := core.NewDefaultAccountProfile("U31B", "u@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	ultraOrig.DeployRecipe = core.RecipeH3Video
+	ultraOrig.H3Variant = core.H3VariantOriginal
+	if got := core.EffectiveQueueTargets(ultraOrig); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccH100 {
+		t.Fatalf("Ultra H3 31B expected [G4, A100_HIGH, H100], got %v", got)
+	}
+	ultraFlash := core.NewDefaultAccountProfile("UFlash", "u@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	ultraFlash.DeployRecipe = core.RecipeH3Video
+	ultraFlash.H3Variant = core.H3VariantFlash
+	if got := core.EffectiveQueueTargets(ultraFlash); len(got) != 3 || got[0] != core.AccG4 || got[1] != core.AccA100High || got[2] != core.AccA100Std {
+		t.Fatalf("Ultra H3 Flash expected [G4, A100_HIGH, A100_STD], got %v", got)
+	}
+
+	// 3. Legacy single "A100" migration in Sanitize
+	legacyHigh := core.NewDefaultAccountProfile("LegHigh", "l@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	legacyHigh.GPUStrategy = core.GPUStrategyCustom
+	legacyHigh.HighMem = true
+	legacyHigh.DeployRecipe = core.RecipeH3Video
+	legacyHigh.H3Variant = core.H3VariantFlash
+	legacyHigh.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccA100, core.AccL4}
+	legacyHigh.Sanitize()
+	if len(legacyHigh.QueueTargets) != 4 || legacyHigh.QueueTargets[1] != core.AccA100High || legacyHigh.QueueTargets[2] != core.AccA100Std {
+		t.Fatalf("expected legacy A100+HighMem expanded to [G4, A100_HIGH, A100_STD, L4], got %v", legacyHigh.QueueTargets)
+	}
+
+	legacy31B := core.NewDefaultAccountProfile("Leg31B", "l@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	legacy31B.GPUStrategy = core.GPUStrategyCustom
+	legacy31B.HighMem = true
+	legacy31B.DeployRecipe = core.RecipeH3Video
+	legacy31B.H3Variant = core.H3VariantOriginal
+	legacy31B.QueueTargets = []core.AcceleratorOption{core.AccA100}
+	legacy31B.Sanitize()
+	if len(legacy31B.QueueTargets) != 1 || legacy31B.QueueTargets[0] != core.AccA100High {
+		t.Fatalf("expected legacy H3 31B A100 migrated strictly to [A100_HIGH], got %v", legacy31B.QueueTargets)
+	}
+
+	legacyStd := core.NewDefaultAccountProfile("LegStd", "l@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	legacyStd.GPUStrategy = core.GPUStrategyCustom
+	legacyStd.HighMem = false
+	legacyStd.QueueTargets = []core.AcceleratorOption{core.AccA100, core.AccL4}
+	legacyStd.Sanitize()
+	if len(legacyStd.QueueTargets) != 2 || legacyStd.QueueTargets[0] != core.AccA100Std || legacyStd.QueueTargets[1] != core.AccL4 {
+		t.Fatalf("expected legacy A100+StdRAM migrated to [A100_STD, L4], got %v", legacyStd.QueueTargets)
+	}
+
+	// 4. EligibleCardsSummary keeps concise "A100 / L4 / T4"
+	pro := core.NewDefaultAccountProfile("Pro", "p@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	pro.EligibleAccelerators = []core.AcceleratorOption{core.AccA100High, core.AccA100Std, core.AccL4, core.AccT4}
+	if sum := pro.EligibleCardsSummary(); sum != "A100 / L4 / T4" {
+		t.Fatalf("expected concise EligibleCardsSummary 'A100 / L4 / T4', got %q", sum)
+	}
+
+	// 5. NormalizeHardwareKey keeps history grouping under "A100"
+	for _, raw := range []string{"A100_HIGH", "A100_STD", "A100 高配", "A100 标准", "NVIDIA A100-SXM4-80GB"} {
+		if k := core.NormalizeHardwareKey(raw); k != "A100" {
+			t.Fatalf("NormalizeHardwareKey(%q) = %q, want A100", raw, k)
+		}
+	}
+}
+
+func TestLLMPresetsAndBuildLLMDeployEnv(t *testing.T) {
+	p14, ok := core.LookupLLMPreset(core.LLMPresetCoder14B)
+	if !ok || p14.HFRepo == "" || p14.ModelAlias == "" {
+		t.Fatalf("expected coder 14B preset defined, got %+v ok=%v", p14, ok)
+	}
+	p32, ok := core.LookupLLMPreset(core.LLMPresetCoder32B)
+	if !ok || p32.HFRepo == "" || p32.ModelAlias == "" {
+		t.Fatalf("expected coder 32B preset defined, got %+v ok=%v", p32, ok)
+	}
+
+	acc := core.NewDefaultAccountProfile("LLMUser", "llm@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	acc.DeployRecipe = core.RecipeLLMProxy
+	acc.EnableLLMModule = true
+	acc.WorkloadKind = core.WorkloadLLM
+	acc.LLMPreset = core.LLMPresetCoder32B
+	env := core.BuildLLMDeployEnv(acc)
+	if env["HF_REPO"] != p32.HFRepo || env["MODEL_ALIAS"] != p32.ModelAlias {
+		t.Fatalf("expected preset repo/alias (%q,%q), got (%q,%q)", p32.HFRepo, p32.ModelAlias, env["HF_REPO"], env["MODEL_ALIAS"])
+	}
+	if _, exists := env["FORCE_MODEL_FILE"]; exists {
+		t.Fatalf("unexpected FORCE_MODEL_FILE when unset: %v", env)
+	}
+
+	// Custom overrides + file + context validation
+	acc.LLMPreset = core.LLMPresetCustom
+	acc.LLMHFRepo = "unsloth/Qwen3-32B-GGUF"
+	acc.LLMModelAlias = "qwen3-32b-code"
+	acc.LLMModelFile = "Qwen3-32B-Q4_K_M.gguf"
+	acc.LLMContextSize = 65536
+	env2 := core.BuildLLMDeployEnv(acc)
+	if env2["HF_REPO"] != "unsloth/Qwen3-32B-GGUF" || env2["MODEL_ALIAS"] != "qwen3-32b-code" {
+		t.Fatalf("expected custom HF_REPO/MODEL_ALIAS, got %+v", env2)
+	}
+	if env2["FORCE_MODEL_FILE"] != "Qwen3-32B-Q4_K_M.gguf" {
+		t.Fatalf("expected FORCE_MODEL_FILE, got %+v", env2)
+	}
+	if env2["FORCE_CTX"] != "65536:q8_0 65536:q4_0" {
+		t.Fatalf("expected FORCE_CTX '65536:q8_0 65536:q4_0', got %q", env2["FORCE_CTX"])
+	}
+
+	// Malicious filename or out-of-range context must be stripped
+	acc.LLMModelFile = "../etc/passwd;rm -rf /"
+	acc.LLMContextSize = 99999999
+	env3 := core.BuildLLMDeployEnv(acc)
+	if _, exists := env3["FORCE_MODEL_FILE"]; exists {
+		t.Fatalf("malicious FORCE_MODEL_FILE must be dropped: %+v", env3)
+	}
+	if _, exists := env3["FORCE_CTX"]; exists {
+		t.Fatalf("out-of-range FORCE_CTX must be dropped: %+v", env3)
+	}
+}
+
+func TestGPUOverrideRulesMigrationMutualExclusionAndVRAMMatch(t *testing.T) {
+	// 1. Legacy AllowCrossModelFallback migrates once to L4/T4 -> H3 Flash GGUF rule
+	mig := core.NewDefaultAccountProfile("Mig", "m@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	mig.DeployRecipe = core.RecipeH3Video
+	mig.H3Variant = core.H3VariantOriginal
+	mig.AllowCrossModelFallback = true
+	mig.Sanitize()
+	if !mig.EnableGPUOverrides || len(mig.GPUOverrides) != 1 {
+		t.Fatalf("expected legacy AllowCrossModelFallback migrated into 1 GPUOverrideRule, got enabled=%v rules=%+v", mig.EnableGPUOverrides, mig.GPUOverrides)
+	}
+	if mig.AllowCrossModelFallback {
+		t.Fatal("expected AllowCrossModelFallback cleared after migration")
+	}
+	if eff, matched := core.ResolveProfileForAccelerator(mig, core.AccL4); matched == nil || eff.H3Variant != core.H3VariantFlashGGUF {
+		t.Fatalf("expected L4 to match migrated GGUF rule, got matched=%+v variant=%v", matched, eff.H3Variant)
+	}
+	// Idempotent re-sanitize
+	mig.Sanitize()
+	if len(mig.GPUOverrides) != 1 {
+		t.Fatalf("expected idempotent migration with 1 rule, got %d", len(mig.GPUOverrides))
+	}
+
+	// 2. Mutual exclusion across rules: L4 appears in rule 1 and rule 2 -> kept only in rule 1
+	ex := core.NewDefaultAccountProfile("Ex", "e@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	ex.EnableGPUOverrides = true
+	ex.GPUOverrides = []core.GPUOverrideRule{
+		{ID: "r1", Accelerators: []core.AcceleratorOption{core.AccL4, core.AccT4}, DeployRecipe: core.RecipeLLMProxy, LLMPreset: core.LLMPresetCoder14B},
+		{ID: "r2", Accelerators: []core.AcceleratorOption{core.AccL4, core.AccA100High}, DeployRecipe: core.RecipeH3Video, H3Variant: core.H3VariantOriginal},
+	}
+	ex.Sanitize()
+	if len(ex.GPUOverrides) != 2 || len(ex.GPUOverrides[1].Accelerators) != 1 || ex.GPUOverrides[1].Accelerators[0] != core.AccA100High {
+		t.Fatalf("expected L4 deduplicated from rule 2, got %+v", ex.GPUOverrides)
+	}
+
+	// 3. Measured VRAM distinguishes A100 80G vs A100 40G even when A100_HIGH was requested
+	if got := core.ResolveAllocatedAccelerator("NVIDIA A100-SXM4-80GB", 81920, false, core.AccA100High); got != core.AccA100High {
+		t.Fatalf("expected 80G A100 -> A100_HIGH, got %v", got)
+	}
+	if got := core.ResolveAllocatedAccelerator("NVIDIA A100-SXM4-40GB", 40960, false, core.AccA100High); got != core.AccA100Std {
+		t.Fatalf("expected 40G A100 (even when A100_HIGH requested) -> A100_STD, got %v", got)
+	}
+	if got := core.ResolveAllocatedAccelerator("A100", 0, false, core.AccA100High); got != core.AccA100High {
+		t.Fatalf("expected fallback to requestedOpt A100_HIGH when VRAM unknown, got %v", got)
+	}
+
+	// 4. Compatibility check passes when default is H3 31B but L4 has a compatible override rule
+	l4Only := core.NewDefaultAccountProfile("L4Only", "l4@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	l4Only.EligibleAccelerators = []core.AcceleratorOption{core.AccL4, core.AccT4}
+	l4Only.DeployRecipe = core.RecipeH3Video
+	l4Only.H3Variant = core.H3VariantOriginal
+	l4Only.GPUStrategy = core.GPUStrategyAutoSmart
+	if err := core.CheckTaskHardwareCompatibility(l4Only); err == nil {
+		t.Fatal("expected compatibility error for H3 31B on L4/T4-only account without override")
+	}
+	l4Only.EnableGPUOverrides = true
+	l4Only.GPUOverrides = []core.GPUOverrideRule{
+		{ID: "l4-gguf", Accelerators: []core.AcceleratorOption{core.AccL4}, DeployRecipe: core.RecipeH3Video, H3Variant: core.H3VariantFlashGGUF},
+	}
+	l4Only.Sanitize()
+	if err := core.CheckTaskHardwareCompatibility(l4Only); err != nil {
+		t.Fatalf("expected compatibility check to pass with L4 GGUF override, got %v", err)
+	}
+	if fbOn, _, fbTarget := core.EffectiveFallback(l4Only); !fbOn || fbTarget != core.AccL4 {
+		t.Fatalf("expected auto_smart 31B with L4 override to enable L4 fallback, got (%v, %v)", fbOn, fbTarget)
+	}
+
+	// 5. Legacy AllowCrossModelFallback=true on non-H3-31B account (e.g., LLM Proxy) must NOT inject a video rule
+	llmOld := core.NewDefaultAccountProfile("LLMOld", "lo@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	llmOld.DeployRecipe = core.RecipeLLMProxy
+	llmOld.EnableLLMModule = true
+	llmOld.AllowCrossModelFallback = true
+	llmOld.Sanitize()
+	if llmOld.AllowCrossModelFallback || len(llmOld.GPUOverrides) != 0 {
+		t.Fatalf("LLM account with stale AllowCrossModelFallback must not gain video rule, got fallback=%v rules=%+v", llmOld.AllowCrossModelFallback, llmOld.GPUOverrides)
+	}
+
+	// 6. L4 / TPU targets enforce ProbeHighMemDisable; leading-dash GGUF rejected; duplicate rule IDs deduplicated
+	for _, opt := range []core.AcceleratorOption{core.AccL4, core.AccTPUV6e1, core.AccTPUV5e1} {
+		pts := opt.ProbeTargets()
+		if len(pts) != 1 || pts[0].HighMemMode != core.ProbeHighMemDisable {
+			t.Fatalf("expected %s to use ProbeHighMemDisable, got %+v", opt, pts)
+		}
+	}
+	if core.IsValidGGUFFileName("-bad.gguf") || core.IsValidGGUFFileName(".hidden.gguf") {
+		t.Fatal("leading dash/dot GGUF names must be rejected")
+	}
+	dupID := core.NewDefaultAccountProfile("DupID", "d@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	dupID.GPUOverrides = []core.GPUOverrideRule{
+		{ID: "same", Accelerators: []core.AcceleratorOption{core.AccL4}, DeployRecipe: core.RecipeH3Video, H3Variant: core.H3VariantFlashGGUF},
+		{ID: "same", Accelerators: []core.AcceleratorOption{core.AccT4}, DeployRecipe: core.RecipeLLMProxy, LLMPreset: core.LLMPresetCoder14B},
+	}
+	dupID.Sanitize()
+	if dupID.GPUOverrides[0].ID == dupID.GPUOverrides[1].ID {
+		t.Fatalf("expected duplicate rule IDs deduplicated, got %+v", dupID.GPUOverrides)
+	}
+
+	// 7. SessionProfileComplete prevents next-boot custom defaults from leaking into locked override session
+	base := core.NewDefaultAccountProfile("LeakCheck", "lk@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	base.LLMModelFile = "NextBootOnly.gguf"
+	base.LLMContextSize = 131072
+	base.DriveScriptPath = "/content/drive/MyDrive/next_boot.sh"
+	rtLock := core.NewAccountRuntimeState()
+	rtLock.Phase = core.InstancePhase{Kind: core.PhaseRunning}
+	rtLock.SessionLocked = true
+	rtLock.SessionProfileComplete = true
+	rtLock.SessionRecipe = core.RecipeLLMProxy
+	rtLock.SessionEnableLLM = true
+	rtLock.SessionLLMPreset = core.LLMPresetCoder14B
+	effLock := core.SessionEffectiveProfile(base, rtLock)
+	if effLock.LLMModelFile != "" || effLock.LLMContextSize != 0 || effLock.DriveScriptPath != "" {
+		t.Fatalf("next-boot defaults leaked into complete locked session: %+v", effLock)
+	}
+
+	// 8. SmartQueueTargets aligns with CheckTaskHardwareCompatibility when only T4 has an override rule
+	t4OnlyRule := core.NewDefaultAccountProfile("T4Rule", "t4@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	t4OnlyRule.EligibleAccelerators = []core.AcceleratorOption{core.AccL4, core.AccT4}
+	t4OnlyRule.DeployRecipe = core.RecipeH3Video
+	t4OnlyRule.H3Variant = core.H3VariantOriginal
+	t4OnlyRule.GPUStrategy = core.GPUStrategyAutoSmart
+	t4OnlyRule.EnableGPUOverrides = true
+	t4OnlyRule.GPUOverrides = []core.GPUOverrideRule{
+		{ID: "t4-gguf", Accelerators: []core.AcceleratorOption{core.AccT4}, DeployRecipe: core.RecipeH3Video, H3Variant: core.H3VariantFlashGGUF},
+	}
+	t4OnlyRule.Sanitize()
+	effTargets := core.EffectiveQueueTargets(t4OnlyRule)
+	if len(effTargets) != 1 || effTargets[0] != core.AccT4 {
+		t.Fatalf("expected EffectiveQueueTargets=[T4] when only T4 has compatible override, got %v", effTargets)
 	}
 }

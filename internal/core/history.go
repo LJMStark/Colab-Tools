@@ -149,20 +149,34 @@ type HistoryRecord struct {
 	Detail          string               `json:"detail,omitempty"`
 
 	// In-flight crash-recovery metadata (only persisted while InFlight == true, stripped on close)
-	StartBalance       float64    `json:"startBalance,omitempty"`
-	StartBalanceValid  bool       `json:"startBalanceValid,omitempty"`
-	Adopted            bool       `json:"adopted,omitempty"`
-	MaxAssignments     int        `json:"maxAssignments,omitempty"`
-	MeasuredSingleRate float64    `json:"measuredSingleRate,omitempty"`
-	LastSampleAt          *time.Time   `json:"lastSampleAt,omitempty"`
-	LastUptimeSec         int          `json:"lastUptimeSec,omitempty"`
-	UsedStandardRAM       bool         `json:"usedStandardRAM,omitempty"`
-	SessionRecipe         DeployRecipe `json:"sessionRecipe,omitempty"`
-	SessionH3Variant      H3Variant    `json:"sessionH3Variant,omitempty"`
-	SessionWorkloadKind   WorkloadKind `json:"sessionWorkloadKind,omitempty"`
-	SessionEnableLLM      bool         `json:"sessionEnableLLM,omitempty"`
-	SessionIdleTimeoutMin int          `json:"sessionIdleTimeoutMin,omitempty"`
-	TempGuardGraceUntil   *time.Time   `json:"tempGuardGraceUntil,omitempty"`
+	StartBalance             float64           `json:"startBalance,omitempty"`
+	StartBalanceValid        bool              `json:"startBalanceValid,omitempty"`
+	Adopted                  bool              `json:"adopted,omitempty"`
+	MaxAssignments           int               `json:"maxAssignments,omitempty"`
+	MeasuredSingleRate       float64           `json:"measuredSingleRate,omitempty"`
+	LastSampleAt             *time.Time        `json:"lastSampleAt,omitempty"`
+	LastUptimeSec            int               `json:"lastUptimeSec,omitempty"`
+	UsedStandardRAM          bool              `json:"usedStandardRAM,omitempty"`
+	SessionRecipe            DeployRecipe      `json:"sessionRecipe,omitempty"`
+	SessionH3Variant         H3Variant         `json:"sessionH3Variant,omitempty"`
+	SessionH3GGUFQuant       string            `json:"sessionH3GGUFQuant,omitempty"`
+	SessionH3CustomHFRepo    string            `json:"sessionH3CustomHFRepo,omitempty"`
+	SessionH3CustomHFFiles   string            `json:"sessionH3CustomHFFiles,omitempty"`
+	SessionH3DriveOnly       bool              `json:"sessionH3DriveOnly,omitempty"`
+	SessionProfileComplete   bool              `json:"sessionProfileComplete,omitempty"`
+	SessionWorkloadKind      WorkloadKind      `json:"sessionWorkloadKind,omitempty"`
+	SessionEnableLLM         bool              `json:"sessionEnableLLM,omitempty"`
+	SessionIdleTimeoutMin    int               `json:"sessionIdleTimeoutMin,omitempty"`
+	SessionRemoteServicePort int               `json:"sessionRemoteServicePort,omitempty"`
+	SessionDriveScriptPath   string            `json:"sessionDriveScriptPath,omitempty"`
+	SessionLLMPreset         string            `json:"sessionLLMPreset,omitempty"`
+	SessionLLMHFRepo         string            `json:"sessionLLMHFRepo,omitempty"`
+	SessionLLMModelAlias     string            `json:"sessionLLMModelAlias,omitempty"`
+	SessionLLMModelFile      string            `json:"sessionLLMModelFile,omitempty"`
+	SessionLLMContextSize    int               `json:"sessionLLMContextSize,omitempty"`
+	SessionMatchedRuleID     string            `json:"sessionMatchedRuleId,omitempty"`
+	SessionAllocatedOpt      AcceleratorOption `json:"sessionAllocatedOpt,omitempty"`
+	TempGuardGraceUntil      *time.Time        `json:"tempGuardGraceUntil,omitempty"`
 }
 
 type HistoryFilter struct {
@@ -382,6 +396,20 @@ func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
 	rec.LastSampleAt = nil
 	rec.LastUptimeSec = 0
 	rec.UsedStandardRAM = false
+	rec.SessionRemoteServicePort = 0
+	rec.SessionDriveScriptPath = ""
+	rec.SessionH3GGUFQuant = ""
+	rec.SessionH3CustomHFRepo = ""
+	rec.SessionH3CustomHFFiles = ""
+	rec.SessionH3DriveOnly = false
+	rec.SessionProfileComplete = false
+	rec.SessionLLMPreset = ""
+	rec.SessionLLMHFRepo = ""
+	rec.SessionLLMModelAlias = ""
+	rec.SessionLLMModelFile = ""
+	rec.SessionLLMContextSize = 0
+	rec.SessionMatchedRuleID = ""
+	rec.SessionAllocatedOpt = ""
 
 	if rec.ID == "" {
 		rec.ID = uuid.New().String()

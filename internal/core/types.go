@@ -88,13 +88,13 @@ func (t SubscriptionTier) SupportsHighMem() bool {
 func (t SubscriptionTier) QueueableAccelerators() []AcceleratorOption {
 	switch t {
 	case TierAIUltra, TierColabProPlus:
-		return []AcceleratorOption{AccG4, AccH100, AccA100, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1}
+		return []AcceleratorOption{AccG4, AccH100, AccA100High, AccA100Std, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1}
 	case TierAIPro, TierColabPro, TierPayAsYouGo:
-		return []AcceleratorOption{AccA100, AccL4, AccT4, AccTPUV5e1}
+		return []AcceleratorOption{AccA100High, AccA100Std, AccL4, AccT4, AccTPUV5e1}
 	case TierFree:
 		return []AcceleratorOption{AccT4}
 	default:
-		return []AcceleratorOption{AccA100, AccL4, AccT4}
+		return []AcceleratorOption{AccA100High, AccA100Std, AccL4, AccT4}
 	}
 }
 
@@ -132,7 +132,9 @@ const (
 	AccAutoPro  AcceleratorOption = "AUTO_PRO"
 	AccG4       AcceleratorOption = "G4"
 	AccH100     AcceleratorOption = "H100"
-	AccA100     AcceleratorOption = "A100"
+	AccA100High AcceleratorOption = "A100_HIGH"
+	AccA100Std  AcceleratorOption = "A100_STD"
+	AccA100     AcceleratorOption = "A100" // 历史单一 A100 兼容别名，Sanitize 时按规则迁移展开
 	AccL4       AcceleratorOption = "L4"
 	AccT4       AcceleratorOption = "T4"
 	AccTPUV6e1  AcceleratorOption = "V6E1"
@@ -141,7 +143,7 @@ const (
 )
 
 var canonicalEligibleOrder = []AcceleratorOption{
-	AccG4, AccH100, AccA100, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1,
+	AccG4, AccH100, AccA100High, AccA100Std, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1,
 }
 
 // NormalizeEligibleAccelerators parses raw server GPU/TPU codes (from ccu-info eligibleGpus/eligibleTpus)
@@ -158,7 +160,12 @@ func NormalizeEligibleAccelerators(raw []string) []AcceleratorOption {
 		case "H100":
 			present[AccH100] = true
 		case "A100":
-			present[AccA100] = true
+			present[AccA100High] = true
+			present[AccA100Std] = true
+		case "A100HIGH":
+			present[AccA100High] = true
+		case "A100STD":
+			present[AccA100Std] = true
 		case "L4":
 			present[AccL4] = true
 		case "T4":
@@ -183,7 +190,7 @@ func NormalizeEligibleAccelerators(raw []string) []AcceleratorOption {
 
 func IsValidAccelerator(raw string) bool {
 	switch AcceleratorOption(raw) {
-	case AccAutoBest, AccAutoPro, AccG4, AccH100, AccA100, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1, AccCPU:
+	case AccAutoBest, AccAutoPro, AccG4, AccH100, AccA100High, AccA100Std, AccA100, AccL4, AccT4, AccTPUV6e1, AccTPUV5e1, AccCPU:
 		return true
 	default:
 		return false
@@ -193,13 +200,17 @@ func IsValidAccelerator(raw string) bool {
 func (a AcceleratorOption) Label() string {
 	switch a {
 	case AccAutoBest:
-		return "自动高配 (G4→H100→A100→L4)"
+		return "自动高配 (G4→H100→A100 高配→A100 标准→L4)"
 	case AccAutoPro:
-		return "自动优选 (A100→L4→T4)"
+		return "自动优选 (A100 高配→A100 标准→L4→T4)"
 	case AccG4:
 		return "GPU · G4 (RTX PRO 6000 96G)"
 	case AccH100:
 		return "GPU · H100 (80G)"
+	case AccA100High:
+		return "GPU · A100 高配 (High-RAM)"
+	case AccA100Std:
+		return "GPU · A100 标准 (40G)"
 	case AccA100:
 		return "GPU · A100 (40/80G)"
 	case AccL4:
@@ -227,6 +238,10 @@ func (a AcceleratorOption) ShortChipLabel() string {
 		return "G4"
 	case AccH100:
 		return "H100"
+	case AccA100High:
+		return "A100 高配"
+	case AccA100Std:
+		return "A100 标准"
 	case AccA100:
 		return "A100"
 	case AccL4:
@@ -250,6 +265,10 @@ func (a AcceleratorOption) SpecSubtitle() string {
 		return "96GB 显存 · 约 7 CU/h"
 	case AccH100:
 		return "80GB HBM3 · 约 18 CU/h"
+	case AccA100High:
+		return "锁定高内存池 · 80G 或 40G 高内存 · 约 12 CU/h"
+	case AccA100Std:
+		return "40G 标准池 · 易抢到 · 约 12 CU/h"
 	case AccA100:
 		return "40/80GB · 约 12 CU/h"
 	case AccL4:
@@ -277,6 +296,10 @@ func (a AcceleratorOption) RoleTag() string {
 		return "大显存主力"
 	case AccH100:
 		return "极速旗舰"
+	case AccA100High:
+		return "高配锁池"
+	case AccA100Std:
+		return "40G 稳妥"
 	case AccA100:
 		return "训练/视频"
 	case AccL4:
@@ -292,45 +315,61 @@ func (a AcceleratorOption) RoleTag() string {
 	}
 }
 
+type ProbeHighMemMode int
+
+const (
+	ProbeHighMemAuto    ProbeHighMemMode = iota // 沿用账号 HighMem 开关，503 允许回退标准内存
+	ProbeHighMemStrict                          // 严格锁定 --high-mem，503 缺货不回退标准池
+	ProbeHighMemDisable                         // 固定申请标准池，不携带 --high-mem
+)
+
 type ProbeTarget struct {
-	Flag    string // "--gpu", "--tpu", or "" for CPU
-	Value   string
-	Display string
+	Flag        string // "--gpu", "--tpu", or "" for CPU
+	Value       string
+	Display     string
+	HighMemMode ProbeHighMemMode
+	Option      AcceleratorOption
 }
 
 func (a AcceleratorOption) ProbeTargets() []ProbeTarget {
 	switch a {
 	case AccAutoBest:
 		return []ProbeTarget{
-			{Flag: "--gpu", Value: "G4", Display: "G4"},
-			{Flag: "--gpu", Value: "H100", Display: "H100"},
-			{Flag: "--gpu", Value: "A100", Display: "A100"},
-			{Flag: "--gpu", Value: "L4", Display: "L4"},
+			{Flag: "--gpu", Value: "G4", Display: "G4", Option: AccG4},
+			{Flag: "--gpu", Value: "H100", Display: "H100", Option: AccH100},
+			{Flag: "--gpu", Value: "A100", Display: "A100 高配", HighMemMode: ProbeHighMemStrict, Option: AccA100High},
+			{Flag: "--gpu", Value: "A100", Display: "A100 标准", HighMemMode: ProbeHighMemDisable, Option: AccA100Std},
+			{Flag: "--gpu", Value: "L4", Display: "L4", HighMemMode: ProbeHighMemDisable, Option: AccL4},
 		}
 	case AccAutoPro:
 		return []ProbeTarget{
-			{Flag: "--gpu", Value: "A100", Display: "A100"},
-			{Flag: "--gpu", Value: "L4", Display: "L4"},
-			{Flag: "--gpu", Value: "T4", Display: "T4"},
+			{Flag: "--gpu", Value: "A100", Display: "A100 高配", HighMemMode: ProbeHighMemStrict, Option: AccA100High},
+			{Flag: "--gpu", Value: "A100", Display: "A100 标准", HighMemMode: ProbeHighMemDisable, Option: AccA100Std},
+			{Flag: "--gpu", Value: "L4", Display: "L4", HighMemMode: ProbeHighMemDisable, Option: AccL4},
+			{Flag: "--gpu", Value: "T4", Display: "T4", Option: AccT4},
 		}
 	case AccG4:
-		return []ProbeTarget{{Flag: "--gpu", Value: "G4", Display: "G4"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "G4", Display: "G4", Option: AccG4}}
 	case AccH100:
-		return []ProbeTarget{{Flag: "--gpu", Value: "H100", Display: "H100"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "H100", Display: "H100", Option: AccH100}}
+	case AccA100High:
+		return []ProbeTarget{{Flag: "--gpu", Value: "A100", Display: "A100 高配", HighMemMode: ProbeHighMemStrict, Option: AccA100High}}
+	case AccA100Std:
+		return []ProbeTarget{{Flag: "--gpu", Value: "A100", Display: "A100 标准", HighMemMode: ProbeHighMemDisable, Option: AccA100Std}}
 	case AccA100:
-		return []ProbeTarget{{Flag: "--gpu", Value: "A100", Display: "A100"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "A100", Display: "A100", Option: AccA100High}}
 	case AccL4:
-		return []ProbeTarget{{Flag: "--gpu", Value: "L4", Display: "L4"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "L4", Display: "L4", HighMemMode: ProbeHighMemDisable, Option: AccL4}}
 	case AccT4:
-		return []ProbeTarget{{Flag: "--gpu", Value: "T4", Display: "T4"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "T4", Display: "T4", Option: AccT4}}
 	case AccTPUV6e1:
-		return []ProbeTarget{{Flag: "--tpu", Value: "v6e1", Display: "TPU v6e-1"}}
+		return []ProbeTarget{{Flag: "--tpu", Value: "v6e1", Display: "TPU v6e-1", HighMemMode: ProbeHighMemDisable, Option: AccTPUV6e1}}
 	case AccTPUV5e1:
-		return []ProbeTarget{{Flag: "--tpu", Value: "v5e1", Display: "TPU v5e-1"}}
+		return []ProbeTarget{{Flag: "--tpu", Value: "v5e1", Display: "TPU v5e-1", HighMemMode: ProbeHighMemDisable, Option: AccTPUV5e1}}
 	case AccCPU:
-		return []ProbeTarget{{Flag: "", Value: "", Display: "CPU"}}
+		return []ProbeTarget{{Flag: "", Value: "", Display: "CPU", Option: AccCPU}}
 	default:
-		return []ProbeTarget{{Flag: "--gpu", Value: "L4", Display: "L4"}}
+		return []ProbeTarget{{Flag: "--gpu", Value: "L4", Display: "L4", HighMemMode: ProbeHighMemDisable, Option: AccL4}}
 	}
 }
 
@@ -583,6 +622,105 @@ func BuildDeployEnv(acc AccountProfile) (map[string]string, error) {
 	return env, nil
 }
 
+const (
+	LLMPresetDefault14B = "qwen2.5-14b"
+	LLMPresetCoder14B   = "qwen2.5-coder-14b"
+	LLMPresetCoder32B   = "qwen2.5-coder-32b"
+	LLMPresetQwen3_32B  = "qwen3-32b"
+	LLMPresetCustom     = "custom"
+)
+
+type LLMPresetSpec struct {
+	ID         string
+	Label      string
+	Subtitle   string
+	HFRepo     string
+	ModelAlias string
+}
+
+var AllLLMPresets = []LLMPresetSpec{
+	{
+		ID:         LLMPresetCoder14B,
+		Label:      "Qwen2.5-Coder 14B",
+		Subtitle:   "轻量 14B 编程 · 适配 L4 24G 长上下文",
+		HFRepo:     "bartowski/Qwen2.5-Coder-14B-Instruct-GGUF",
+		ModelAlias: "qwen2.5-coder-14b",
+	},
+	{
+		ID:         LLMPresetCoder32B,
+		Label:      "Qwen2.5-Coder 32B",
+		Subtitle:   "主力 32B 编程 · 适配 A100 / G4 / H100",
+		HFRepo:     "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF",
+		ModelAlias: "qwen2.5-coder-32b",
+	},
+	{
+		ID:         LLMPresetQwen3_32B,
+		Label:      "Qwen3 32B",
+		Subtitle:   "通用推理 32B · 适配 A100 / G4 / H100",
+		HFRepo:     "unsloth/Qwen3-32B-GGUF",
+		ModelAlias: "qwen3-32b",
+	},
+	{
+		ID:         LLMPresetDefault14B,
+		Label:      "Qwen2.5 14B (默认)",
+		Subtitle:   "通用对话 14B · 省显存",
+		HFRepo:     "bartowski/Qwen2.5-14B-Instruct-GGUF",
+		ModelAlias: "qwen2.5-14b",
+	},
+}
+
+func LookupLLMPreset(id string) (LLMPresetSpec, bool) {
+	key := strings.TrimSpace(id)
+	for _, spec := range AllLLMPresets {
+		if spec.ID == key {
+			return spec, true
+		}
+	}
+	return LLMPresetSpec{}, false
+}
+
+var ggufFileRegex = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$`)
+
+func IsValidGGUFFileName(name string) bool {
+	f := strings.TrimSpace(name)
+	return f != "" && len(f) <= 220 && !strings.Contains(f, "..") && !strings.Contains(f, "/") && ggufFileRegex.MatchString(f)
+}
+
+func SanitizeLLMContextSize(ctx int) int {
+	if ctx < 4096 || ctx > 524288 {
+		return 0
+	}
+	return ctx
+}
+
+// EffectiveLLMConfig resolves the active HF repo, model alias, optional GGUF file, and context size
+// from preset selection and custom overrides.
+func EffectiveLLMConfig(preset, hfRepo, alias, modelFile string, ctxSize int) (repo, outAlias, file string, ctx int) {
+	p := strings.TrimSpace(preset)
+	if spec, ok := LookupLLMPreset(p); ok {
+		repo = spec.HFRepo
+		outAlias = spec.ModelAlias
+	}
+	if p == "" || p == LLMPresetCustom || repo == "" {
+		if r := strings.TrimSpace(hfRepo); IsValidHFRepo(r) {
+			repo = r
+		}
+		if a := strings.TrimSpace(alias); IsValidModelAlias(a) {
+			outAlias = a
+		}
+	} else {
+		// Allow explicit custom alias override even on a preset if user filled one
+		if a := strings.TrimSpace(alias); IsValidModelAlias(a) {
+			outAlias = a
+		}
+	}
+	if f := strings.TrimSpace(modelFile); IsValidGGUFFileName(f) {
+		file = f
+	}
+	ctx = SanitizeLLMContextSize(ctxSize)
+	return repo, outAlias, file, ctx
+}
+
 // BuildLLMDeployEnv constructs validated environment variables for the built-in LLM proxy deploy script.
 func BuildLLMDeployEnv(acc AccountProfile) map[string]string {
 	acc.Sanitize()
@@ -596,11 +734,18 @@ func BuildLLMDeployEnv(acc AccountProfile) map[string]string {
 		"WORKLOAD_KIND":    string(WorkloadLLM),
 		"USE_GOOGLE_DRIVE": useDrive,
 	}
-	if repo := strings.TrimSpace(acc.LLMHFRepo); IsValidHFRepo(repo) {
+	repo, alias, file, ctx := EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
+	if repo != "" {
 		env["HF_REPO"] = repo
 	}
-	if alias := strings.TrimSpace(acc.LLMModelAlias); IsValidModelAlias(alias) {
+	if alias != "" {
 		env["MODEL_ALIAS"] = alias
+	}
+	if file != "" {
+		env["FORCE_MODEL_FILE"] = file
+	}
+	if ctx > 0 {
+		env["FORCE_CTX"] = fmt.Sprintf("%d:q8_0 %d:q4_0", ctx, ctx)
 	}
 	return env
 }
@@ -635,13 +780,198 @@ func IsSmallVRAMHardware(hardware string) bool {
 	return strings.Contains(u, "L4") || strings.Contains(u, "T4")
 }
 
+// GPUOverrideRule maps one or more target accelerators to an alternate deployment preset
+// without altering the account's default next-boot preset.
+type GPUOverrideRule struct {
+	ID                string              `json:"id"`
+	Accelerators      []AcceleratorOption `json:"accelerators"`
+	DeployRecipe      DeployRecipe        `json:"deployRecipe"`
+	H3Variant         H3Variant           `json:"h3Variant,omitempty"`
+	H3GGUFQuant       string              `json:"h3GGUFQuant,omitempty"`
+	H3CustomHFRepo    string              `json:"h3CustomHFRepo,omitempty"`
+	H3CustomHFFiles   string              `json:"h3CustomHFFiles,omitempty"`
+	H3DriveOnly       bool                `json:"h3DriveOnly,omitempty"`
+	LLMPreset         string              `json:"llmPreset,omitempty"`
+	LLMHFRepo         string              `json:"llmHFRepo,omitempty"`
+	LLMModelAlias     string              `json:"llmModelAlias,omitempty"`
+	LLMModelFile      string              `json:"llmModelFile,omitempty"`
+	LLMContextSize    int                 `json:"llmContextSize,omitempty"`
+	DriveScriptPath   string              `json:"driveScriptPath,omitempty"`
+	RemoteServicePort int                 `json:"remoteServicePort,omitempty"`
+}
+
+func CloneGPUOverrideRules(rules []GPUOverrideRule) []GPUOverrideRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	out := make([]GPUOverrideRule, len(rules))
+	for i, r := range rules {
+		r.Accelerators = slices.Clone(r.Accelerators)
+		out[i] = r
+	}
+	return out
+}
+
+func (r GPUOverrideRule) DisplaySummary() string {
+	switch r.DeployRecipe {
+	case RecipeH3Video:
+		if r.H3Variant == "" {
+			return H3VariantFlash.DisplayName()
+		}
+		return r.H3Variant.DisplayName()
+	case RecipeLLMProxy:
+		_, alias, _, _ := EffectiveLLMConfig(r.LLMPreset, r.LLMHFRepo, r.LLMModelAlias, r.LLMModelFile, r.LLMContextSize)
+		if alias != "" {
+			return "大模型 · " + alias
+		}
+		return RecipeLLMProxy.DisplayName()
+	case RecipeComfyUIGeneral:
+		return RecipeComfyUIGeneral.DisplayName()
+	default:
+		if strings.TrimSpace(r.DriveScriptPath) != "" {
+			return "自定义脚本"
+		}
+		return "纯开机"
+	}
+}
+
+// ResolveAllocatedAccelerator maps the actually provisioned GPU and measured VRAM into
+// the canonical AcceleratorOption (distinguishing 80GB vs 40GB A100 by measured VRAM >= 70GB).
+func ResolveAllocatedAccelerator(rawHardware string, vramTotalMB int, usedStandardRAM bool, requestedOpt AcceleratorOption) AcceleratorOption {
+	u := strings.ToUpper(strings.TrimSpace(rawHardware))
+	switch {
+	case strings.Contains(u, "H100"):
+		return AccH100
+	case strings.Contains(u, "G4") || strings.Contains(u, "6000"):
+		return AccG4
+	case strings.Contains(u, "A100"):
+		if vramTotalMB >= 70000 {
+			return AccA100High
+		}
+		if vramTotalMB > 0 {
+			return AccA100Std
+		}
+		if usedStandardRAM || requestedOpt == AccA100Std {
+			return AccA100Std
+		}
+		return AccA100High
+	case strings.Contains(u, "L4"):
+		return AccL4
+	case strings.Contains(u, "T4"):
+		return AccT4
+	case strings.Contains(u, "V6E"):
+		return AccTPUV6e1
+	case strings.Contains(u, "V5E"):
+		return AccTPUV5e1
+	case strings.Contains(u, "CPU"):
+		return AccCPU
+	default:
+		if requestedOpt != "" {
+			return requestedOpt
+		}
+		return ""
+	}
+}
+
+// ResolveProfileForAccelerator returns an AccountProfile copy with any matching GPUOverrideRule applied.
+// It never mutates the caller's AccountProfile.
+func ResolveProfileForAccelerator(acc AccountProfile, opt AcceleratorOption) (AccountProfile, *GPUOverrideRule) {
+	if !acc.EnableGPUOverrides || opt == "" || len(acc.GPUOverrides) == 0 {
+		return acc, nil
+	}
+	for _, rule := range acc.GPUOverrides {
+		if !slices.Contains(rule.Accelerators, opt) {
+			continue
+		}
+		eff := acc
+		eff.DeployRecipe = rule.DeployRecipe
+		switch rule.DeployRecipe {
+		case RecipeH3Video:
+			eff.WorkloadKind = WorkloadVideo
+			eff.EnableLLMModule = false
+			if rule.H3Variant != "" {
+				eff.H3Variant = rule.H3Variant
+			} else {
+				eff.H3Variant = H3VariantFlash
+			}
+			if rule.H3GGUFQuant != "" {
+				eff.H3GGUFQuant = rule.H3GGUFQuant
+			}
+			eff.H3DriveOnly = rule.H3DriveOnly
+			if rule.H3Variant == H3VariantCustom {
+				eff.H3CustomHFRepo = rule.H3CustomHFRepo
+				eff.H3CustomHFFiles = rule.H3CustomHFFiles
+			}
+			eff.RemoteServicePort = 8188
+			eff.LocalSSHTunnelPort = 8188
+		case RecipeComfyUIGeneral:
+			eff.WorkloadKind = WorkloadVideo
+			eff.EnableLLMModule = false
+			eff.RemoteServicePort = 8188
+			eff.LocalSSHTunnelPort = 8188
+		case RecipeLLMProxy:
+			eff.WorkloadKind = WorkloadLLM
+			eff.EnableLLMModule = true
+			eff.LLMPreset = rule.LLMPreset
+			eff.LLMHFRepo = rule.LLMHFRepo
+			eff.LLMModelAlias = rule.LLMModelAlias
+			eff.LLMModelFile = rule.LLMModelFile
+			eff.LLMContextSize = rule.LLMContextSize
+			eff.DriveScriptPath = strings.TrimSpace(rule.DriveScriptPath)
+			eff.RemoteServicePort = 18080
+			eff.LocalSSHTunnelPort = 18080
+		default:
+			eff.WorkloadKind = WorkloadGeneral
+			eff.EnableLLMModule = false
+			eff.DriveScriptPath = strings.TrimSpace(rule.DriveScriptPath)
+			if rule.RemoteServicePort >= 1024 && rule.RemoteServicePort <= 65535 {
+				eff.RemoteServicePort = rule.RemoteServicePort
+				eff.LocalSSHTunnelPort = rule.RemoteServicePort
+			}
+		}
+		if rule.RemoteServicePort >= 1024 && rule.RemoteServicePort <= 65535 {
+			eff.RemoteServicePort = rule.RemoteServicePort
+		}
+		matched := rule
+		matched.Accelerators = slices.Clone(rule.Accelerators)
+		return eff, &matched
+	}
+	return acc, nil
+}
+
+// IsProfileCompatibleWithAccelerator reports whether the effective deployment preset for opt fits its VRAM class.
+func IsProfileCompatibleWithAccelerator(acc AccountProfile, opt AcceleratorOption) bool {
+	eff, _ := ResolveProfileForAccelerator(acc, opt)
+	if isH3VideoRecipe(eff) && eff.H3Variant == H3VariantOriginal {
+		return opt == AccG4 || opt == AccH100 || opt == AccA100High || opt == AccA100
+	}
+	return true
+}
+
+func hasCompatibleOverrideForL4(acc AccountProfile) bool {
+	if !acc.EnableGPUOverrides {
+		return false
+	}
+	eff, matched := ResolveProfileForAccelerator(acc, AccL4)
+	if matched == nil {
+		return false
+	}
+	return !(isH3VideoRecipe(eff) && eff.H3Variant == H3VariantOriginal)
+}
+
 // ShouldCrossModelDowngrade reports whether an H3 31B account with explicit cross-model fallback
 // was allocated a small-VRAM card (L4/T4) and should automatically downgrade weights.
 func ShouldCrossModelDowngrade(acc AccountProfile, allocatedHardware string) bool {
-	return isH3VideoRecipe(acc) &&
-		acc.H3Variant == H3VariantOriginal &&
-		acc.AllowCrossModelFallback &&
-		IsSmallVRAMHardware(allocatedHardware)
+	if isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && IsSmallVRAMHardware(allocatedHardware) {
+		if acc.AllowCrossModelFallback {
+			return true
+		}
+		opt := ResolveAllocatedAccelerator(allocatedHardware, 0, false, "")
+		if eff, matched := ResolveProfileForAccelerator(acc, opt); matched != nil && isH3VideoRecipe(eff) && eff.H3Variant == H3VariantFlashGGUF {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveQueueableAccelerators returns the authoritative hardware pool for this account:
@@ -691,7 +1021,16 @@ func (a AccountProfile) EligibleCardsSummary() string {
 		return "待识别"
 	}
 	parts := make([]string, 0, len(allowed))
+	seenA100 := false
 	for _, opt := range allowed {
+		if opt == AccA100High || opt == AccA100Std || opt == AccA100 {
+			if seenA100 {
+				continue
+			}
+			seenA100 = true
+			parts = append(parts, "A100")
+			continue
+		}
 		parts = append(parts, opt.ShortChipLabel())
 	}
 	return strings.Join(parts, " / ")
@@ -718,34 +1057,51 @@ func SmartQueueTargets(acc AccountProfile) []AcceleratorOption {
 	if acc.IsFreeOnly() {
 		return []AcceleratorOption{AccT4}
 	}
+	appendOverrideCompatible := func(base []AcceleratorOption) []AcceleratorOption {
+		if !acc.EnableGPUOverrides {
+			return base
+		}
+		order := []AcceleratorOption{AccG4, AccH100, AccA100High, AccA100Std, AccL4, AccT4}
+		allowed := acc.EffectiveQueueableAccelerators()
+		out := append([]AcceleratorOption(nil), base...)
+		for _, opt := range order {
+			if slices.Contains(out, opt) || !slices.Contains(allowed, opt) {
+				continue
+			}
+			if _, matched := ResolveProfileForAccelerator(acc, opt); matched != nil && IsProfileCompatibleWithAccelerator(acc, opt) {
+				out = append(out, opt)
+			}
+		}
+		return out
+	}
 	if !acc.HasHighTierGPU() {
 		if isH3VideoRecipe(acc) {
 			switch acc.H3Variant {
 			case H3VariantOriginal:
-				// 31B Original strictly requires A100 on standard paid accounts; never put L4/T4 in the queue.
-				return []AcceleratorOption{AccA100}
+				// 31B Original strictly requires high-RAM A100 unless an explicit compatible override covers other cards.
+				return appendOverrideCompatible([]AcceleratorOption{AccA100High})
 			case H3VariantFlash:
-				// H3 Flash needs >=24GB VRAM; never put 16GB T4 in the queue.
-				return []AcceleratorOption{AccA100, AccL4}
+				// H3 Flash needs >=24GB VRAM; try A100 High -> A100 Std -> L4, never 16GB T4.
+				return []AcceleratorOption{AccA100High, AccA100Std, AccL4}
 			case H3VariantFlashGGUF:
-				return []AcceleratorOption{AccL4, AccA100}
+				return []AcceleratorOption{AccL4, AccA100High, AccA100Std}
 			}
 		}
-		return []AcceleratorOption{AccA100, AccL4}
+		return []AcceleratorOption{AccA100High, AccA100Std, AccL4}
 	}
 	// High-tier accounts (eligible for G4 / H100)
 	if isH3VideoRecipe(acc) {
 		switch acc.H3Variant {
 		case H3VariantOriginal:
-			// 31B Original stays strictly on high-VRAM GPUs and never blindly falls back to 24GB L4.
-			return []AcceleratorOption{AccG4, AccA100, AccH100}
+			// 31B Original stays strictly on high-VRAM GPUs unless an explicit compatible override covers other cards.
+			return appendOverrideCompatible([]AcceleratorOption{AccG4, AccA100High, AccH100})
 		case H3VariantFlashGGUF:
-			return []AcceleratorOption{AccL4, AccG4, AccA100}
+			return []AcceleratorOption{AccL4, AccG4, AccA100High, AccA100Std}
 		}
 	}
 	// H3 Flash, General ComfyUI, LLM Proxy, Pure Compute:
-	// prioritize G4 and A100 in primary rounds, then EffectiveFallback appends L4 from round 3.
-	return []AcceleratorOption{AccG4, AccA100}
+	// prioritize G4 -> A100 High -> A100 Std in primary rounds, then EffectiveFallback appends L4 from round 3.
+	return []AcceleratorOption{AccG4, AccA100High, AccA100Std}
 }
 
 func ecoSaverQueueTargets(acc AccountProfile) []AcceleratorOption {
@@ -756,9 +1112,9 @@ func ecoSaverQueueTargets(acc AccountProfile) []AcceleratorOption {
 		switch acc.H3Variant {
 		case H3VariantOriginal:
 			if acc.HasHighTierGPU() {
-				return []AcceleratorOption{AccA100, AccG4}
+				return []AcceleratorOption{AccA100High, AccG4}
 			}
-			return []AcceleratorOption{AccA100}
+			return []AcceleratorOption{AccA100High}
 		case H3VariantFlash, H3VariantFlashGGUF:
 			return []AcceleratorOption{AccL4}
 		}
@@ -773,7 +1129,9 @@ func EffectiveQueueTargets(acc AccountProfile) []AcceleratorOption {
 	case GPUStrategyEcoSaver:
 		return SanitizedQueueTargetsWithAllowed(ecoSaverQueueTargets(acc), allowed)
 	case GPUStrategyCustom:
-		return SanitizedQueueTargetsWithAllowed(acc.QueueTargets, allowed)
+		isH3OrigNoFallback := isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && !acc.AllowCrossModelFallback
+		expanded := expandLegacyA100Targets(acc.QueueTargets, acc.HighMem, isH3OrigNoFallback)
+		return SanitizedQueueTargetsWithAllowed(expanded, allowed)
 	default:
 		return SanitizedQueueTargetsWithAllowed(SmartQueueTargets(acc), allowed)
 	}
@@ -793,7 +1151,7 @@ func EffectiveFallback(acc AccountProfile) (enabled bool, afterRounds int, targe
 		if isH3VideoRecipe(acc) {
 			switch acc.H3Variant {
 			case H3VariantOriginal:
-				return acc.AllowCrossModelFallback, 2, AccL4
+				return acc.AllowCrossModelFallback || hasCompatibleOverrideForL4(acc), 2, AccL4
 			case H3VariantFlashGGUF:
 				return false, 2, AccL4
 			case H3VariantFlash:
@@ -839,8 +1197,10 @@ func CheckTaskHardwareCompatibility(acc AccountProfile) error {
 		return fmt.Errorf("当前账号暂无可用加速卡配额，请先点右上角刷新状态或在 Colab 网页核对订阅")
 	}
 	if acc.GPUStrategy == GPUStrategyCustom {
+		isH3OrigNoFallback := isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && !acc.AllowCrossModelFallback
+		expanded := expandLegacyA100Targets(acc.QueueTargets, acc.HighMem, isH3OrigNoFallback)
 		hasAny := false
-		for _, opt := range acc.QueueTargets {
+		for _, opt := range expanded {
 			if slices.Contains(allowed, opt) {
 				hasAny = true
 				break
@@ -852,9 +1212,15 @@ func CheckTaskHardwareCompatibility(acc AccountProfile) error {
 		return nil
 	}
 	if isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && !acc.AllowCrossModelFallback {
-		hasBigVRAM := slices.Contains(allowed, AccG4) || slices.Contains(allowed, AccH100) || slices.Contains(allowed, AccA100)
-		if !hasBigVRAM {
-			return fmt.Errorf("H3 原版 (31B) 需要 A100/G4/H100 级别大显存，当前账号可用显卡（%s）无法直接运行；请改选「H3 Flash 极速版」「轻量 GGUF」或在策略里开启保底降级", acc.EligibleCardsSummary())
+		hasCompatible := false
+		for _, opt := range allowed {
+			if IsProfileCompatibleWithAccelerator(acc, opt) {
+				hasCompatible = true
+				break
+			}
+		}
+		if !hasCompatible {
+			return fmt.Errorf("H3 原版 (31B) 需要 A100/G4/H100 级别大显存，当前账号可用显卡（%s）无法直接运行；请改选「H3 Flash 极速版」「轻量 GGUF」或在策略里开启按显卡切换配置", acc.EligibleCardsSummary())
 		}
 	}
 	return nil
@@ -874,7 +1240,53 @@ func SessionEffectiveProfile(acc AccountProfile, rt AccountRuntimeState) Account
 	if rt.SessionIdleTimeoutMin >= 5 {
 		eff.IdleTimeoutMinutes = rt.SessionIdleTimeoutMin
 	}
-	if eff.EnableLLMModule || eff.DeployRecipe == RecipeLLMProxy {
+	if rt.SessionProfileComplete {
+		// Authoritative locked session snapshot: overwrite explicitly so next-boot defaults never leak in.
+		eff.H3GGUFQuant = rt.SessionH3GGUFQuant
+		eff.H3CustomHFRepo = rt.SessionH3CustomHFRepo
+		eff.H3CustomHFFiles = rt.SessionH3CustomHFFiles
+		eff.H3DriveOnly = rt.SessionH3DriveOnly
+		eff.LLMPreset = rt.SessionLLMPreset
+		eff.LLMHFRepo = rt.SessionLLMHFRepo
+		eff.LLMModelAlias = rt.SessionLLMModelAlias
+		eff.LLMModelFile = rt.SessionLLMModelFile
+		eff.LLMContextSize = rt.SessionLLMContextSize
+		eff.DriveScriptPath = rt.SessionDriveScriptPath
+	} else {
+		if rt.SessionH3GGUFQuant != "" {
+			eff.H3GGUFQuant = rt.SessionH3GGUFQuant
+		}
+		if rt.SessionH3CustomHFRepo != "" {
+			eff.H3CustomHFRepo = rt.SessionH3CustomHFRepo
+		}
+		if rt.SessionH3CustomHFFiles != "" {
+			eff.H3CustomHFFiles = rt.SessionH3CustomHFFiles
+		}
+		if rt.SessionH3DriveOnly {
+			eff.H3DriveOnly = true
+		}
+		if rt.SessionLLMPreset != "" {
+			eff.LLMPreset = rt.SessionLLMPreset
+		}
+		if rt.SessionLLMHFRepo != "" {
+			eff.LLMHFRepo = rt.SessionLLMHFRepo
+		}
+		if rt.SessionLLMModelAlias != "" {
+			eff.LLMModelAlias = rt.SessionLLMModelAlias
+		}
+		if rt.SessionLLMModelFile != "" {
+			eff.LLMModelFile = rt.SessionLLMModelFile
+		}
+		if rt.SessionLLMContextSize > 0 {
+			eff.LLMContextSize = rt.SessionLLMContextSize
+		}
+		if rt.SessionDriveScriptPath != "" {
+			eff.DriveScriptPath = rt.SessionDriveScriptPath
+		}
+	}
+	if rt.SessionRemoteServicePort >= 1024 && rt.SessionRemoteServicePort <= 65535 {
+		eff.RemoteServicePort = rt.SessionRemoteServicePort
+	} else if eff.EnableLLMModule || eff.DeployRecipe == RecipeLLMProxy {
 		if eff.RemoteServicePort == 8188 || eff.RemoteServicePort <= 0 {
 			eff.RemoteServicePort = 18080
 		}
@@ -899,16 +1311,23 @@ func PrelaunchSummary(acc AccountProfile) string {
 		}
 	} else if len(targets) > 0 {
 		var rates []string
-		for i, t := range targets {
-			if i >= 2 {
+		seenRate := map[string]bool{}
+		for _, t := range targets {
+			if len(rates) >= 2 {
 				break
 			}
 			r := EstimatedHourlyCU(string(t))
+			var s string
 			if r == math.Trunc(r) {
-				rates = append(rates, fmt.Sprintf("%.0f", r))
+				s = fmt.Sprintf("%.0f", r)
 			} else {
-				rates = append(rates, fmt.Sprintf("%.1f", r))
+				s = fmt.Sprintf("%.1f", r)
 			}
+			if seenRate[s] {
+				continue
+			}
+			seenRate[s] = true
+			rates = append(rates, s)
 		}
 		rateText = fmt.Sprintf("约 %s CU/h", strings.Join(rates, "/"))
 	}
@@ -936,20 +1355,20 @@ func EffectiveIdleTimeoutMinutes(acc AccountProfile) int {
 
 // AccountProfile persists a single Google Colab account's preferences.
 type AccountProfile struct {
-	ID                   string            `json:"id"`
-	DisplayName          string            `json:"displayName"`
-	Email                string            `json:"email"`
+	ID                   string              `json:"id"`
+	DisplayName          string              `json:"displayName"`
+	Email                string              `json:"email"`
 	ColorTag             AccountColorTag     `json:"colorTag"`
 	Tier                 SubscriptionTier    `json:"tier"`
 	TierUserConfirmed    bool                `json:"tierUserConfirmed,omitempty"`
 	EligibleAccelerators []AcceleratorOption `json:"eligibleAccelerators,omitempty"`
 	AuthMode             AccountAuthMode     `json:"authMode"`
-	SessionName          string            `json:"sessionName"`
-	GPUStrategy          GPUStrategyMode   `json:"gpuStrategy,omitempty"`
-	PreferredAccelerator AcceleratorOption `json:"preferredAccelerator"`
-	HighMem              bool              `json:"highMem"`
-	WorkloadKind         WorkloadKind      `json:"workloadKind"`
-	EnableLLMModule      bool              `json:"enableLLMModule"`
+	SessionName          string              `json:"sessionName"`
+	GPUStrategy          GPUStrategyMode     `json:"gpuStrategy,omitempty"`
+	PreferredAccelerator AcceleratorOption   `json:"preferredAccelerator"`
+	HighMem              bool                `json:"highMem"`
+	WorkloadKind         WorkloadKind        `json:"workloadKind"`
+	EnableLLMModule      bool                `json:"enableLLMModule"`
 
 	// Built-in Video / H3 One-Click Deployment & Google Drive Sync
 	DeployRecipe               DeployRecipe `json:"deployRecipe,omitempty"`
@@ -964,8 +1383,11 @@ type AccountProfile struct {
 	RestoreCustomNodesSnapshot bool         `json:"restoreCustomNodesSnapshot,omitempty"`
 
 	// Built-in LLM Proxy optional overrides (empty uses generic open defaults)
-	LLMHFRepo     string `json:"llmHFRepo,omitempty"`
-	LLMModelAlias string `json:"llmModelAlias,omitempty"`
+	LLMPreset      string `json:"llmPreset,omitempty"`
+	LLMHFRepo      string `json:"llmHFRepo,omitempty"`
+	LLMModelAlias  string `json:"llmModelAlias,omitempty"`
+	LLMModelFile   string `json:"llmModelFile,omitempty"`
+	LLMContextSize int    `json:"llmContextSize,omitempty"`
 
 	// Polite queue & persistent watch
 	QueuePersistentMode      bool                `json:"queuePersistentMode,omitempty"`
@@ -974,7 +1396,9 @@ type AccountProfile struct {
 	QueueFallbackEnabled     bool                `json:"queueFallbackEnabled"`
 	QueueFallbackAfterRounds int                 `json:"queueFallbackAfterRounds"`
 	QueueFallbackTarget      AcceleratorOption   `json:"queueFallbackTarget"`
-	AllowCrossModelFallback  bool                `json:"allowCrossModelFallback,omitempty"`
+	AllowCrossModelFallback  bool                `json:"allowCrossModelFallback,omitempty"` // 历史字段：Sanitize 自动迁移至 GPUOverrides
+	EnableGPUOverrides       bool                `json:"enableGPUOverrides,omitempty"`
+	GPUOverrides             []GPUOverrideRule   `json:"gpuOverrides,omitempty"`
 
 	// Idle watchdog
 	AutoShutdownEnabled bool `json:"autoShutdownEnabled"`
@@ -1046,7 +1470,60 @@ func NewDefaultAccountProfile(name, email string, tier SubscriptionTier, authMod
 	}
 }
 
+// expandLegacyA100Targets migrates historical single "A100" queue targets into A100_HIGH / A100_STD.
+func expandLegacyA100Targets(targets []AcceleratorOption, highMem, isH3OrigNoFallback bool) []AcceleratorOption {
+	if len(targets) == 0 {
+		return targets
+	}
+	out := make([]AcceleratorOption, 0, len(targets)+1)
+	for _, opt := range targets {
+		if opt != AccA100 {
+			out = append(out, opt)
+			continue
+		}
+		switch {
+		case isH3OrigNoFallback:
+			out = append(out, AccA100High)
+		case highMem:
+			out = append(out, AccA100High, AccA100Std)
+		default:
+			out = append(out, AccA100Std)
+		}
+	}
+	return out
+}
+
 // Sanitize repairs unknown enum values or out-of-range fields after decoding untrusted/future JSON.
+func sanitizeOptionalScriptPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, "\r\n\x00") {
+		return ""
+	}
+	return s
+}
+
+func sanitizeLLMFields(preset, repo, alias, file string, ctx int) (string, string, string, string, int) {
+	p := strings.TrimSpace(preset)
+	if p != "" && p != LLMPresetCustom {
+		if _, ok := LookupLLMPreset(p); !ok {
+			p = ""
+		}
+	}
+	r := strings.TrimSpace(repo)
+	if r != "" && !IsValidHFRepo(r) {
+		r = ""
+	}
+	al := strings.TrimSpace(alias)
+	if al != "" && !IsValidModelAlias(al) {
+		al = ""
+	}
+	f := strings.TrimSpace(file)
+	if f != "" && !IsValidGGUFFileName(f) {
+		f = ""
+	}
+	return p, r, al, f, SanitizeLLMContextSize(ctx)
+}
+
 func (a *AccountProfile) Sanitize() {
 	if a.ID == "" {
 		a.ID = uuid.New().String()
@@ -1104,6 +1581,10 @@ func (a *AccountProfile) Sanitize() {
 		a.DriveModelsDir = SanitizeDriveSubpath(a.DriveModelsDir, "")
 	}
 	a.DriveOutputDir = SanitizeDriveSubpath(a.DriveOutputDir, "/content/drive/MyDrive/ColabTools/outputs")
+	a.DriveScriptPath = sanitizeOptionalScriptPath(a.DriveScriptPath)
+	a.LLMPreset, a.LLMHFRepo, a.LLMModelAlias, a.LLMModelFile, a.LLMContextSize = sanitizeLLMFields(
+		a.LLMPreset, a.LLMHFRepo, a.LLMModelAlias, a.LLMModelFile, a.LLMContextSize,
+	)
 	if len(a.EligibleAccelerators) > 0 {
 		raw := make([]string, 0, len(a.EligibleAccelerators))
 		for _, opt := range a.EligibleAccelerators {
@@ -1111,8 +1592,92 @@ func (a *AccountProfile) Sanitize() {
 		}
 		a.EligibleAccelerators = NormalizeEligibleAccelerators(raw)
 	}
+	if a.PreferredAccelerator == AccA100 {
+		if a.HighMem {
+			a.PreferredAccelerator = AccA100High
+		} else {
+			a.PreferredAccelerator = AccA100Std
+		}
+	}
 	allowed := a.EffectiveQueueableAccelerators()
+	isH3OrigNoFallback := isH3VideoRecipe(*a) && a.H3Variant == H3VariantOriginal && !a.AllowCrossModelFallback
+	a.QueueTargets = expandLegacyA100Targets(a.QueueTargets, a.HighMem, isH3OrigNoFallback)
 	a.QueueTargets = SanitizedQueueTargetsWithAllowed(a.QueueTargets, allowed)
+	if a.QueueFallbackTarget == AccA100 {
+		if a.HighMem {
+			a.QueueFallbackTarget = AccA100High
+		} else {
+			a.QueueFallbackTarget = AccA100Std
+		}
+	}
+	// Migrate legacy AllowCrossModelFallback once into universal GPUOverrides ONLY when default task is H3 31B Original
+	if a.AllowCrossModelFallback && len(a.GPUOverrides) == 0 && isH3VideoRecipe(*a) && a.H3Variant == H3VariantOriginal {
+		a.EnableGPUOverrides = true
+		a.GPUOverrides = []GPUOverrideRule{
+			{
+				ID:           "migrated-small-vram-gguf",
+				Accelerators: []AcceleratorOption{AccL4, AccT4},
+				DeployRecipe: RecipeH3Video,
+				H3Variant:    H3VariantFlashGGUF,
+				H3GGUFQuant:  a.H3GGUFQuant,
+			},
+		}
+		a.AllowCrossModelFallback = false
+	} else if a.AllowCrossModelFallback {
+		a.AllowCrossModelFallback = false
+	}
+	// Sanitize GPUOverrides with unique rule IDs and cross-rule mutual exclusion
+	if len(a.GPUOverrides) > 0 {
+		claimed := map[AcceleratorOption]bool{}
+		seenIDs := map[string]bool{}
+		cleaned := make([]GPUOverrideRule, 0, len(a.GPUOverrides))
+		for _, rule := range a.GPUOverrides {
+			rule.ID = strings.TrimSpace(rule.ID)
+			if rule.ID == "" || seenIDs[rule.ID] {
+				rule.ID = "gpu-rule-" + uuid.New().String()[:8]
+			}
+			seenIDs[rule.ID] = true
+			expanded := expandLegacyA100Targets(rule.Accelerators, true, false)
+			var uniq []AcceleratorOption
+			for _, opt := range expanded {
+				if !IsValidAccelerator(string(opt)) || opt == AccAutoBest || opt == AccAutoPro || opt == AccA100 {
+					continue
+				}
+				if claimed[opt] {
+					continue
+				}
+				claimed[opt] = true
+				uniq = append(uniq, opt)
+			}
+			rule.Accelerators = uniq
+			switch rule.DeployRecipe {
+			case RecipeNone, RecipeH3Video, RecipeComfyUIGeneral, RecipeLLMProxy:
+			default:
+				rule.DeployRecipe = RecipeH3Video
+			}
+			if rule.DeployRecipe == RecipeH3Video {
+				switch rule.H3Variant {
+				case H3VariantFlash, H3VariantOriginal, H3VariantFlashGGUF, H3VariantCustom:
+				default:
+					rule.H3Variant = H3VariantFlash
+				}
+				switch rule.H3GGUFQuant {
+				case "Q4_K_M", "Q6_K", "Q8_0":
+				default:
+					rule.H3GGUFQuant = "Q4_K_M"
+				}
+			}
+			rule.LLMPreset, rule.LLMHFRepo, rule.LLMModelAlias, rule.LLMModelFile, rule.LLMContextSize = sanitizeLLMFields(
+				rule.LLMPreset, rule.LLMHFRepo, rule.LLMModelAlias, rule.LLMModelFile, rule.LLMContextSize,
+			)
+			rule.DriveScriptPath = sanitizeOptionalScriptPath(rule.DriveScriptPath)
+			if rule.RemoteServicePort != 0 && (rule.RemoteServicePort < 1024 || rule.RemoteServicePort > 65535) {
+				rule.RemoteServicePort = 0
+			}
+			cleaned = append(cleaned, rule)
+		}
+		a.GPUOverrides = cleaned
+	}
 	if a.QueuePersistentMaxHours <= 0 {
 		a.QueuePersistentMaxHours = QueuePersistentDefaultHours
 	} else {
@@ -1166,6 +1731,8 @@ type AppSettings struct {
 	BackgroundRefreshSeconds int                  `json:"backgroundRefreshSeconds"`
 	ManualRefreshDebounceSec int                  `json:"manualRefreshDebounceSeconds"`
 	EnableNotifications      bool                 `json:"enableNotifications"`
+	AutoCheckUpdates         bool                 `json:"autoCheckUpdates"`
+	SkippedUpdateVersion     string               `json:"skippedUpdateVersion,omitempty"`
 	HasCompletedOnboarding   bool                 `json:"hasCompletedOnboarding"`
 	ThemePreference          string               `json:"themePreference"` // "system", "dark", "light"
 	QueueCooldownsByAccount  map[string]time.Time `json:"queueCooldownsByAccount,omitempty"`
@@ -1179,6 +1746,7 @@ func DefaultAppSettings() AppSettings {
 		BackgroundRefreshSeconds: 180,
 		ManualRefreshDebounceSec: 5,
 		EnableNotifications:      true,
+		AutoCheckUpdates:         true,
 		HasCompletedOnboarding:   false,
 		ThemePreference:          "dark",
 		QueueCooldownsByAccount:  map[string]time.Time{},
@@ -1398,15 +1966,17 @@ type InstancePhase struct {
 type ActionPromptKind string
 
 const (
-	PromptDriveAuth            ActionPromptKind = "drive_auth"
-	PromptComfyHelp            ActionPromptKind = "comfy_help"
-	PromptConfirmStop          ActionPromptKind = "confirm_stop"
-	PromptConfirmStopAll       ActionPromptKind = "confirm_stop_all"
-	PromptConfirmRemoveAccount ActionPromptKind = "confirm_remove_account"
-	PromptConfirmQuit          ActionPromptKind = "confirm_quit"
+	PromptDriveAuth              ActionPromptKind = "drive_auth"
+	PromptComfyHelp              ActionPromptKind = "comfy_help"
+	PromptConfirmStop            ActionPromptKind = "confirm_stop"
+	PromptConfirmStopAll         ActionPromptKind = "confirm_stop_all"
+	PromptConfirmRemoveAccount   ActionPromptKind = "confirm_remove_account"
+	PromptConfirmQuit            ActionPromptKind = "confirm_quit"
 	PromptTempOutputGuard        ActionPromptKind = "temp_output_guard"
 	PromptWebStopGuide           ActionPromptKind = "web_stop_guide"
 	PromptSwitchModeWhileRunning ActionPromptKind = "switch_mode_running"
+	PromptConfirmUpgrade         ActionPromptKind = "confirm_upgrade"
+	PromptUpdateManualGuide      ActionPromptKind = "update_manual_guide"
 )
 
 // UserActionPrompt 描述需要用户在桌面弹窗中确认或处理的小白向引导操作。
@@ -1514,36 +2084,50 @@ type AccountRuntimeState struct {
 	DisplayUIURL        string
 	ServerHealthy       bool
 
-	DetectedWorkloadKind       *WorkloadKind
-	WorkloadName               string
-	WorkloadMetricLabel        string
-	WorkloadMetricValue        string
-	WorkloadMetricUnit         string
-	WorkloadMetricRatio        *float64
-	WorkloadDetail             string
-	QueueRunning               int
-	QueuePending               int
-	DetectedServicePort        *int
-	QueueInFlight              bool
-	DeployRunning              bool
-	DeployPreLaunch            bool
-	DeployFailed               bool
-	DeployError                string
-	DeployStartingUntil        time.Time
-	DeployNotifiedFailEndpoint string
-	DeployLogTail              string
-	DeployLogLoading           bool
+	DetectedWorkloadKind           *WorkloadKind
+	WorkloadName                   string
+	WorkloadMetricLabel            string
+	WorkloadMetricValue            string
+	WorkloadMetricUnit             string
+	WorkloadMetricRatio            *float64
+	WorkloadDetail                 string
+	QueueRunning                   int
+	QueuePending                   int
+	DetectedServicePort            *int
+	QueueInFlight                  bool
+	DeployRunning                  bool
+	DeployPreLaunch                bool
+	DeployFailed                   bool
+	DeployError                    string
+	DeployStartingUntil            time.Time
+	DeployNotifiedFailEndpoint     string
+	DeployLogTail                  string
+	DeployLogLoading               bool
 	RenderedVideoCount             int
 	SessionNewVideoCount           int
 	SessionOutputs                 []SessionVideoOutput
 	DownloadingOutput              bool
 	SessionIsVideoComfy            bool
 	SessionLocked                  bool
+	SessionProfileComplete         bool
 	SessionRecipe                  DeployRecipe
 	SessionH3Variant               H3Variant
+	SessionH3GGUFQuant             string
+	SessionH3CustomHFRepo          string
+	SessionH3CustomHFFiles         string
+	SessionH3DriveOnly             bool
 	SessionWorkloadKind            WorkloadKind
 	SessionEnableLLM               bool
 	SessionIdleTimeoutMin          int
+	SessionRemoteServicePort       int
+	SessionDriveScriptPath         string
+	SessionLLMPreset               string
+	SessionLLMHFRepo               string
+	SessionLLMModelAlias           string
+	SessionLLMModelFile            string
+	SessionLLMContextSize          int
+	SessionMatchedRuleID           string
+	SessionAllocatedOpt            AcceleratorOption
 	AutoOpenedEndpoint             string
 	ComfyOpening                   bool
 	DriveMountedKnown              bool
@@ -1658,10 +2242,14 @@ func (rt AccountRuntimeState) HasPendingModeSwitch(acc AccountProfile) bool {
 	if !rt.Phase.IsRunning() || !rt.SessionLocked {
 		return false
 	}
-	if rt.SessionRecipe != acc.DeployRecipe || rt.SessionEnableLLM != acc.EnableLLMModule {
+	target := acc
+	if rt.SessionMatchedRuleID != "" && rt.SessionAllocatedOpt != "" {
+		target, _ = ResolveProfileForAccelerator(acc, rt.SessionAllocatedOpt)
+	}
+	if rt.SessionRecipe != target.DeployRecipe || rt.SessionEnableLLM != target.EnableLLMModule {
 		return true
 	}
-	if rt.SessionRecipe == RecipeH3Video && rt.SessionH3Variant != acc.H3Variant {
+	if rt.SessionRecipe == RecipeH3Video && rt.SessionH3Variant != target.H3Variant {
 		return true
 	}
 	return false
@@ -1787,7 +2375,7 @@ func (rt AccountRuntimeState) EstimatedHoursRemaining(acc AccountProfile) (hours
 		basis = "G4"
 	case AccH100:
 		basis = "H100"
-	case AccA100:
+	case AccA100High, AccA100Std, AccA100:
 		basis = "A100"
 	case AccL4:
 		basis = "L4"

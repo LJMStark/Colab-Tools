@@ -160,6 +160,7 @@ func main() {
 	}
 
 	svc.OnOpenMainWin = openMainWindow
+	svc.OnRequestUpgradeQuit = doFinalQuit
 	svc.OnUIInvalidate = func() {
 		if mainWin != nil && !mainWin.IsDestroyed() {
 			mainWin.Invalidate()
@@ -255,6 +256,14 @@ func main() {
 					ID:    "refresh-all",
 					Label: "立即刷新全部账号",
 					Click: func(_ *mygo.MenuItem, _ *mygo.Window) { go svc.RefreshAllAccounts(true, false) },
+				},
+				{
+					ID:    "check-update",
+					Label: "检查更新…",
+					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
+						openMainWindow(app.SectionSettings, false)
+						go svc.CheckForUpdates(true)
+					},
 				},
 				{
 					ID:    "doctor",

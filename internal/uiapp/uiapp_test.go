@@ -12,6 +12,7 @@ import (
 	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/LJMStark/Colab-Tools/internal/integrations"
 	"github.com/LJMStark/Colab-Tools/internal/uiapp"
+	"github.com/LJMStark/Colab-Tools/internal/updater"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -372,15 +373,22 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if acc, _ := idleSvc.SelectedAccount(); acc.GPUStrategy != core.GPUStrategyAutoSmart {
 		t.Fatalf("expected AutoSmart GPU strategy, got %q", acc.GPUStrategy)
 	}
-	if !idleTester.HasText("大卡 2 轮无货时，允许保底开 L4 并自动切轻量 GGUF") {
-		t.Fatalf("missing 31B cross-model fallback toggle in auto_smart options: %q", idleTester.Texts())
+	if !idleTester.HasText("按抢到的显卡切换配置") {
+		t.Fatalf("missing universal GPU override section in options: %q", idleTester.Texts())
 	}
-	if err := idleTester.Click("大卡 2 轮无货时，允许保底开 L4 并自动切轻量 GGUF"); err != nil {
-		t.Fatalf("click 31B cross-model fallback toggle failed: %v", err)
+	if err := idleTester.Click("按抢到的显卡自动切换部署方案"); err != nil {
+		t.Fatalf("click GPU override toggle failed: %v", err)
 	}
-	if acc, _ := idleSvc.SelectedAccount(); !acc.AllowCrossModelFallback {
-		t.Fatalf("expected AllowCrossModelFallback enabled after click")
+	if err := idleTester.Click("+ 添加显卡指定规则"); err != nil {
+		t.Fatalf("click add GPU override rule failed: %v", err)
 	}
+	// Assign L4 to the newly added GGUF rule so auto_smart 31B unlocks 2-round L4 fallback
+	accOv, _ := idleSvc.SelectedAccount()
+	if !accOv.EnableGPUOverrides || len(accOv.GPUOverrides) == 0 {
+		t.Fatalf("expected EnableGPUOverrides enabled with rule after click")
+	}
+	accOv.GPUOverrides[0].Accelerators = []core.AcceleratorOption{core.AccL4}
+	idleSvc.UpdateAccount(accOv)
 	if err := idleTester.Click("完成"); err != nil {
 		t.Fatalf("click 完成 failed: %v", err)
 	}
@@ -1101,7 +1109,7 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	if tPending.HasText("当前未扣点 · 0.00 CU/h") {
 		t.Fatalf("must NOT show 当前未扣点 before first usage fetch: %q", tPending.Texts())
 	}
-	if !tPending.HasText("优先抢 A100 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("成片存 Google Drive") {
+	if !tPending.HasText("优先抢 A100 高配 → A100 标准 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("成片存 Google Drive") {
 		t.Fatalf("expected prelaunch overview next to power button, got %q", tPending.Texts())
 	}
 
@@ -1159,5 +1167,123 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	tModal := ui.NewTester(m.View, 980, 660)
 	if !tModal.HasText("只改下次开机") || !tModal.HasText("立刻重装切过去") {
 		t.Fatalf("missing mode-switch modal options: %q", tModal.Texts())
+	}
+}
+
+func TestLLMModelConfigSelectorUI(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, true)
+	defer svc.Shutdown()
+	acc, _ := svc.SelectedAccount()
+	acc.DeployRecipe = core.RecipeLLMProxy
+	acc.EnableLLMModule = true
+	acc.WorkloadKind = core.WorkloadLLM
+	svc.UpdateAccount(acc)
+
+	m := uiapp.NewMainUI(svc)
+	m.PreviewMode = true
+	m.ForceTheme = "dark"
+	m.ShowHomeOptions = true
+
+	tt := ui.NewTester(m.View, 1160, 960)
+	for _, want := range []string{"大模型代理模型配置", "Qwen2.5-Coder 14B", "Qwen2.5-Coder 32B", "Qwen3 32B", "自定义 HF 仓库"} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected LLM model selector text %q in options drawer, got %q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("Qwen2.5-Coder 32B"); err != nil {
+		t.Fatalf("click Qwen2.5-Coder 32B failed: %v", err)
+	}
+	got, _ := svc.SelectedAccount()
+	if got.LLMPreset != core.LLMPresetCoder32B {
+		t.Fatalf("expected LLMPreset=%q after click, got %q", core.LLMPresetCoder32B, got.LLMPreset)
+	}
+}
+
+func TestGPUOverrideRulesEditorUI(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, true)
+	defer svc.Shutdown()
+	m := uiapp.NewMainUI(svc)
+	m.PreviewMode = true
+	m.ForceTheme = "dark"
+	m.ShowHomeOptions = true
+
+	tt := ui.NewTester(m.View, 1160, 1200)
+	if !tt.HasText("按抢到的显卡切换配置") {
+		t.Fatalf("expected GPU override section in options drawer, got %q", tt.Texts())
+	}
+	if err := tt.Click("按抢到的显卡自动切换部署方案"); err != nil {
+		t.Fatalf("enable GPU override toggle failed: %v", err)
+	}
+	tt2 := ui.NewTester(m.View, 1160, 1200)
+	if err := tt2.Click("+ 添加显卡指定规则"); err != nil {
+		t.Fatalf("click add GPU override rule failed: %v", err)
+	}
+	got, _ := svc.SelectedAccount()
+	if !got.EnableGPUOverrides || len(got.GPUOverrides) != 1 {
+		t.Fatalf("expected EnableGPUOverrides=true and 1 rule, got enabled=%v rules=%+v", got.EnableGPUOverrides, got.GPUOverrides)
+	}
+}
+
+func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, true)
+	defer svc.Shutdown()
+	svc.AvailableUpdate = &updater.ReleaseInfo{
+		Version:     "0.3.30",
+		TagName:     "v0.3.30",
+		Name:        "Colab Tools v0.3.30",
+		Body:        "- 新增应用内自动升级与热重启隧道交接\n- 拆分 A100 高配/标准显卡",
+		HTMLURL:     "https://github.com/LJMStark/Colab-Tools/releases/tag/v0.3.30",
+		AssetName:   "Colab-Tools-v0.3.30-macOS-arm64.zip",
+		DownloadURL: "https://example.invalid/v0.3.30.zip",
+	}
+
+	m := uiapp.NewMainUI(svc)
+	m.PreviewMode = true
+	m.ForceTheme = "dark"
+
+	// 1. Top non-blocking update banner appears on Home
+	tHome := ui.NewTester(m.View, 1160, 860)
+	for _, want := range []string{"发现新版本 v0.3.30", "立即下载并重启升级", "跳过此版本"} {
+		if !tHome.HasText(want) {
+			t.Fatalf("expected update banner text %q on home, got %q", want, tHome.Texts())
+		}
+	}
+
+	// 2. Settings page displays Application Update card and suppresses duplicate top banner
+	svc.SetSection(app.SectionSettings)
+	tSet := ui.NewTester(m.View, 1160, 1100)
+	for _, want := range []string{"应用更新", "自动检查新版本", "立即检查更新", "发现新版本 v0.3.30"} {
+		if !tSet.HasText(want) {
+			t.Fatalf("expected settings update card text %q, got %q", want, tSet.Texts())
+		}
+	}
+	if tSet.HasText("跳过此版本") {
+		t.Fatalf("expected top update banner hidden on Settings page to avoid duplicate buttons: %q", tSet.Texts())
+	}
+
+	// 3. Back on Home, clicking "跳过此版本" dismisses banner and persists SkippedUpdateVersion
+	svc.SetSection(app.SectionHome)
+	tHome2 := ui.NewTester(m.View, 1160, 860)
+	if err := tHome2.Click("跳过此版本"); err != nil {
+		t.Fatalf("click skip update failed: %v", err)
+	}
+	if vs := svc.ViewState(); vs.AvailableUpdate != nil || vs.SkippedUpdateVersion != "0.3.30" {
+		t.Fatalf("expected skipped v0.3.30 after click, got avail=%+v skipped=%q", vs.AvailableUpdate, vs.SkippedUpdateVersion)
+	}
+
+	// 4. Both upgrade action prompts render cleanly at minimum window size 980x660
+	for _, kind := range []core.ActionPromptKind{core.PromptConfirmUpgrade, core.PromptUpdateManualGuide} {
+		svc.PresentActionPrompt(&core.UserActionPrompt{
+			ID:           string(kind),
+			Kind:         kind,
+			Title:        "升级测试 " + string(kind),
+			Message:      "升级弹窗渲染检查",
+			URL:          "https://github.com/LJMStark/Colab-Tools/releases/latest",
+			PrimaryLabel: "确认",
+			CancelLabel:  "取消",
+		})
+		if img := ui.Render(m.View, 980, 660, 1); img == nil {
+			t.Fatalf("expected non-nil render for prompt %s", kind)
+		}
 	}
 }

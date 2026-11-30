@@ -321,6 +321,59 @@ func TestProvisionSession_HighMem503FallbackToStandardRAM(t *testing.T) {
 	}
 }
 
+func TestProvisionSession_A100HighNoStandardFallback(t *testing.T) {
+	// Case 1: A100 高配遇到 503 缺货时，绝不回退为不带 --high-mem 的标准池，直接顺延到下一目标
+	acc := core.NewDefaultAccountProfile("TestA100", "a100@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	acc.HighMem = true
+	acc.GPUStrategy = core.GPUStrategyCustom
+	acc.QueueTargets = []core.AcceleratorOption{core.AccA100High, core.AccL4}
+
+	var cmds []string
+	mr := &mockRunner{}
+	mr.onShell = func(cmd string) runner.Result {
+		cmds = append(cmds, cmd)
+		if strings.Contains(cmd, "A100") {
+			if !strings.Contains(cmd, "--high-mem") {
+				t.Fatalf("A100_HIGH must NEVER fall back to standard RAM without --high-mem, got cmd: %s", cmd)
+			}
+			return runner.Result{ExitCode: 1, Stderr: "503 Service Unavailable"}
+		}
+		if strings.Contains(cmd, "L4") {
+			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
+		}
+		return runner.Result{ExitCode: 0}
+	}
+	eng := colab.NewEngine(mr, vault.New(vault.NewMemoryBackend()))
+	res := eng.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
+	if res.Outcome.Kind != core.OutcomeAllocated || res.Outcome.Hardware != "L4" || res.AllocatedOption != core.AccL4 {
+		t.Fatalf("expected direct move to L4 after A100_HIGH 503, got %+v", res)
+	}
+	if len(cmds) != 2 {
+		t.Fatalf("expected exactly 2 commands (A100 --high-mem then L4), got %d: %v", len(cmds), cmds)
+	}
+
+	// Case 2: A100 标准申请时不得携带 --high-mem，成功时标记 UsedStandardRAM=true 且 AllocatedOption=AccA100Std
+	accStd := core.NewDefaultAccountProfile("TestA100Std", "a100@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	accStd.HighMem = true
+	accStd.GPUStrategy = core.GPUStrategyCustom
+	accStd.QueueTargets = []core.AcceleratorOption{core.AccA100Std}
+	mrStd := &mockRunner{}
+	mrStd.onShell = func(cmd string) runner.Result {
+		if strings.Contains(cmd, "--high-mem") {
+			t.Fatalf("A100_STD must not pass --high-mem, got cmd: %s", cmd)
+		}
+		if strings.Contains(cmd, "A100") {
+			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
+		}
+		return runner.Result{ExitCode: 1}
+	}
+	engStd := colab.NewEngine(mrStd, vault.New(vault.NewMemoryBackend()))
+	resStd := engStd.ProvisionSession(context.Background(), accStd, nil, nil, nil, nil)
+	if resStd.Outcome.Kind != core.OutcomeAllocated || !resStd.UsedStandardRAM || resStd.AllocatedOption != core.AccA100Std {
+		t.Fatalf("expected A100_STD allocation with UsedStandardRAM=true, got %+v", resStd)
+	}
+}
+
 type driveTestRunner struct {
 	colabExe string
 	mounted  bool
@@ -530,7 +583,7 @@ func TestParseUsageEligibleAcceleratorsSanitizeErrorAndSessionOutputs(t *testing
 		`{"currentBalance":200.0, "consumptionRateHourly":0, "assignmentsCount":0, "eligibleGpus":["A100", "L4", "T4"], "eligibleTpus":["V5E1"]}`,
 	}, "\n")
 	elig := colab.ParseUsageEligibleAccelerators(stderr)
-	want := []core.AcceleratorOption{core.AccA100, core.AccL4, core.AccT4, core.AccTPUV5e1}
+	want := []core.AcceleratorOption{core.AccA100High, core.AccA100Std, core.AccL4, core.AccT4, core.AccTPUV5e1}
 	if len(elig) != len(want) {
 		t.Fatalf("expected %v, got %v", want, elig)
 	}
