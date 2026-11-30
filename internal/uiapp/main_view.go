@@ -34,6 +34,7 @@ type MainUI struct {
 
 	SelectedCopyProto    integrations.CopyProtocolKind
 	AgreedRemoteScript   bool
+	ShowTaskPicker       bool // Grouped task preset popover anchored to Card 3
 	ShowHomeOptions      bool // Centered overlay inspector for recipe, GPU strategy & options
 	ShowDeployLog        bool // Centered overlay showing remote deploy & ComfyUI logs
 	ShowErrorRaw         bool // Toggle raw CLI snippet in error banner
@@ -207,6 +208,9 @@ func (m *MainUI) View(c *ui.Context) {
 	})
 
 	// Centered Inspector Modal Overlay for GPU strategy & run options
+	if m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil || vs.SelectedSection != app.SectionHome {
+		m.ShowTaskPicker = false
+	}
 	if m.ShowHomeOptions {
 		m.renderHomeOptionsOverlay(c, pal)
 	}

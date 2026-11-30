@@ -264,8 +264,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	cleanIdleTester := ui.NewTester(cleanIdleUI.View, 1160, 760)
 	for _, want := range []string{
 		"CU 余额与速率", "实时负载", "当前任务", "空闲自动关机", "挑卡与守候",
-		"调整策略与进阶选项", "›", "点击开机", "账单 ›", "H3 Flash 极速版",
-		"自定义 H3", "通用 ComfyUI", "纯开机",
+		"调整策略与进阶选项", "›", "点击开机", "账单 ›", "H3 Flash 极速版", "切换任务方案",
 	} {
 		if !cleanIdleTester.HasText(want) {
 			t.Fatalf("missing %q on standby 3x2 dashboard: %q", want, cleanIdleTester.Texts())
@@ -277,21 +276,35 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		}
 	}
 
-	// Verify advanced recipes live directly inside Card 3 on Home
+	// Verify Card 3 summary opens the grouped task preset popover and switches presets cleanly
+	if err := cleanIdleTester.Click("切换任务方案"); err != nil {
+		t.Fatalf("open task picker popover on Card 3 failed: %v", err)
+	}
+	for _, want := range []string{"视频创作（ComfyUI）", "大模型与编程代理", "其他", "自定义 H3", "通用 ComfyUI", "纯开机"} {
+		if !cleanIdleTester.HasText(want) {
+			t.Fatalf("missing %q inside grouped task picker popover: %q", want, cleanIdleTester.Texts())
+		}
+	}
 	if err := cleanIdleTester.Click("通用 ComfyUI"); err != nil {
-		t.Fatalf("click 通用 ComfyUI on Card 3 failed: %v", err)
+		t.Fatalf("click 通用 ComfyUI inside popover failed: %v", err)
 	}
 	if acc, _ := cleanIdleSvc.SelectedAccount(); acc.DeployRecipe != core.RecipeComfyUIGeneral {
-		t.Fatalf("expected RecipeComfyUIGeneral after clicking Card 3 chip, got %q", acc.DeployRecipe)
+		t.Fatalf("expected RecipeComfyUIGeneral after selecting from popover, got %q", acc.DeployRecipe)
+	}
+	if err := cleanIdleTester.Click("切换任务方案"); err != nil {
+		t.Fatalf("reopen task picker popover failed: %v", err)
 	}
 	if err := cleanIdleTester.Click("自定义 H3"); err != nil {
-		t.Fatalf("click 自定义 H3 on Card 3 failed: %v", err)
+		t.Fatalf("click 自定义 H3 inside popover failed: %v", err)
 	}
 	if acc, _ := cleanIdleSvc.SelectedAccount(); acc.DeployRecipe != core.RecipeH3Video || acc.H3Variant != core.H3VariantCustom {
-		t.Fatalf("expected H3 custom after clicking Card 3 chip, got recipe=%q variant=%q", acc.DeployRecipe, acc.H3Variant)
+		t.Fatalf("expected H3 custom after selecting from popover, got recipe=%q variant=%q", acc.DeployRecipe, acc.H3Variant)
+	}
+	if err := cleanIdleTester.Click("切换任务方案"); err != nil {
+		t.Fatalf("reopen task picker popover for Flash failed: %v", err)
 	}
 	if err := cleanIdleTester.Click("H3 Flash 极速版"); err != nil {
-		t.Fatalf("click H3 Flash 极速版 on Card 3 failed: %v", err)
+		t.Fatalf("click H3 Flash 极速版 inside popover failed: %v", err)
 	}
 
 	// Cooldown clear + task switching + simplified options overlay
@@ -316,6 +329,9 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	}
 	if got := idleSvc.StateFor(accID); got.QueueCircuitBreakTill != nil {
 		t.Fatalf("expected cooldown cleared after click")
+	}
+	if err := idleTester.Click("切换任务方案"); err != nil {
+		t.Fatalf("open task picker for H3 原版 failed: %v", err)
 	}
 	if err := idleTester.Click("H3 原版 (31B)"); err != nil {
 		t.Fatalf("click H3 原版 failed: %v", err)
@@ -1157,7 +1173,10 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 			t.Fatalf("missing %q on running video output card: %q", want, tRun.Texts())
 		}
 	}
-	// Clicking 大模型代理 while running video opens mode-switch prompt instead of clobbering Card 4
+	// Opening Card 3 popover and clicking 大模型代理 while running video opens mode-switch prompt instead of clobbering Card 4
+	if err := tRun.Click("切换任务方案"); err != nil {
+		t.Fatalf("open task picker while running video failed: %v", err)
+	}
 	if err := tRun.Click("大模型代理"); err != nil {
 		t.Fatalf("click 大模型代理 failed: %v", err)
 	}
@@ -1285,5 +1304,32 @@ func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
 		if img := ui.Render(m.View, 980, 660, 1); img == nil {
 			t.Fatalf("expected non-nil render for prompt %s", kind)
 		}
+	}
+}
+
+func TestTaskPickerPopoverRenderAndSelection(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, false)
+	defer svc.Shutdown()
+
+	m := uiapp.NewMainUI(svc)
+	m.ForceTheme = "dark"
+	m.ShowTaskPicker = true
+	tt := ui.NewTester(m.View, 1160, 760)
+	for _, want := range []string{"视频创作（ComfyUI）", "大模型与编程代理", "其他", "H3 Flash 极速版", "H3 原版 (31B)", "轻量 GGUF", "自定义 H3", "通用 ComfyUI", "大模型代理", "纯开机"} {
+		if !tt.HasText(want) {
+			t.Fatalf("missing %q in open task picker popover: %q", want, tt.Texts())
+		}
+	}
+	if dir := os.Getenv("COLABTOOLS_TASKPICKER_PREVIEW_DIR"); dir != "" {
+		if img := ui.Render(m.View, 1160, 760, 2); img != nil {
+			if f, err := os.Create(filepath.Join(dir, "task-picker-open.png")); err == nil {
+				_ = png.Encode(f, img)
+				_ = f.Close()
+			}
+		}
+	}
+	// Verify popover also renders cleanly at minimum window size 980x660
+	if img := ui.Render(m.View, 980, 660, 1); img == nil {
+		t.Fatal("expected non-nil render with task picker open at 980x660")
 	}
 }

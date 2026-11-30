@@ -159,9 +159,10 @@ func (m *MainUI) bentoLiveLoad(c *ui.Context, pal Palette, acc core.AccountProfi
 	})
 }
 
-// Card 3: 当前任务（主任务 2×2 + 进阶玩法紧凑行，全任务单入口直达）
+// Card 3: 当前任务（摘要大字卡 + 分组浮层选择器，与下方挑卡卡视觉对称、留白克制）
 func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
-	taskBadge := "H3 Flash"
+	taskTitle := "H3 Flash 极速版"
+	categoryBadge := "视频创作"
 	taskFoot := "6 步快出片 · 自动装 ComfyUI"
 	badgeTint := pal.Amber
 	showDetailBtn := false
@@ -169,39 +170,127 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	case core.RecipeH3Video:
 		switch acc.H3Variant {
 		case core.H3VariantOriginal:
-			taskBadge = "H3 原版"
+			taskTitle = "H3 原版 (31B)"
 			taskFoot = "31B 满血双权重 · 画质最高"
 		case core.H3VariantFlashGGUF:
-			taskBadge = "轻量 GGUF"
+			taskTitle = "轻量 GGUF"
 			taskFoot = fmt.Sprintf("24G L4 友好 · %s 精度", acc.H3GGUFQuant)
 			showDetailBtn = true
 		case core.H3VariantCustom:
-			taskBadge = "自定义 H3"
+			taskTitle = "自定义 H3"
 			taskFoot = "自定义 HF 仓库 / 仅用 Drive"
 			showDetailBtn = true
 		}
 	case core.RecipeComfyUIGeneral:
-		taskBadge = "ComfyUI"
+		taskTitle = "通用 ComfyUI"
+		categoryBadge = "视频创作"
 		taskFoot = "纯净 ComfyUI · 自由装节点"
 		badgeTint = pal.Violet
 	case core.RecipeLLMProxy:
-		taskBadge = "大模型"
-		taskFoot = "开机自动同步编程工具"
+		categoryBadge = "大模型"
 		badgeTint = pal.Sky
 		showDetailBtn = true
+		if spec, ok := core.LookupLLMPreset(acc.LLMPreset); ok {
+			taskTitle = spec.Label
+			taskFoot = spec.Subtitle
+		} else if _, alias, _, _ := core.EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize); alias != "" {
+			taskTitle = alias
+			taskFoot = "自定义 GGUF 模型 · 自动同步工具"
+		} else {
+			taskTitle = "大模型代理"
+			taskFoot = "OpenAI / Anthropic 兼容 · 自动同步"
+		}
 	case core.RecipeNone:
-		taskBadge = "纯开机"
-		taskFoot = "纯净裸机环境 · 仅抢卡与守护"
+		categoryBadge = "裸机"
 		badgeTint = pal.TextMuted
+		if strings.TrimSpace(acc.DriveScriptPath) != "" {
+			taskTitle = "自定义脚本"
+			taskFoot = "开机挂载 Drive 并运行指定脚本"
+		} else {
+			taskTitle = "纯开机"
+			taskFoot = "纯净云端环境 · 仅抢卡与空闲守护"
+		}
 	}
 
 	pendingSwitch := rt.HasPendingModeSwitch(acc)
 	footCol := pal.TextMuted
 	if pendingSwitch {
-		taskBadge = "下次开机"
+		categoryBadge = "下次开机"
 		badgeTint = pal.Amber
 		taskFoot = fmt.Sprintf("当前运行：%s · 下次开机生效", rt.EffectiveSessionTaskLabel(acc))
 		footCol = pal.Amber
+	}
+
+	activeRuleCount := 0
+	if acc.EnableGPUOverrides {
+		for _, r := range acc.GPUOverrides {
+			if len(r.Accelerators) > 0 {
+				activeRuleCount++
+			}
+		}
+	}
+
+	var pickerTrigger ui.Element
+	BentoCard(c, pal, homeBentoCardHeight, func() {
+		TileHeader(c, pal, badgeTint, "当前任务", categoryBadge, &badgeTint)
+		ui.Text(c, taskTitle).FontSize(21).Bold().TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			if activeRuleCount > 0 && !pendingSwitch {
+				a := pal.Amber
+				Badge(c, pal, fmt.Sprintf("按卡规则 ×%d", activeRuleCount), &a)
+			}
+			ui.Text(c, taskFoot).FontSize(12).TextColor(footCol).Grow(1).MaxLines(1).Ellipsis("…")
+		})
+		ui.Spacer(c)
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			trigBorder := pal.SubtleBorder
+			trigBg := pal.SubtleBg
+			caret := "▾"
+			if m.ShowTaskPicker {
+				trigBorder = WithAlpha(pal.Amber, 0.55)
+				trigBg = WithAlpha(pal.Amber, 0.08)
+				caret = "▴"
+			}
+			pickerTrigger = ui.Row(c).Grow(1).Padding(6, 10).Radius(8).
+				Background(trigBg).Border(1, trigBorder).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				OnClick(func() {
+					m.ShowTaskPicker = !m.ShowTaskPicker
+				}).Children(func() {
+				ui.Text(c, "切换任务方案").FontSize(12).FontWeight(500).TextColor(pal.TextPrimary)
+				ui.Spacer(c)
+				ui.Text(c, caret).FontSize(13.5).TextColor(pal.TextMuted)
+			})
+			if showDetailBtn {
+				ui.Row(c).Padding(6, 10).Radius(8).
+					Background(pal.SubtleBg).Border(1, pal.SubtleBorder).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).
+					OnClick(func() {
+						m.ShowTaskPicker = false
+						m.ShowHomeOptions = true
+					}).Children(func() {
+					ui.Text(c, "参数 ›").FontSize(12).FontWeight(500).TextColor(pal.TextMuted)
+				})
+			}
+		})
+	})
+
+	if pickerTrigger.Valid() {
+		m.renderTaskPickerPopover(c, pal, pickerTrigger, acc)
+	}
+}
+
+func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.Element, acc core.AccountProfile) {
+	type taskPickerItem struct {
+		title    string
+		subtitle string
+		tint     ui.Color
+		selected bool
+		onSelect func()
+	}
+	type taskPickerGroup struct {
+		heading string
+		items   []taskPickerItem
 	}
 
 	flashSel := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlash
@@ -212,44 +301,129 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	llmSel := acc.DeployRecipe == core.RecipeLLMProxy
 	noneSel := acc.DeployRecipe == core.RecipeNone
 
-	BentoCard(c, pal, homeBentoCardHeight, func() {
-		TileHeader(c, pal, badgeTint, "当前任务", taskBadge, &badgeTint)
-		ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1)).Gap(6).Children(func() {
-			ChipToggle(c, pal, "H3 Flash 极速版", flashSel, true, func() {
-				m.selectH3Preset(acc, core.H3VariantFlash)
+	groups := []taskPickerGroup{
+		{
+			heading: "视频创作（ComfyUI）",
+			items: []taskPickerItem{
+				{
+					title:    "H3 Flash 极速版",
+					subtitle: "6 步快出片 · 24G+ 显卡推荐",
+					tint:     pal.Amber,
+					selected: flashSel,
+					onSelect: func() { m.selectH3Preset(acc, core.H3VariantFlash) },
+				},
+				{
+					title:    "H3 原版 (31B)",
+					subtitle: "满血双权重 · 需 A100 高配 / G4 / H100",
+					tint:     pal.Amber,
+					selected: origSel,
+					onSelect: func() { m.selectH3Preset(acc, core.H3VariantOriginal) },
+				},
+				{
+					title:    "轻量 GGUF",
+					subtitle: "8–15GB 显存 · 适配 L4 / T4 省点",
+					tint:     pal.Amber,
+					selected: ggufSel,
+					onSelect: func() { m.selectH3Preset(acc, core.H3VariantFlashGGUF) },
+				},
+				{
+					title:    "自定义 H3",
+					subtitle: "指定 HF 仓库权重或仅用 Drive 现成模型",
+					tint:     pal.Amber,
+					selected: customSel,
+					onSelect: func() { m.selectH3Preset(acc, core.H3VariantCustom) },
+				},
+				{
+					title:    "通用 ComfyUI",
+					subtitle: "纯净画布 · 自由安装节点与工作流",
+					tint:     pal.Violet,
+					selected: generalSel,
+					onSelect: func() {
+						m.DraftAccountID = ""
+						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeComfyUIGeneral, "")
+					},
+				},
+			},
+		},
+		{
+			heading: "大模型与编程代理",
+			items: []taskPickerItem{
+				{
+					title:    "大模型代理",
+					subtitle: "兼容 Claude / OpenCode / Codex · 自动同步",
+					tint:     pal.Sky,
+					selected: llmSel,
+					onSelect: func() {
+						m.DraftAccountID = ""
+						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeLLMProxy, "")
+					},
+				},
+			},
+		},
+		{
+			heading: "其他",
+			items: []taskPickerItem{
+				{
+					title:    "纯开机",
+					subtitle: "纯净云端环境 · 仅抢卡、SSH 与空闲守护",
+					tint:     pal.TextMuted,
+					selected: noneSel,
+					onSelect: func() {
+						m.DraftAccountID = ""
+						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeNone, "")
+					},
+				},
+			},
+		},
+	}
+
+	ui.PopoverBase(c, anchor, &m.ShowTaskPicker, func(panel ui.Element) {
+		panel.AttachTo(anchor, ui.AnchorBottomRight, ui.AnchorTopRight).
+			Margin(6, 0, 0, 0).
+			Width(328).
+			Padding(8).
+			Radius(14).
+			Background(pal.CardBg).
+			Border(1, pal.CardBorderTop).
+			Shadow(0, 16, 36, -4, ui.RGBA(0, 0, 0, 0.48))
+
+		ui.Scroll(c).FillWidth().Shrink(1).MaxHeight(360).Children(func() {
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				for gIdx, grp := range groups {
+					if gIdx > 0 {
+						ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+					}
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Text(c, grp.heading).FontSize(10.5).FontWeight(600).TextColor(pal.TextFaint).Padding(1, 8, 1, 8)
+						for _, it := range grp.items {
+							item := it
+							row := ui.Row(c).FillWidth().Padding(5, 9).Radius(8).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							if item.selected {
+								row.Background(WithAlpha(item.tint, 0.13)).Border(1, WithAlpha(item.tint, 0.36))
+							} else {
+								row.Border(1, ui.Color{})
+							}
+							row.OnClick(func() {
+								m.ShowTaskPicker = false
+								item.onSelect()
+							}).Children(func() {
+								dotCol := WithAlpha(item.tint, 0.45)
+								if item.selected {
+									dotCol = item.tint
+								}
+								ui.Box(c).Width(7).Height(7).Radius(4).Background(dotCol).Shrink(0)
+								ui.Column(c).Grow(1).Gap(1).Children(func() {
+									ui.Text(c, item.title).FontSize(12).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
+									ui.Text(c, item.subtitle).FontSize(10.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
+								})
+								if item.selected {
+									ui.Text(c, "✓").FontSize(12.5).Bold().TextColor(item.tint).Shrink(0)
+								}
+							})
+						}
+					})
+				}
 			})
-			ChipToggle(c, pal, "H3 原版 (31B)", origSel, true, func() {
-				m.selectH3Preset(acc, core.H3VariantOriginal)
-			})
-			ChipToggle(c, pal, "轻量 GGUF", ggufSel, true, func() {
-				m.selectH3Preset(acc, core.H3VariantFlashGGUF)
-			})
-			ChipToggle(c, pal, "大模型代理", llmSel, true, func() {
-				m.DraftAccountID = ""
-				m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeLLMProxy, "")
-			})
-		})
-		ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(5).Children(func() {
-			ChipToggle(c, pal, "自定义 H3", customSel, true, func() {
-				m.selectH3Preset(acc, core.H3VariantCustom)
-			})
-			ChipToggle(c, pal, "通用 ComfyUI", generalSel, true, func() {
-				m.DraftAccountID = ""
-				m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeComfyUIGeneral, "")
-			})
-			ChipToggle(c, pal, "纯开机", noneSel, true, func() {
-				m.DraftAccountID = ""
-				m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeNone, "")
-			})
-		})
-		ui.Spacer(c)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			ui.Text(c, taskFoot).FontSize(11.5).TextColor(footCol).Grow(1).MaxLines(1).Ellipsis("…")
-			if showDetailBtn {
-				SmallActionButton(c, pal, "配置 ›", nil, false, func() {
-					m.ShowHomeOptions = true
-				})
-			}
 		})
 	})
 }

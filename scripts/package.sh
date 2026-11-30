@@ -87,13 +87,16 @@ fi
 if $DO_INSTALL; then
   echo "== Installing to /Applications/Colab Tools.app =="
   osascript -e 'tell application "Colab Tools" to quit' >/dev/null 2>&1 || true
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
     if ! pgrep -x "Colab Tools" >/dev/null 2>&1; then
       break
     fi
     if [[ "$i" -eq 4 ]]; then
-      pkill -x "Colab Tools" >/dev/null 2>&1 || true
-      pkill -x "colab-tools" >/dev/null 2>&1 || true
+      pkill -TERM -x "Colab Tools" >/dev/null 2>&1 || true
+      pkill -TERM -x "colab-tools" >/dev/null 2>&1 || true
+    elif [[ "$i" -eq 8 ]]; then
+      pkill -KILL -x "Colab Tools" >/dev/null 2>&1 || true
+      pkill -KILL -x "colab-tools" >/dev/null 2>&1 || true
     fi
     sleep 0.4
   done
