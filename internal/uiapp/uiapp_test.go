@@ -867,7 +867,7 @@ func TestExportOfficialShowcasePreviews(t *testing.T) {
 	customSvc := makeDemoService(app.SectionHome, false, true)
 	cAcc := customSvc.Settings.Accounts[0]
 	cAcc.GPUStrategy = core.GPUStrategyCustom
-	cAcc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccA100}
+	cAcc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccA100High}
 	cAcc.QueueFallbackEnabled = true
 	cAcc.QueueFallbackAfterRounds = 2
 	cAcc.QueueFallbackTarget = core.AccL4

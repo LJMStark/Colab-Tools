@@ -86,20 +86,25 @@ fi
 
 if $DO_INSTALL; then
   echo "== Installing to /Applications/Colab Tools.app =="
+  APP_EXEC_PATTERN="/Applications/Colab Tools.app/Contents/MacOS/"
   osascript -e 'tell application "Colab Tools" to quit' >/dev/null 2>&1 || true
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    if ! pgrep -x "Colab Tools" >/dev/null 2>&1; then
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    TARGET_PIDS="$(pgrep -f "$APP_EXEC_PATTERN" 2>/dev/null || true)"
+    if [[ -z "$TARGET_PIDS" ]]; then
       break
     fi
-    if [[ "$i" -eq 4 ]]; then
-      pkill -TERM -x "Colab Tools" >/dev/null 2>&1 || true
-      pkill -TERM -x "colab-tools" >/dev/null 2>&1 || true
-    elif [[ "$i" -eq 8 ]]; then
-      pkill -KILL -x "Colab Tools" >/dev/null 2>&1 || true
-      pkill -KILL -x "colab-tools" >/dev/null 2>&1 || true
+    if [[ "$i" -eq 5 ]]; then
+      kill -TERM $TARGET_PIDS >/dev/null 2>&1 || true
+    elif [[ "$i" -eq 10 ]]; then
+      kill -KILL $TARGET_PIDS >/dev/null 2>&1 || true
     fi
     sleep 0.4
   done
+  REMAINING_PIDS="$(pgrep -f "$APP_EXEC_PATTERN" 2>/dev/null || true)"
+  if [[ -n "$REMAINING_PIDS" ]]; then
+    echo "ERROR: existing /Applications/Colab Tools.app process ($REMAINING_PIDS) did not exit; aborting install" >&2
+    exit 1
+  fi
   sleep 0.3
   rm -rf "/Applications/Colab Tools.app"
   ditto "build/Colab Tools.app" "/Applications/Colab Tools.app"

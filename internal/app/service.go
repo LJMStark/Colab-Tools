@@ -24,7 +24,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.29"
+const AppVersion = "0.3.30"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -110,27 +110,33 @@ type Service struct {
 	ToastMessage string
 	toastTimer   *time.Timer
 
-	AvailableUpdate          *updater.ReleaseInfo
-	UpdateChecking           bool
-	UpdateInstalling         bool
-	UpdateProgress           float64
-	UpdateStatusText         string
-	UpdateError              string
-	LastUpdateCheckAt        *time.Time
-	UpdateClient             *updater.Client
-	UpdateInstaller          func(ctx context.Context, info updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
-	OnRequestUpgradeQuit     func()
-	stagedUpdate             *stagedUpdate
-	updateStaging            bool
-	updateManualRequired     bool
-	failedBackgroundStageVer string
-	upgradeExiting           bool
-	upgradeHandover          map[string]updater.UpgradeHandoverAccount
-	pendingHandoverTunnel    map[string]upgradeHandoverTunnelTask
-	handoverTunnelInFlight   map[string]string
-	pendingHandoverLLMKey    map[string]string
-	updateCheckInitDelay     time.Duration
-	updateCheckInterval      time.Duration
+	AvailableUpdate        *updater.ReleaseInfo
+	UpdateChecking         bool
+	UpdateInstalling       bool
+	UpdateProgress         float64
+	UpdateStatusText       string
+	UpdateError            string
+	LastUpdateCheckAt      *time.Time
+	UpdateClient           *updater.Client
+	UpdateInstaller        func(ctx context.Context, info updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
+	OnRequestUpgradeQuit   func()
+	stagedUpdate           *stagedUpdate
+	stagingInfo            updater.ReleaseInfo
+	stageGen               uint64
+	stageCancel            context.CancelFunc
+	stageWG                sync.WaitGroup
+	updateStaging          bool
+	updateManualRequired   bool
+	lastStageFailVer       string
+	lastStageFailAt        time.Time
+	upgradeExiting         bool
+	serviceClosed          bool
+	upgradeHandover        map[string]updater.UpgradeHandoverAccount
+	pendingHandoverTunnel  map[string]upgradeHandoverTunnelTask
+	handoverTunnelInFlight map[string]string
+	pendingHandoverLLMKey  map[string]string
+	updateCheckInitDelay   time.Duration
+	updateCheckInterval    time.Duration
 
 	ActiveQueueAccountID string
 	activeQueueToken     string
@@ -455,6 +461,11 @@ func (s *Service) Shutdown() {
 	if s.cliInstallCancel != nil {
 		s.cliInstallCancel()
 	}
+	s.serviceClosed = true
+	s.stageGen++
+	stageCancel := s.stageCancel
+	s.stageCancel = nil
+	s.updateStaging = false
 	ids := make([]string, 0, len(s.sshTunnels))
 	for id := range s.sshTunnels {
 		ids = append(ids, id)
@@ -465,11 +476,33 @@ func (s *Service) Shutdown() {
 		s.stagedUpdate = nil
 	}
 	s.mu.Unlock()
+	if stageCancel != nil {
+		stageCancel()
+	}
 	for _, id := range ids {
 		s.StopSSHTunnel(id)
 	}
+	stageDone := make(chan struct{})
+	go func() {
+		s.stageWG.Wait()
+		close(stageDone)
+	}()
+	select {
+	case <-stageDone:
+	case <-time.After(2 * time.Second):
+	}
 	if unusedStageDir != "" {
 		_ = os.RemoveAll(unusedStageDir)
+	}
+	var lateStageDir string
+	s.mu.Lock()
+	if !s.upgradeExiting && s.stagedUpdate != nil && s.stagedUpdate.WorkDir != "" {
+		lateStageDir = s.stagedUpdate.WorkDir
+		s.stagedUpdate = nil
+	}
+	s.mu.Unlock()
+	if lateStageDir != "" {
+		_ = os.RemoveAll(lateStageDir)
 	}
 }
 
@@ -642,7 +675,7 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		AvailableUpdate:        availCopy,
 		UpdateChecking:         s.UpdateChecking,
 		UpdateStaging:          s.updateStaging,
-		UpdateReady:            s.stagedUpdate != nil && s.AvailableUpdate != nil && s.stagedUpdate.Info.Version == s.AvailableUpdate.Version,
+		UpdateReady:            s.stagedUpdate != nil && s.AvailableUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, *s.AvailableUpdate),
 		UpdateManualRequired:   s.updateManualRequired,
 		UpdateInstalling:       s.UpdateInstalling,
 		UpdateProgress:         s.UpdateProgress,

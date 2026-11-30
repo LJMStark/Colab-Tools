@@ -60,7 +60,7 @@ func (m *MainUI) bentoBillingCU(c *ui.Context, pal Palette, acc core.AccountProf
 		footLeft = "请到 Colab 网页检查是否忘关"
 		footCol = pal.Amber
 	} else if balanceFetchFailed {
-		rateText = "点数读取失败 · 点右上角刷新"
+		rateText = "点数读取失败 · 可点下方刷新重试"
 		rateCol = pal.Amber
 	} else if pendingBalance {
 		rateText = "正在读取点数与运行状态"
@@ -87,6 +87,11 @@ func (m *MainUI) bentoBillingCU(c *ui.Context, pal Palette, acc core.AccountProf
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, footLeft).FontSize(12).TextColor(footCol).Grow(1).MaxLines(1).Ellipsis("…")
+			if balanceFetchFailed {
+				SmallActionButton(c, pal, "刷新", &pal.Amber, false, func() {
+					go m.Svc.RefreshAccount(acc.ID, true, false)
+				})
+			}
 			SmallActionButton(c, pal, "账单 ›", nil, false, func() {
 				m.Svc.SetSection(app.SectionHistory)
 			})
@@ -161,25 +166,30 @@ func (m *MainUI) bentoLiveLoad(c *ui.Context, pal Palette, acc core.AccountProfi
 
 // Card 3: 当前任务（摘要大字卡 + 分组浮层选择器，与下方挑卡卡视觉对称、留白克制）
 func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
+	pendingSwitch := rt.HasPendingModeSwitch(acc)
+	matchedRuleRunning := rt.Phase.IsRunning() && rt.SessionMatchedRuleID != "" && !pendingSwitch
+	displayAcc := acc
+	if matchedRuleRunning {
+		displayAcc = core.SessionEffectiveProfile(acc, rt)
+	}
+
 	taskTitle := "H3 Flash 极速版"
 	categoryBadge := "视频创作"
 	taskFoot := "6 步快出片 · 自动装 ComfyUI"
 	badgeTint := pal.Amber
 	showDetailBtn := false
-	switch acc.DeployRecipe {
+	switch displayAcc.DeployRecipe {
 	case core.RecipeH3Video:
-		switch acc.H3Variant {
+		switch displayAcc.H3Variant {
 		case core.H3VariantOriginal:
 			taskTitle = "H3 原版 (31B)"
 			taskFoot = "31B 满血双权重 · 画质最高"
 		case core.H3VariantFlashGGUF:
 			taskTitle = "轻量 GGUF"
-			taskFoot = fmt.Sprintf("24G L4 友好 · %s 精度", acc.H3GGUFQuant)
-			showDetailBtn = true
+			taskFoot = fmt.Sprintf("24G L4 友好 · %s 精度", displayAcc.H3GGUFQuant)
 		case core.H3VariantCustom:
 			taskTitle = "自定义 H3"
 			taskFoot = "自定义 HF 仓库 / 仅用 Drive"
-			showDetailBtn = true
 		}
 	case core.RecipeComfyUIGeneral:
 		taskTitle = "通用 ComfyUI"
@@ -189,11 +199,10 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	case core.RecipeLLMProxy:
 		categoryBadge = "大模型"
 		badgeTint = pal.Sky
-		showDetailBtn = true
-		if spec, ok := core.LookupLLMPreset(acc.LLMPreset); ok {
+		if spec, ok := core.LookupLLMPreset(displayAcc.LLMPreset); ok {
 			taskTitle = spec.Label
 			taskFoot = spec.Subtitle
-		} else if _, alias, _, _ := core.EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize); alias != "" {
+		} else if _, alias, _, _ := core.EffectiveLLMConfig(displayAcc.LLMPreset, displayAcc.LLMHFRepo, displayAcc.LLMModelAlias, displayAcc.LLMModelFile, displayAcc.LLMContextSize); alias != "" {
 			taskTitle = alias
 			taskFoot = "自定义 GGUF 模型 · 自动同步工具"
 		} else {
@@ -203,7 +212,7 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	case core.RecipeNone:
 		categoryBadge = "裸机"
 		badgeTint = pal.TextMuted
-		if strings.TrimSpace(acc.DriveScriptPath) != "" {
+		if strings.TrimSpace(displayAcc.DriveScriptPath) != "" {
 			taskTitle = "自定义脚本"
 			taskFoot = "开机挂载 Drive 并运行指定脚本"
 		} else {
@@ -211,8 +220,12 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 			taskFoot = "纯净云端环境 · 仅抢卡与空闲守护"
 		}
 	}
+	// Detail button always follows the editable account task preset
+	if (acc.DeployRecipe == core.RecipeH3Video && (acc.H3Variant == core.H3VariantFlashGGUF || acc.H3Variant == core.H3VariantCustom)) ||
+		acc.DeployRecipe == core.RecipeLLMProxy {
+		showDetailBtn = true
+	}
 
-	pendingSwitch := rt.HasPendingModeSwitch(acc)
 	footCol := pal.TextMuted
 	if pendingSwitch {
 		categoryBadge = "下次开机"
@@ -235,7 +248,10 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 		TileHeader(c, pal, badgeTint, "当前任务", categoryBadge, &badgeTint)
 		ui.Text(c, taskTitle).FontSize(21).Bold().TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			if activeRuleCount > 0 && !pendingSwitch {
+			if matchedRuleRunning {
+				e := pal.Emerald
+				Badge(c, pal, "按卡规则生效", &e)
+			} else if activeRuleCount > 0 && !pendingSwitch {
 				a := pal.Amber
 				Badge(c, pal, fmt.Sprintf("按卡规则 ×%d", activeRuleCount), &a)
 			}
@@ -253,7 +269,7 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 			}
 			pickerTrigger = ui.Row(c).Grow(1).Padding(6, 10).Radius(8).
 				Background(trigBg).Border(1, trigBorder).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().
 				OnClick(func() {
 					m.ShowTaskPicker = !m.ShowTaskPicker
 				}).Children(func() {
@@ -264,7 +280,7 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 			if showDetailBtn {
 				ui.Row(c).Padding(6, 10).Radius(8).
 					Background(pal.SubtleBg).Border(1, pal.SubtleBorder).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable().
 					OnClick(func() {
 						m.ShowTaskPicker = false
 						m.ShowHomeOptions = false
@@ -282,103 +298,98 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 }
 
 func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.Element, acc core.AccountProfile) {
-	type taskPickerItem struct {
-		title    string
-		subtitle string
-		tint     ui.Color
-		selected bool
-		onSelect func()
-	}
-	type taskPickerGroup struct {
-		heading string
-		items   []taskPickerItem
-	}
-
-	flashSel := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlash
-	origSel := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal
-	ggufSel := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlashGGUF
-	customSel := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantCustom
-	generalSel := acc.DeployRecipe == core.RecipeComfyUIGeneral
-	llmSel := acc.DeployRecipe == core.RecipeLLMProxy
-	noneSel := acc.DeployRecipe == core.RecipeNone
-
-	groups := []taskPickerGroup{
-		{
-			heading: "视频创作（ComfyUI）",
-			items: []taskPickerItem{
-				{
-					title:    "H3 Flash 极速版",
-					subtitle: "6 步快出片 · 24G+ 显卡推荐",
-					tint:     pal.Amber,
-					selected: flashSel,
-					onSelect: func() { m.selectH3Preset(acc, core.H3VariantFlash) },
-				},
-				{
-					title:    "H3 原版 (31B)",
-					subtitle: "满血双权重 · 需 A100 高配 / G4 / H100",
-					tint:     pal.Amber,
-					selected: origSel,
-					onSelect: func() { m.selectH3Preset(acc, core.H3VariantOriginal) },
-				},
-				{
-					title:    "轻量 GGUF",
-					subtitle: "8–15GB 显存 · 适配 L4 / T4 省点",
-					tint:     pal.Amber,
-					selected: ggufSel,
-					onSelect: func() { m.selectH3Preset(acc, core.H3VariantFlashGGUF) },
-				},
-				{
-					title:    "自定义 H3",
-					subtitle: "指定 HF 仓库权重或仅用 Drive 现成模型",
-					tint:     pal.Amber,
-					selected: customSel,
-					onSelect: func() { m.selectH3Preset(acc, core.H3VariantCustom) },
-				},
-				{
-					title:    "通用 ComfyUI",
-					subtitle: "纯净画布 · 自由安装节点与工作流",
-					tint:     pal.Violet,
-					selected: generalSel,
-					onSelect: func() {
-						m.DraftAccountID = ""
-						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeComfyUIGeneral, "")
-					},
-				},
-			},
-		},
-		{
-			heading: "大模型与编程代理",
-			items: []taskPickerItem{
-				{
-					title:    "大模型代理",
-					subtitle: "兼容 Claude / OpenCode / Codex · 自动同步",
-					tint:     pal.Sky,
-					selected: llmSel,
-					onSelect: func() {
-						m.DraftAccountID = ""
-						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeLLMProxy, "")
-					},
-				},
-			},
-		},
-		{
-			heading: "其他",
-			items: []taskPickerItem{
-				{
-					title:    "纯开机",
-					subtitle: "纯净云端环境 · 仅抢卡、SSH 与空闲守护",
-					tint:     pal.TextMuted,
-					selected: noneSel,
-					onSelect: func() {
-						m.DraftAccountID = ""
-						m.Svc.RequestSelectTaskPreset(acc.ID, core.RecipeNone, "")
-					},
-				},
-			},
-		},
-	}
-
 	ui.PopoverBase(c, anchor, &m.ShowTaskPicker, func(panel ui.Element) {
+		type taskPickerItem struct {
+			title    string
+			subtitle string
+			tint     ui.Color
+			recipe   core.DeployRecipe
+			variant  core.H3Variant
+			selected bool
+		}
+		type taskPickerGroup struct {
+			heading string
+			items   []taskPickerItem
+		}
+
+		noneTitle := "纯开机"
+		noneSub := "纯净云端环境 · 仅抢卡、SSH 与空闲守护"
+		if strings.TrimSpace(acc.DriveScriptPath) != "" {
+			noneTitle = "纯开机 / 自定义脚本"
+			noneSub = "仅抢卡与守护（已配置 Drive 脚本，开机将执行）"
+		}
+
+		groups := []taskPickerGroup{
+			{
+				heading: "视频创作（ComfyUI）",
+				items: []taskPickerItem{
+					{
+						title:    "H3 Flash 极速版",
+						subtitle: "6 步快出片 · 24G+ 显卡推荐",
+						tint:     pal.Amber,
+						recipe:   core.RecipeH3Video,
+						variant:  core.H3VariantFlash,
+						selected: acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlash,
+					},
+					{
+						title:    "H3 原版 (31B)",
+						subtitle: "满血双权重 · 需 A100 高配 / G4 / H100",
+						tint:     pal.Amber,
+						recipe:   core.RecipeH3Video,
+						variant:  core.H3VariantOriginal,
+						selected: acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal,
+					},
+					{
+						title:    "轻量 GGUF",
+						subtitle: "8–15GB 显存 · 适配 L4 / T4 省点",
+						tint:     pal.Amber,
+						recipe:   core.RecipeH3Video,
+						variant:  core.H3VariantFlashGGUF,
+						selected: acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlashGGUF,
+					},
+					{
+						title:    "自定义 H3",
+						subtitle: "指定 HF 仓库权重或仅用 Drive 现成模型",
+						tint:     pal.Amber,
+						recipe:   core.RecipeH3Video,
+						variant:  core.H3VariantCustom,
+						selected: acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantCustom,
+					},
+					{
+						title:    "通用 ComfyUI",
+						subtitle: "纯净画布 · 自由安装节点与工作流",
+						tint:     pal.Violet,
+						recipe:   core.RecipeComfyUIGeneral,
+						selected: acc.DeployRecipe == core.RecipeComfyUIGeneral,
+					},
+				},
+			},
+			{
+				heading: "大模型与编程代理",
+				items: []taskPickerItem{
+					{
+						title:    "大模型代理",
+						subtitle: "兼容 Claude / OpenCode / Codex · 自动同步",
+						tint:     pal.Sky,
+						recipe:   core.RecipeLLMProxy,
+						selected: acc.DeployRecipe == core.RecipeLLMProxy,
+					},
+				},
+			},
+			{
+				heading: "其他",
+				items: []taskPickerItem{
+					{
+						title:    noneTitle,
+						subtitle: noneSub,
+						tint:     pal.TextMuted,
+						recipe:   core.RecipeNone,
+						selected: acc.DeployRecipe == core.RecipeNone,
+					},
+				},
+			},
+		}
+
 		panel.AttachTo(anchor, ui.AnchorBottomRight, ui.AnchorTopRight).
 			Margin(6, 0, 0, 0).
 			Width(328).
@@ -398,7 +409,7 @@ func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.E
 						ui.Text(c, grp.heading).FontSize(10.5).FontWeight(600).TextColor(pal.TextFaint).Padding(1, 8, 1, 8)
 						for _, it := range grp.items {
 							item := it
-							row := ui.Row(c).FillWidth().Padding(5, 9).Radius(8).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							row := ui.Row(c).FillWidth().Padding(5, 9).Radius(8).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 							if item.selected {
 								row.Background(WithAlpha(item.tint, 0.13)).Border(1, WithAlpha(item.tint, 0.36))
 							} else {
@@ -406,7 +417,12 @@ func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.E
 							}
 							row.OnClick(func() {
 								m.ShowTaskPicker = false
-								item.onSelect()
+								if item.recipe == core.RecipeH3Video {
+									m.selectH3Preset(acc, item.variant)
+								} else {
+									m.DraftAccountID = ""
+									m.Svc.RequestSelectTaskPreset(acc.ID, item.recipe, "")
+								}
 							}).Children(func() {
 								dotCol := WithAlpha(item.tint, 0.45)
 								if item.selected {
@@ -918,7 +934,7 @@ func (m *MainUI) renderTaskConfigContent(c *ui.Context, pal Palette, acc core.Ac
 			})
 		})
 	} else if acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantCustom {
-		SectionCard(c, pal, "自定义 H3 模型来源", "留空即走默认目录", func() {
+		SectionCard(c, pal, "自定义 H3 模型来源", "Drive 模式可留空；在线下载需填仓库与文件名", func() {
 			driveOnly := acc.H3DriveOnly
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
@@ -1042,12 +1058,12 @@ func (m *MainUI) renderTaskConfigContent(c *ui.Context, pal Palette, acc core.Ac
 		m.renderIntegrationsPanel(c, pal, acc, rt)
 	}
 
-	if rt.Phase.IsRunning() && acc.DeployRecipe.IsVideoComfy() {
+	if rt.Phase.IsRunning() && (acc.DeployRecipe.IsVideoComfy() || acc.DeployRecipe == core.RecipeLLMProxy) {
 		cliReady := m.Svc.ViewState().CLIInstalled
 		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
 			SmallActionButton(c, pal, "按新参数立即重新部署", &pal.Amber, !cliReady, func() {
 				m.ShowTaskConfig = false
-				m.Svc.DeployNow(acc.ID)
+				m.Svc.RedeployWithUpdatedParams(acc.ID)
 			})
 		})
 	}

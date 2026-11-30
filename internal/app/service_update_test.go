@@ -627,3 +627,100 @@ func TestSkipAndShutdownCleanStagedUpdateWorkDir(t *testing.T) {
 		t.Fatalf("expected staged WorkDir preserved during upgrade exit, stat err=%v", err)
 	}
 }
+
+func TestUpgradeGuardsStoppingCompositeKeyManualGuideDriveAuthAndSkipCancelsStaging(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+	svc := NewService(true)
+	defer svc.Shutdown()
+
+	acc := core.NewDefaultAccountProfile("Main", "m@example.com", core.TierColabPro, core.AuthSystemDefaultOAuth2)
+	svc.Settings.Accounts = []core.AccountProfile{acc}
+
+	// 1. Composite stoppingSessions key ("accID|old-session") must block upgrade even if rt.Phase != PhaseStopping
+	svc.mu.Lock()
+	svc.stoppingSessions[acc.ID+"|legacy-session"] = true
+	svc.AvailableUpdate = &updater.ReleaseInfo{Version: "9.9.9", TagName: "v9.9.9", SHA256: strings.Repeat("a", 64)}
+	svc.mu.Unlock()
+
+	var called atomic.Bool
+	svc.UpdateInstaller = func(_ context.Context, _ updater.ReleaseInfo, _ func(int64, int64)) error {
+		called.Store(true)
+		return nil
+	}
+	svc.RequestInstallUpdate()
+	time.Sleep(60 * time.Millisecond)
+	if called.Load() {
+		t.Fatal("upgrade must be blocked when stoppingSessions holds composite accountID|sessionName key")
+	}
+
+	// 2. Manual-guide branch must NOT overwrite active Drive auth prompt or signal driveAuthResultCh
+	driveCh := make(chan bool, 1)
+	svc.mu.Lock()
+	delete(svc.stoppingSessions, acc.ID+"|legacy-session")
+	svc.updateManualRequired = true
+	svc.actionPrompt = &core.UserActionPrompt{ID: "drive-guard", Kind: core.PromptDriveAuth, AccountID: acc.ID, Title: "Drive Auth"}
+	svc.driveAuthResultCh = driveCh
+	svc.mu.Unlock()
+
+	svc.RequestInstallUpdate()
+	if p := svc.CurrentActionPrompt(); p == nil || p.Kind != core.PromptDriveAuth {
+		t.Fatalf("manual guide must not replace active Drive auth prompt, got %+v", p)
+	}
+	select {
+	case v := <-driveCh:
+		t.Fatalf("driveAuthResultCh must not be signalled by manual guide branch, got %v", v)
+	default:
+	}
+
+	// 3. Skipping while staging is in progress cancels context immediately and clears UpdateStaging
+	svc.mu.Lock()
+	svc.actionPrompt = nil
+	svc.driveAuthResultCh = nil
+	svc.updateManualRequired = false
+	svc.AvailableUpdate = nil
+	svc.mu.Unlock()
+
+	srv := newMockReleaseServer(t, "v9.9.9", strings.Repeat("f", 64))
+	svc.UpdateClient = &updater.Client{LatestReleaseURL: srv.URL, HTTPClient: srv.Client(), Arch: "arm64"}
+	startedCh := make(chan struct{}, 1)
+	cancelledCh := make(chan struct{}, 1)
+	svc.UpdateInstaller = func(ctx context.Context, _ updater.ReleaseInfo, _ func(int64, int64)) error {
+		select {
+		case startedCh <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		select {
+		case cancelledCh <- struct{}{}:
+		default:
+		}
+		return ctx.Err()
+	}
+
+	svc.CheckForUpdates(false)
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background staging to start")
+	}
+	svc.SkipAvailableUpdate()
+	select {
+	case <-cancelledCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected SkipAvailableUpdate to cancel in-flight staging context")
+	}
+	if vs := svc.ViewState(); vs.UpdateStaging || vs.UpdateReady || vs.AvailableUpdate != nil {
+		t.Fatalf("expected clean state after skip during staging, got staging=%v ready=%v avail=%+v", vs.UpdateStaging, vs.UpdateReady, vs.AvailableUpdate)
+	}
+
+	// 4. Same version with different SHA-256 invalidates stale staged package
+	infoA := updater.ReleaseInfo{Version: "9.9.9", TagName: "v9.9.9", AssetName: "a.zip", SHA256: strings.Repeat("1", 64), DownloadURL: "https://example.invalid/a.zip"}
+	infoB := updater.ReleaseInfo{Version: "9.9.9", TagName: "v9.9.9", AssetName: "a.zip", SHA256: strings.Repeat("2", 64), DownloadURL: "https://example.invalid/a.zip"}
+	svc.mu.Lock()
+	svc.AvailableUpdate = &infoB
+	svc.stagedUpdate = &stagedUpdate{Info: infoA, CustomPrepared: true}
+	svc.mu.Unlock()
+	if svc.ViewState().UpdateReady {
+		t.Fatal("UpdateReady must be false when SHA-256 differs for same version")
+	}
+}

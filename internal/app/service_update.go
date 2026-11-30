@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -14,7 +15,34 @@ import (
 const (
 	defaultUpdateCheckInitDelay = 8 * time.Second
 	defaultUpdateCheckInterval  = 12 * time.Hour
+	stageRetryCooldown          = 1 * time.Hour
 )
+
+func sameReleaseAsset(a, b updater.ReleaseInfo) bool {
+	return a.Version == b.Version &&
+		a.AssetName == b.AssetName &&
+		a.SHA256 == b.SHA256 &&
+		a.DownloadURL == b.DownloadURL
+}
+
+func stagedFilesPresent(st *stagedUpdate) bool {
+	if st == nil {
+		return false
+	}
+	if st.CustomPrepared {
+		return true
+	}
+	if st.WorkDir == "" || st.NewAppPath == "" {
+		return false
+	}
+	if _, err := os.Stat(st.WorkDir); err != nil {
+		return false
+	}
+	if _, err := os.Stat(st.NewAppPath); err != nil {
+		return false
+	}
+	return true
+}
 
 type upgradeHandoverTunnelTask struct {
 	endpoint string
@@ -101,14 +129,15 @@ func (s *Service) startUpdateCheckLoop() {
 // button flips cleanly to "重启以安装更新" without blocking dialogs.
 func (s *Service) CheckForUpdates(manual bool) {
 	s.mu.Lock()
-	if s.UpdateChecking || s.UpdateInstalling {
+	if s.UpdateChecking || s.UpdateInstalling || s.serviceClosed {
 		s.mu.Unlock()
 		return
 	}
 	s.UpdateChecking = true
 	if manual {
 		s.UpdateError = ""
-		s.failedBackgroundStageVer = ""
+		s.lastStageFailVer = ""
+		s.lastStageFailAt = time.Time{}
 	}
 	cli := s.updateClientLocked()
 	s.mu.Unlock()
@@ -123,10 +152,11 @@ func (s *Service) CheckForUpdates(manual bool) {
 	var toast string
 	var stageCandidate *updater.ReleaseInfo
 	var staleWorkDir string
+	var cancelOldStage context.CancelFunc
 
 	s.mu.Lock()
 	s.UpdateChecking = false
-	if s.UpdateInstalling {
+	if s.UpdateInstalling || s.serviceClosed {
 		s.mu.Unlock()
 		s.notifyUI()
 		return
@@ -145,9 +175,9 @@ func (s *Service) CheckForUpdates(manual bool) {
 		return
 	}
 
-	s.UpdateError = ""
 	if hasUpdate && info != nil {
 		if !manual && s.Settings.SkippedUpdateVersion == info.Version {
+			s.UpdateError = ""
 			s.AvailableUpdate = nil
 			if s.stagedUpdate != nil {
 				staleWorkDir = s.stagedUpdate.WorkDir
@@ -161,28 +191,53 @@ func (s *Service) CheckForUpdates(manual bool) {
 				snap := s.cloneSettingsLocked()
 				saveSnap = &snap
 			}
-			alreadyStaged := s.stagedUpdate != nil && s.stagedUpdate.Info.Version == cp.Version
+			alreadyStaged := s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, cp) && stagedFilesPresent(s.stagedUpdate)
 			if !alreadyStaged && s.stagedUpdate != nil {
 				staleWorkDir = s.stagedUpdate.WorkDir
 				s.stagedUpdate = nil
 			}
 			if alreadyStaged {
+				s.UpdateError = ""
 				if manual {
 					toast = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」即可完成升级", cp.Version)
 				}
-			} else if !s.updateStaging && (manual || (s.Settings.AutoCheckUpdates && s.failedBackgroundStageVer != cp.Version)) {
-				cand := cp
-				stageCandidate = &cand
-				if manual {
-					toast = fmt.Sprintf("发现新版本 v%s，正在后台下载并校验…", cp.Version)
+			} else {
+				sameStaging := s.updateStaging && sameReleaseAsset(s.stagingInfo, cp)
+				inCooldown := !manual && s.lastStageFailVer == cp.Version && time.Since(s.lastStageFailAt) < stageRetryCooldown
+				if sameStaging {
+					if manual {
+						toast = fmt.Sprintf("正在后台下载并校验 v%s…", cp.Version)
+					}
+				} else if manual || (s.Settings.AutoCheckUpdates && !inCooldown) {
+					if s.updateStaging {
+						s.stageGen++
+						cancelOldStage = s.stageCancel
+						s.stageCancel = nil
+						s.updateStaging = false
+					}
+					s.UpdateError = ""
+					cand := cp
+					stageCandidate = &cand
+					if manual {
+						toast = fmt.Sprintf("发现新版本 v%s，正在后台下载并校验…", cp.Version)
+					}
+				} else if manual {
+					toast = fmt.Sprintf("发现新版本 v%s", cp.Version)
 				}
-			} else if manual {
-				toast = fmt.Sprintf("发现新版本 v%s", cp.Version)
 			}
 		}
 	} else {
+		s.UpdateError = ""
 		s.AvailableUpdate = nil
 		s.updateManualRequired = false
+		if s.updateStaging {
+			s.stageGen++
+			cancelOldStage = s.stageCancel
+			s.stageCancel = nil
+			s.updateStaging = false
+			s.UpdateProgress = 0
+			s.UpdateStatusText = ""
+		}
 		if s.stagedUpdate != nil {
 			staleWorkDir = s.stagedUpdate.WorkDir
 			s.stagedUpdate = nil
@@ -193,6 +248,9 @@ func (s *Service) CheckForUpdates(manual bool) {
 	}
 	s.mu.Unlock()
 
+	if cancelOldStage != nil {
+		cancelOldStage()
+	}
 	if staleWorkDir != "" {
 		_ = os.RemoveAll(staleWorkDir)
 	}
@@ -211,15 +269,36 @@ func (s *Service) CheckForUpdates(manual bool) {
 // prepareStagedUpdate silently downloads and verifies an update package so restarting is instantaneous.
 // Returns (true, "") when staged and ready to install; returns (false, errMsg) otherwise.
 func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bool, string) {
+	svcCtx, svcCancel := s.serviceContext()
+	stageCtx, stageCancel := context.WithCancel(svcCtx)
+
 	s.mu.Lock()
-	if s.stagedUpdate != nil && s.stagedUpdate.Info.Version == info.Version {
+	if s.serviceClosed {
 		s.mu.Unlock()
-		return true, ""
-	}
-	if s.updateStaging {
-		s.mu.Unlock()
+		stageCancel()
+		svcCancel()
 		return false, ""
 	}
+	if s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, info) && stagedFilesPresent(s.stagedUpdate) {
+		s.mu.Unlock()
+		stageCancel()
+		svcCancel()
+		return true, ""
+	}
+	if s.updateStaging && sameReleaseAsset(s.stagingInfo, info) {
+		s.mu.Unlock()
+		stageCancel()
+		svcCancel()
+		return false, ""
+	}
+	var prevCancel context.CancelFunc
+	if s.updateStaging {
+		prevCancel = s.stageCancel
+	}
+	s.stageGen++
+	myGen := s.stageGen
+	s.stageCancel = stageCancel
+	s.stagingInfo = info
 	installer := s.UpdateInstaller
 	cli := s.updateClientLocked()
 	s.updateStaging = true
@@ -227,25 +306,51 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	s.UpdateProgress = 0.02
 	s.UpdateError = ""
 	s.UpdateStatusText = fmt.Sprintf("正在后台准备 v%s…", info.Version)
+	s.stageWG.Add(1)
 	s.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		stageCancel()
+		svcCancel()
+		s.mu.Lock()
+		if s.stageGen == myGen {
+			s.stageCancel = nil
+		}
+		s.mu.Unlock()
+		s.stageWG.Done()
+	}()
 	s.notifyUI()
+
+	isCurrentLocked := func() bool {
+		return !s.serviceClosed &&
+			s.stageGen == myGen &&
+			s.AvailableUpdate != nil &&
+			sameReleaseAsset(*s.AvailableUpdate, info) &&
+			s.Settings.SkippedUpdateVersion != info.Version
+	}
 
 	finishFail := func(msg string, manualRequired bool) (bool, string) {
 		s.mu.Lock()
-		s.updateStaging = false
-		s.UpdateProgress = 0
-		s.UpdateStatusText = ""
-		stillActive := s.AvailableUpdate != nil && s.AvailableUpdate.Version == info.Version && s.Settings.SkippedUpdateVersion != info.Version
-		if stillActive {
+		active := isCurrentLocked()
+		if s.stageGen == myGen {
+			s.updateStaging = false
+			s.UpdateProgress = 0
+			s.UpdateStatusText = ""
+		}
+		if active {
 			s.updateManualRequired = manualRequired
 			if !manualRequired {
-				s.failedBackgroundStageVer = info.Version
+				s.lastStageFailVer = info.Version
+				s.lastStageFailAt = time.Now()
 			}
 			s.UpdateError = msg
 		}
 		s.mu.Unlock()
 		s.notifyUI()
-		if stillActive && manual && !manualRequired {
+		if active && manual && !manualRequired {
 			s.ShowToast("准备更新失败：" + msg)
 		}
 		return false, msg
@@ -253,8 +358,10 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 
 	setStage := func(progress float64, text string) {
 		s.mu.Lock()
-		s.UpdateProgress = progress
-		s.UpdateStatusText = text
+		if isCurrentLocked() {
+			s.UpdateProgress = progress
+			s.UpdateStatusText = text
+		}
 		s.mu.Unlock()
 		s.notifyUI()
 	}
@@ -274,13 +381,10 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 		setStage(0.05+ratio*0.80, fmt.Sprintf("正在后台下载 v%s（%.0f%%）…", info.Version, ratio*100))
 	}
 
-	ctx, cancel := s.serviceContext()
-	defer cancel()
-
 	var staged *stagedUpdate
 	if installer != nil {
 		setStage(0.20, fmt.Sprintf("正在准备 v%s…", info.Version))
-		if err := installer(ctx, info, onProgress); err != nil {
+		if err := installer(stageCtx, info, onProgress); err != nil {
 			return finishFail(err.Error(), false)
 		}
 		staged = &stagedUpdate{Info: info, CustomPrepared: true}
@@ -291,16 +395,21 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 			return finishFail(err.Error(), true)
 		}
 		setStage(0.06, fmt.Sprintf("正在后台下载 v%s…", info.Version))
-		zipPath, workDir, err := cli.DownloadAndVerifySHA256(ctx, info, onProgress)
+		zipPath, workDir, err := cli.DownloadAndVerifySHA256(stageCtx, info, onProgress)
 		if err != nil {
+			if workDir != "" {
+				_ = os.RemoveAll(workDir)
+			}
 			return finishFail(err.Error(), false)
 		}
 		setStage(0.90, "正在校验安装包签名与架构…")
-		newAppPath, err := updater.ExtractAndVerifyAppBundle(ctx, zipPath, workDir, updater.DefaultBundleID, info.Version, currentAppPath)
+		newAppPath, err := updater.ExtractAndVerifyAppBundle(stageCtx, zipPath, workDir, updater.DefaultBundleID, info.Version, currentAppPath)
 		if err != nil {
 			_ = os.RemoveAll(workDir)
 			return finishFail(err.Error(), false)
 		}
+		// Remove redundant archive once verified .app is extracted to avoid keeping extra disk footprint
+		_ = os.Remove(zipPath)
 		staged = &stagedUpdate{
 			Info:           info,
 			CurrentAppPath: currentAppPath,
@@ -312,12 +421,15 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	var discardDir string
 	var prevDir string
 	s.mu.Lock()
-	s.updateStaging = false
-	// If user skipped this version or a newer version superseded it while downloading, discard cleanly
-	if s.AvailableUpdate == nil || s.AvailableUpdate.Version != info.Version || s.Settings.SkippedUpdateVersion == info.Version {
+	if s.stageGen == myGen {
+		s.updateStaging = false
+	}
+	if !isCurrentLocked() {
 		discardDir = staged.WorkDir
-		s.UpdateProgress = 0
-		s.UpdateStatusText = ""
+		if s.stageGen == myGen {
+			s.UpdateProgress = 0
+			s.UpdateStatusText = ""
+		}
 		s.mu.Unlock()
 		if discardDir != "" {
 			_ = os.RemoveAll(discardDir)
@@ -331,6 +443,8 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	s.stagedUpdate = staged
 	s.updateManualRequired = false
 	s.UpdateError = ""
+	s.lastStageFailVer = ""
+	s.lastStageFailAt = time.Time{}
 	s.UpdateProgress = 1.0
 	s.UpdateStatusText = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」", info.Version)
 	s.mu.Unlock()
@@ -342,9 +456,11 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	return true, ""
 }
 
-// SkipAvailableUpdate persists the currently advertised version as skipped and cleans any staged archive.
+// SkipAvailableUpdate persists the currently advertised version as skipped, cancels any in-flight staging,
+// and cleans any staged archive.
 func (s *Service) SkipAvailableUpdate() {
 	var cleanWorkDir string
+	var cancelStage context.CancelFunc
 	s.mu.Lock()
 	if s.AvailableUpdate == nil || s.UpdateInstalling {
 		s.mu.Unlock()
@@ -354,8 +470,13 @@ func (s *Service) SkipAvailableUpdate() {
 	s.Settings.SkippedUpdateVersion = ver
 	s.AvailableUpdate = nil
 	s.updateManualRequired = false
+	s.stageGen++
+	cancelStage = s.stageCancel
+	s.stageCancel = nil
+	s.updateStaging = false
 	s.UpdateProgress = 0
 	s.UpdateStatusText = ""
+	s.UpdateError = ""
 	if s.stagedUpdate != nil {
 		cleanWorkDir = s.stagedUpdate.WorkDir
 		s.stagedUpdate = nil
@@ -363,6 +484,9 @@ func (s *Service) SkipAvailableUpdate() {
 	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
 
+	if cancelStage != nil {
+		cancelStage()
+	}
 	if cleanWorkDir != "" {
 		_ = os.RemoveAll(cleanWorkDir)
 	}
@@ -372,11 +496,37 @@ func (s *Service) SkipAvailableUpdate() {
 }
 
 func (s *Service) hasActiveStoppingLocked() (bool, string) {
+	seen := map[string]bool{}
 	var names []string
+	addName := func(name string) {
+		if name == "" {
+			name = "当前账号"
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	accNames := make(map[string]string, len(s.Settings.Accounts))
 	for _, acc := range s.Settings.Accounts {
+		accNames[acc.ID] = acc.DisplayName
 		rt := s.Runtime[acc.ID]
-		if rt.Phase.Kind == core.PhaseStopping || s.stoppingSessions[acc.ID] {
-			names = append(names, acc.DisplayName)
+		if rt.Phase.Kind == core.PhaseStopping {
+			addName(acc.DisplayName)
+		}
+	}
+	for stopKey, active := range s.stoppingSessions {
+		if !active {
+			continue
+		}
+		accID := stopKey
+		if idx := strings.IndexByte(stopKey, '|'); idx >= 0 {
+			accID = stopKey[:idx]
+		}
+		if name, ok := accNames[accID]; ok {
+			addName(name)
+		} else {
+			addName(accID)
 		}
 	}
 	if len(names) == 0 {
@@ -392,11 +542,12 @@ func (s *Service) HasRiskyUpgradeActivity() (bool, string) {
 	defer s.mu.RUnlock()
 
 	var reasons []string
+	if stoppingActive, stoppingNames := s.hasActiveStoppingLocked(); stoppingActive {
+		reasons = append(reasons, fmt.Sprintf("%s 正在关机止损（切勿打断以防云端继续计费）", stoppingNames))
+	}
 	for _, acc := range s.Settings.Accounts {
 		rt := s.Runtime[acc.ID]
 		switch {
-		case rt.Phase.Kind == core.PhaseStopping || s.stoppingSessions[acc.ID]:
-			reasons = append(reasons, fmt.Sprintf("%s 正在关机止损（切勿打断以防云端继续计费）", acc.DisplayName))
 		case rt.Phase.Kind == core.PhaseQueuing:
 			reasons = append(reasons, fmt.Sprintf("%s 正在排队抢卡", acc.DisplayName))
 		case rt.Phase.Kind == core.PhaseStarting:
@@ -420,7 +571,7 @@ func (s *Service) HasRiskyUpgradeActivity() (bool, string) {
 // guarding active Drive auth, stopping/billing verification, and risky queuing/deployment states.
 func (s *Service) RequestInstallUpdate() {
 	s.mu.RLock()
-	if s.AvailableUpdate == nil || s.UpdateInstalling {
+	if s.AvailableUpdate == nil || s.UpdateInstalling || s.serviceClosed {
 		s.mu.RUnlock()
 		return
 	}
@@ -431,27 +582,6 @@ func (s *Service) RequestInstallUpdate() {
 	driveAuthActive := s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth
 	stoppingActive, stoppingNames := s.hasActiveStoppingLocked()
 	s.mu.RUnlock()
-
-	if manualRequired {
-		if manualErr == "" {
-			manualErr = "当前应用所在位置无法自动覆盖替换，请先拖入 /Applications 或前往 GitHub 手动下载新版。"
-		}
-		s.PresentActionPrompt(&core.UserActionPrompt{
-			ID:           uuid.New().String(),
-			Kind:         core.PromptUpdateManualGuide,
-			Title:        "当前位置无法自动替换更新",
-			Message:      manualErr,
-			URL:          updater.SafeReleasePageURL(info.HTMLURL),
-			PrimaryLabel: "打开 GitHub 下载页",
-			CancelLabel:  "关闭",
-		})
-		return
-	}
-
-	if staging {
-		s.ShowToast(fmt.Sprintf("正在后台下载校验 v%s，就绪后右上角将显示「重启以安装更新」", info.Version))
-		return
-	}
 
 	// Never overwrite an active Drive auth prompt (which would signal false on driveAuthResultCh)
 	if driveAuthActive {
@@ -464,15 +594,36 @@ func (s *Service) RequestInstallUpdate() {
 		return
 	}
 
+	if manualRequired {
+		if manualErr == "" {
+			manualErr = "当前应用所在位置无法自动覆盖替换，请先拖入 /Applications 或前往 GitHub 手动下载新版。"
+		}
+		s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
+			ID:           uuid.New().String(),
+			Kind:         core.PromptUpdateManualGuide,
+			Title:        "当前位置无法自动替换更新",
+			Message:      manualErr,
+			URL:          updater.SafeReleasePageURL(info.HTMLURL),
+			PrimaryLabel: "打开 GitHub 下载页",
+			CancelLabel:  "关闭",
+		}, "正在等待 Google Drive 授权，请先完成或跳过授权后再查看更新指引")
+		return
+	}
+
+	if staging {
+		s.ShowToast(fmt.Sprintf("正在后台下载校验 v%s，就绪后右上角将显示「重启以安装更新」", info.Version))
+		return
+	}
+
 	if risky, reason := s.HasRiskyUpgradeActivity(); risky {
-		s.PresentActionPrompt(&core.UserActionPrompt{
+		s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
 			ID:           uuid.New().String(),
 			Kind:         core.PromptConfirmUpgrade,
 			Title:        fmt.Sprintf("确认现在重启升级到 v%s？", info.Version),
 			Message:      fmt.Sprintf("检测到当前有进行中的任务：%s。\n\n继续升级会重启本软件并中断上述排队或部署步骤（已稳定运行中的云端机器不会被关机）。建议等当前步骤完成后再升级，或点击下方强制立即升级。", reason),
 			PrimaryLabel: "仍要重启升级",
 			CancelLabel:  "暂缓升级",
-		})
+		}, "正在等待 Google Drive 授权，请先完成或跳过授权后再点击升级")
 		return
 	}
 
@@ -528,15 +679,23 @@ func (s *Service) prepareUpgradeHandoverAndFlush(targetVersion string) (string, 
 
 func (s *Service) performUpdateInstall() {
 	s.mu.Lock()
-	if s.AvailableUpdate == nil || s.UpdateInstalling {
+	if s.AvailableUpdate == nil || s.UpdateInstalling || s.serviceClosed {
 		s.mu.Unlock()
 		return
 	}
 	info := *s.AvailableUpdate
-	hasStaged := s.stagedUpdate != nil && s.stagedUpdate.Info.Version == info.Version
+	hasStaged := s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, info) && stagedFilesPresent(s.stagedUpdate)
+	var brokenDir string
+	if !hasStaged && s.stagedUpdate != nil {
+		brokenDir = s.stagedUpdate.WorkDir
+		s.stagedUpdate = nil
+	}
 	s.mu.Unlock()
+	if brokenDir != "" {
+		_ = os.RemoveAll(brokenDir)
+	}
 
-	// If not yet staged in background (e.g., manual retry after transient failure), prepare synchronously first
+	// If not yet staged (or cached files disappeared from /tmp), prepare synchronously first
 	if !hasStaged {
 		ok, errMsg := s.prepareStagedUpdate(info, true)
 		if !ok {
@@ -544,7 +703,7 @@ func (s *Service) performUpdateInstall() {
 			manualReq := s.updateManualRequired
 			s.mu.RUnlock()
 			if manualReq {
-				s.PresentActionPrompt(&core.UserActionPrompt{
+				s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
 					ID:           uuid.New().String(),
 					Kind:         core.PromptUpdateManualGuide,
 					Title:        "当前位置无法自动替换更新",
@@ -552,19 +711,47 @@ func (s *Service) performUpdateInstall() {
 					URL:          updater.SafeReleasePageURL(info.HTMLURL),
 					PrimaryLabel: "打开 GitHub 下载页",
 					CancelLabel:  "关闭",
-				})
+				}, "正在等待 Google Drive 授权，请先完成或跳过授权后再查看更新指引")
 			}
 			return
 		}
 	}
 
+	// Atomically guard against concurrent stopping & take exclusive ownership of stagedUpdate
+	// before writing handover / launching helper so Shutdown cannot delete our in-use WorkDir.
 	s.mu.Lock()
-	if s.UpdateInstalling || s.stagedUpdate == nil || s.stagedUpdate.Info.Version != info.Version {
+	if s.serviceClosed || s.UpdateInstalling || s.stagedUpdate == nil || !sameReleaseAsset(s.stagedUpdate.Info, info) {
 		s.mu.Unlock()
 		return
 	}
+	if stoppingActive, stoppingNames := s.hasActiveStoppingLocked(); stoppingActive {
+		s.mu.Unlock()
+		msg := fmt.Sprintf("%s 正在关机止损，已暂缓本次重启以防云端漏关机；待停机完成后可再次点升级", stoppingNames)
+		s.mu.Lock()
+		s.UpdateError = msg
+		s.mu.Unlock()
+		s.notifyUI()
+		s.ShowToast("自动升级暂缓：" + msg)
+		return
+	}
+	if !stagedFilesPresent(s.stagedUpdate) {
+		stale := s.stagedUpdate.WorkDir
+		s.stagedUpdate = nil
+		s.UpdateError = "已暂存的安装包文件失效，请再点一次重新下载"
+		s.UpdateProgress = 0
+		s.UpdateStatusText = ""
+		s.mu.Unlock()
+		if stale != "" {
+			_ = os.RemoveAll(stale)
+		}
+		s.notifyUI()
+		s.ShowToast("已暂存的安装包已失效，请再次点击重试下载")
+		return
+	}
 	staged := *s.stagedUpdate
+	s.stagedUpdate = nil
 	s.UpdateInstalling = true
+	s.upgradeExiting = true
 	s.UpdateProgress = 0.95
 	s.UpdateError = ""
 	s.UpdateStatusText = "正在保存运行状态并准备重启…"
@@ -572,22 +759,29 @@ func (s *Service) performUpdateInstall() {
 	s.notifyUI()
 
 	failApply := func(msg string) {
+		var discardDir string
 		s.mu.Lock()
 		s.UpdateInstalling = false
+		s.upgradeExiting = false
 		s.UpdateError = msg
-		s.UpdateStatusText = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」", info.Version)
+		if s.serviceClosed {
+			discardDir = staged.WorkDir
+		} else if stagedFilesPresent(&staged) && s.AvailableUpdate != nil && sameReleaseAsset(*s.AvailableUpdate, staged.Info) {
+			cp := staged
+			s.stagedUpdate = &cp
+			s.UpdateProgress = 1.0
+			s.UpdateStatusText = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」", info.Version)
+		} else {
+			discardDir = staged.WorkDir
+			s.UpdateProgress = 0
+			s.UpdateStatusText = ""
+		}
 		s.mu.Unlock()
+		if discardDir != "" {
+			_ = os.RemoveAll(discardDir)
+		}
 		s.notifyUI()
 		s.ShowToast("自动升级暂缓：" + msg)
-	}
-
-	// Re-check before irreversible exit so an in-flight stop/billing-protection is never cut off.
-	s.mu.RLock()
-	stoppingActive, stoppingNames := s.hasActiveStoppingLocked()
-	s.mu.RUnlock()
-	if stoppingActive {
-		failApply(fmt.Sprintf("%s 正在关机止损，已暂缓本次重启以防云端漏关机；待停机完成后可再次点升级", stoppingNames))
-		return
 	}
 
 	handoverPath, hErr := s.prepareUpgradeHandoverAndFlush(info.Version)
@@ -607,7 +801,6 @@ func (s *Service) performUpdateInstall() {
 	}
 
 	s.mu.Lock()
-	s.upgradeExiting = true
 	s.UpdateProgress = 1.0
 	s.UpdateStatusText = fmt.Sprintf("正在重启安装 v%s…", info.Version)
 	quitFn := s.OnRequestUpgradeQuit

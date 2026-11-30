@@ -1043,6 +1043,11 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 	if targetSession == "" {
 		targetSession = acc.SessionName
 	}
+	if s.upgradeExiting {
+		s.mu.Unlock()
+		s.ShowToast("正在重启安装更新，待新版本启动后可继续操作")
+		return false
+	}
 	stopKey := accountID + "|" + targetSession
 	if s.stoppingSessions[stopKey] {
 		s.mu.Unlock()
@@ -1510,6 +1515,27 @@ func (s *Service) PresentActionPrompt(prompt *core.UserActionPrompt) {
 		}
 	}
 	s.notifyUI()
+}
+
+// PresentActionPromptIfNoDriveAuth atomically presents a prompt only if no Google Drive
+// authorization prompt is currently active, preventing update/info dialogs from cancelling Drive mount.
+func (s *Service) PresentActionPromptIfNoDriveAuth(prompt *core.UserActionPrompt, busyToast string) bool {
+	if prompt == nil {
+		return false
+	}
+	s.mu.Lock()
+	if s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth {
+		s.mu.Unlock()
+		if busyToast != "" {
+			s.ShowToast(busyToast)
+		}
+		return false
+	}
+	cp := *prompt
+	s.actionPrompt = &cp
+	s.mu.Unlock()
+	s.notifyUI()
+	return true
 }
 
 func (s *Service) ResolveActionPrompt(action string) {

@@ -1194,7 +1194,7 @@ func EffectiveGPUPlanSummary(acc AccountProfile) string {
 func CheckTaskHardwareCompatibility(acc AccountProfile) error {
 	allowed := acc.EffectiveQueueableAccelerators()
 	if len(allowed) == 0 {
-		return fmt.Errorf("当前账号暂无可用加速卡配额，请先点右上角刷新状态或在 Colab 网页核对订阅")
+		return fmt.Errorf("当前账号暂无可用加速卡配额，请先在菜单栏刷新账号状态或在 Colab 网页核对订阅")
 	}
 	if acc.GPUStrategy == GPUStrategyCustom {
 		isH3OrigNoFallback := isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && !acc.AllowCrossModelFallback

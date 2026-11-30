@@ -60,7 +60,7 @@
    - 真实踩坑账单：跑完 **18 段 H3 有声视频** 实际干活只花了 **17 点**，结果中途等确认忘关机挂了一晚，白白扣掉 **54 点**。
    - **Colab Tools 怎么帮**：盯紧 ComfyUI 队列和显卡状态，下载几十 GB 模型或合成音视频时绝不误关；一旦队列全部跑完并闲下来（默认 10 分钟），**自动停卡，再去官网查一次确认真的停了**，那 54 点一分都不用多花。
 2. **每次换新机器都要重新装环境、写脚本、传网盘，太折腾**
-   - **Colab Tools 怎么帮**：启动脚本直接内置在软件里，开机自动送上去装。主页「当前任务」卡片一屏摆齐 **H3 Flash 极速版**、**H3 原版 (31B)**、**轻量 GGUF**、**大模型代理** 以及进阶的 **自定义 H3 / 通用 ComfyUI / 纯开机**，点一下即切换；所有 H3 版本共用同一份 **21.5 GB 通用底座**，换版本不用重下。
+   - **Colab Tools 怎么帮**：启动脚本直接内置在软件里，开机自动送上去装。主页「当前任务」卡片通过分组菜单随选 **H3 Flash 极速版**、**H3 原版 (31B)**、**轻量 GGUF**、**大模型代理** 以及进阶的 **自定义 H3 / 通用 ComfyUI / 纯开机**；所有 H3 版本共用同一份 **21.5 GB 通用底座**，换版本不用重下；还支持「按抢到的显卡切换配置」（细分 **A100 高配 80GB** 与 **A100 标准 40GB**，按实测显存自动分流）。
 3. **直接拿软链接挂 Google Drive 读几十 GB 大模型，慢到卡死还动不动掉盘**
    - **Colab Tools 怎么帮**：聪明分工——有 Google Drive 时，开机先把 H3 底座与主权重按需顺序拷到云端本地高速盘（并消除 HF 下载双倍占盘），你放进 `ColabTools/models/` 里的其他模型通过 `extra_model_paths.yaml` 零拷贝直挂立即可见；工作流开机从 `ColabTools/workflows/` 拷入本地高速盘，运行期加锁单向增量备份回 Drive 并在关机前冲刷落盘，同时预装官方 **ComfyUI-Manager v4** 与画布内服务端补模插件，**每生成完一条视频立刻自动写进 Drive 的 `outputs` 文件夹**。不想绑 Drive 也能直接纯云端试跑。
 4. **Colab 网页一关就断连，原生代理开 ComfyUI 动不动黑屏**
@@ -71,7 +71,7 @@
 ## 除了视频模型，大模型代理照样一键搞定
 
 如果你平时也会把 Colab 的 GPU 拿来跑开源大模型、代理给本机编程工具用，在主页「当前任务」卡片里点一下 **「大模型代理」** 就行：
-- **免手动传脚本开箱即用**：内置通用 `llama.cpp` 启动脚本，按显卡显存自动挑选适配 GGUF 并生成强随机 API Key 鉴权保护（如你自己在 Google Drive 放了自定义脚本，仍优先执行你的脚本）；
+- **免手动传脚本开箱即用**：内置常用模型预设（**Qwen2.5-Coder 14B / 32B**、**Qwen3 32B** 或自定义 Hugging Face 仓库）与通用 `llama.cpp` 启动脚本，生成强随机 API Key 鉴权保护（如你自己在 Google Drive 放了自定义脚本，仍优先执行你的脚本）；
 - 自动探测并安全同步到 **[CC Switch](https://github.com/farion1231/cc-switch)**、**OpenCode**（`opencode.json`）与 **Codex CLI**（`config.toml`），改前自动备份、不改你原本激活的官方订阅，也不往配置文件里写明文密钥；
 - 一键拉起 **Claude Code**，还自带 **OpenAI (`/v1`) + Anthropic** 双协议安全复制模板，Cherry Studio、Cline、Roo Code、Cursor 都能直接贴。
 
@@ -87,12 +87,12 @@
 
 点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
 
-| 「关于本机」显示的内容 | v0.3.29 安装包 |
+| 「关于本机」显示的内容 | v0.3.30 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.30/Colab-Tools-v0.3.30-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.30/Colab-Tools-v0.3.30-macOS-x86_64.zip) |
 
-1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开。
+1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点顶部中央的 **电源大标志（已关机 · 点击开机）** 就行。
 
 > **系统弹窗提示**：开源工具使用自签发布。首次打开如遇提示，请右键应用点「打开」（或在终端执行 `xattr -cr "/Applications/Colab Tools.app"`）。

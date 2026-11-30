@@ -244,7 +244,7 @@ func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targe
 			Kind:      OutcomeTransientError,
 			Hardware:  targetDisplay,
 			Code:      "TIMEOUT",
-			Message:   fmt.Sprintf("申请 %s 响应超时，请稍等几秒直接重试（若已开机可先点右上角刷新）", targetDisplay),
+			Message:   fmt.Sprintf("申请 %s 响应超时，请稍等几秒直接重试（若已开机可在菜单栏点立即刷新）", targetDisplay),
 			RawDetail: raw,
 		}
 	}

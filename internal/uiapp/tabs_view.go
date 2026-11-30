@@ -882,6 +882,9 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 				case vs.UpdateChecking:
 					statusLine = "正在检查新版本…"
 					statusColor = pal.TextPrimary
+				case vs.AvailableUpdate != nil && vs.UpdateError != "":
+					statusLine = fmt.Sprintf("v%s 后台准备未完成：%s", vs.AvailableUpdate.Version, vs.UpdateError)
+					statusColor = pal.Coral
 				case vs.AvailableUpdate != nil:
 					statusLine = fmt.Sprintf("发现新版本 v%s：%s", vs.AvailableUpdate.Version, vs.AvailableUpdate.SummaryLine())
 					statusColor = pal.Amber

@@ -207,8 +207,14 @@ func (m *MainUI) View(c *ui.Context) {
 		}
 	})
 
-	// Centered Inspector Modal Overlays
-	if m.ShowTaskConfig || m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil || vs.SelectedSection != app.SectionHome {
+	// Centered Inspector Modal Overlays (scoped strictly to Home outside Onboarding)
+	if vs.SelectedSection != app.SectionHome || vs.ShowingOnboarding {
+		m.ShowTaskPicker = false
+		m.ShowTaskConfig = false
+		m.ShowHomeOptions = false
+		m.ShowDeployLog = false
+	}
+	if m.ShowTaskConfig || m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil {
 		m.ShowTaskPicker = false
 	}
 	if m.ShowTaskConfig {
@@ -288,7 +294,7 @@ func (m *MainUI) renderTaskConfigOverlay(c *ui.Context, pal Palette) {
 							m.renderTaskConfigContent(c, pal, acc, rt)
 						})
 					})
-				}).Width(640).MaxHeight(560).Gap(12).
+				}).Width(640).MaxHeight(560).Gap(12).Modal().
 					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.42))
 				_ = card
 			})
@@ -340,7 +346,7 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 							m.renderHomeOptionsDrawer(c, pal, acc, rt)
 						})
 					})
-				}).Width(780).MaxHeight(cardMaxH).Gap(12).
+				}).Width(780).MaxHeight(cardMaxH).Gap(12).Modal().
 					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.42))
 				_ = card
 			})
@@ -461,7 +467,7 @@ func (m *MainUI) renderDeployLogOverlay(c *ui.Context, pal Palette) {
 							ui.Text(c, logText).FontSize(11.5).Font("monospace").TextColor(pal.TextPrimary)
 						})
 					})
-				}).Width(820).MaxHeight(596).Gap(12).
+				}).Width(820).MaxHeight(596).Gap(12).Modal().
 					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.45))
 			})
 	})
@@ -538,7 +544,7 @@ func (m *MainUI) renderActionPromptOverlay(c *ui.Context, pal Palette, prompt *c
 							})
 						}
 					})
-				}).Width(540).Gap(14).
+				}).Width(540).Gap(14).Modal().
 					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.45))
 			})
 	})
@@ -1300,7 +1306,7 @@ func (m *MainUI) renderPowerHeroStrip(c *ui.Context, pal Palette, acc core.Accou
 					if rt.LastUsageFetchAt == nil {
 						if rt.LastError != "" {
 							ui.Text(c, "—").FontSize(21).Bold().TextColor(pal.TextMuted)
-							ui.Text(c, "点数读取失败 · 点右上角刷新").FontSize(12).TextColor(pal.Amber).MaxLines(1).Ellipsis("…")
+							ui.Text(c, "点数读取失败 · 可在菜单栏点立即刷新").FontSize(12).TextColor(pal.Amber).MaxLines(1).Ellipsis("…")
 						} else {
 							ui.Text(c, "读取中…").FontSize(19).Bold().TextColor(pal.TextMuted).MaxLines(1)
 							ui.Text(c, "正在读取账号点数与运行状态").FontSize(12).TextColor(pal.TextFaint).MaxLines(1).Ellipsis("…")

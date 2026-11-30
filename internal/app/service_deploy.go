@@ -490,6 +490,21 @@ func (s *Service) DeployNow(accountID string) {
 	}
 }
 
+// RedeployWithUpdatedParams refreshes the running session's locked task parameters (GGUF quant,
+// Custom H3 source, LLM preset/repo) and redeploys in place, or delegates to DeployNow when offline.
+func (s *Service) RedeployWithUpdatedParams(accountID string) {
+	acc, ok := s.accountByID(accountID)
+	if !ok {
+		return
+	}
+	rt := s.StateFor(accountID)
+	if !rt.Phase.IsRunning() {
+		s.DeployNow(accountID)
+		return
+	}
+	go s.redeploySwitchedMode(accountID, acc.DeployRecipe, acc.H3Variant, rt.ActiveEndpoint)
+}
+
 func (s *Service) bringMainWindowToFront() {
 	s.mu.RLock()
 	openFn := s.OnOpenMainWin
