@@ -171,21 +171,14 @@ func (m *MainUI) View(c *ui.Context) {
 
 	vs := m.Svc.ViewState()
 
-	ui.Column(c).Fill().LinearGradient(ui.LinearGradient{
-		From:  pal.BgTop,
-		To:    pal.BgBottom,
-		Angle: 180,
-	}).Draw(func(p *ui.Painter, r ui.Rect) {
-		DrawPrecisionBackdrop(p, r, pal)
-	}).Children(func() {
+	ApplyWindowBackdrop(c, ui.Column(c).Fill(), pal).Children(func() {
 		if vs.ShowingOnboarding {
 			m.renderOnboarding(c, pal)
 		} else {
 			m.renderTopCapsuleBar(c, pal)
-			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 			body := func() {
-				ui.Column(c).FillWidth().Padding(16, 24, 22, 24).Gap(14).Children(func() {
+				ui.Column(c).FillWidth().Padding(6, 22, 20, 22).Gap(14).Children(func() {
 					switch vs.SelectedSection {
 					case app.SectionHome:
 						m.renderStatusPage(c, pal)
@@ -277,7 +270,7 @@ func (m *MainUI) renderTaskConfigOverlay(c *ui.Context, pal Palette) {
 			AlignItems(ui.Center).
 			Justify(ui.Center).
 			Children(func() {
-				card := PrecisionCard(c, pal, 20, 18, func() {
+				card := ModalCard(c, pal, 20, 18, func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 						DrawPrecisionLED(c, led, 12)
 						ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
@@ -294,8 +287,7 @@ func (m *MainUI) renderTaskConfigOverlay(c *ui.Context, pal Palette) {
 							m.renderTaskConfigContent(c, pal, acc, rt)
 						})
 					})
-				}).Width(640).MaxHeight(560).Gap(12).Modal().
-					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.42))
+				}).Width(640).MaxHeight(560).Gap(12).Modal()
 				_ = card
 			})
 	})
@@ -329,7 +321,7 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 					scrollMaxH = 820
 					cardMaxH = 910
 				}
-				card := PrecisionCard(c, pal, 20, 18, func() {
+				card := ModalCard(c, pal, 20, 18, func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 						DrawPrecisionLED(c, pal.Amber, 12)
 						ui.Text(c, "显卡策略与守候").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
@@ -346,8 +338,7 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 							m.renderHomeOptionsDrawer(c, pal, acc, rt)
 						})
 					})
-				}).Width(780).MaxHeight(cardMaxH).Gap(12).Modal().
-					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.42))
+				}).Width(780).MaxHeight(cardMaxH).Gap(12).Modal()
 				_ = card
 			})
 	})
@@ -381,7 +372,7 @@ func (m *MainUI) renderDeployLogOverlay(c *ui.Context, pal Palette) {
 			AlignItems(ui.Center).
 			Justify(ui.Center).
 			Children(func() {
-				PrecisionCard(c, pal, 20, 18, func() {
+				ModalCard(c, pal, 20, 18, func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 						led := pal.Sky
 						if rt.DeployRunning {
@@ -487,7 +478,7 @@ func (m *MainUI) renderActionPromptOverlay(c *ui.Context, pal Palette, prompt *c
 			AlignItems(ui.Center).
 			Justify(ui.Center).
 			Children(func() {
-				PrecisionCard(c, pal, 20, 22, func() {
+				ModalCard(c, pal, 20, 22, func() {
 					led := pal.Amber
 					dangerPrimary := false
 					switch prompt.Kind {
@@ -626,18 +617,18 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 		topPad = 14
 	}
 
-	ui.Row(c).FillWidth().Padding(topPad, 24, 14, leftPad).AlignItems(ui.Center).DragWindow().Children(func() {
-		// Left multi-account selector pill
+	ui.Row(c).FillWidth().Padding(topPad, 22, 10, leftPad).AlignItems(ui.Center).DragWindow().Children(func() {
+		// Left multi-account selector pill (whisper-quiet borderless translucent capsule)
 		if len(accounts) >= 2 && hasSel {
-			ui.Row(c).Gap(7).Padding(6, 12).Radius(999).
-				Background(pal.SubtleBg).
-				Border(1, ui.Color{}).
-				BorderLinearGradient(ui.LinearGradient{From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180}).
-				InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight).
+			accPill := ui.Row(c).Gap(7).Padding(6, 12).Radius(999).
 				AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).
+				Cursor(ui.CursorPointer)
+			accBg := pal.SubtleBg
+			if accPill.Hovered() {
+				accBg = pal.SubtleHoverBg
+			}
+			accPill.Background(accBg).
 				OnClick(func() {
-					// Cycle account quickly on click
 					for i, a := range accounts {
 						if a.ID == selAcc.ID {
 							next := accounts[(i+1)%len(accounts)]
@@ -646,21 +637,18 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 						}
 					}
 				}).Children(func() {
-				DrawPrecisionLED(c, AccountTagColor(pal, selAcc.ColorTag), 10)
-				ui.Text(c, selAcc.DisplayName).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary).MaxWidth(140).MaxLines(1).Ellipsis("…")
-				ui.Text(c, "▾").FontSize(11).TextColor(pal.TextMuted)
+				ui.Box(c).Width(7).Height(7).Radius(4).Background(AccountTagColor(pal, selAcc.ColorTag)).Shrink(0)
+				ui.Text(c, selAcc.DisplayName).FontSize(12.5).FontWeight(500).TextColor(pal.TextPrimary).MaxWidth(140).MaxLines(1).Ellipsis("…")
+				ui.Text(c, "▾").FontSize(10.5).TextColor(pal.TextMuted)
 			})
 		}
 
 		ui.Spacer(c)
 
-		// Centered Mole floating capsule navigation with metallic bevel & inner highlight
-		ui.Row(c).Gap(4).Padding(5, 6).Radius(999).
+		// Centered Mole floating frosted capsule navigation
+		ui.Row(c).Gap(4).Padding(4, 6).Radius(999).
 			Background(pal.NavBg).
-			Border(1, ui.Color{}).
-			BorderLinearGradient(ui.LinearGradient{From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180}).
-			InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight).
-			Shadow(0, 4, 14, -4, pal.CardShadow).
+			Border(1, pal.CardBorderTop).
 			AlignItems(ui.Center).Children(func() {
 			if appIconBitmap != nil {
 				ui.Image(c, appIconBitmap).Width(26).Height(26).Radius(13).Clip()
@@ -672,11 +660,12 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 			for idx, title := range app.MainSectionTitles {
 				sec := app.MainSection(idx)
 				selected := vs.SelectedSection == sec
-				el := ui.Row(c).Padding(6, 15).Radius(999).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				el := ui.Row(c).Padding(6, 16).Radius(999).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				if selected {
 					el.Background(pal.NavPillBg).
-						InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.24)).
-						Shadow(0, 2, 7, 0, ui.RGBA(0, 0, 0, 0.20))
+						Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, 0.16))
+				} else if el.Hovered() {
+					el.Background(pal.SubtleBg)
 				}
 				el.OnClick(func() {
 					m.Svc.SetSection(sec)
@@ -687,31 +676,34 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 						fg = pal.NavPillText
 						w = 600
 					}
-					ui.Text(c, title).FontSize(13.5).FontWeight(w).TextColor(fg)
+					ui.Text(c, title).FontSize(13).FontWeight(w).TextColor(fg)
 				})
 			}
 		})
 
 		ui.Spacer(c)
 
-		// Right minimalist Version / Seamless Auto-Update pill (zero duplicate power status)
+		// Right whisper-quiet Version / Seamless Auto-Update pill
 		pillColor, pillLabel, pillHighlight, pillClick := m.topRightVersionPill(pal, vs)
-		pill := ui.Row(c).Gap(7).Padding(6, 13).Radius(999).
+		pill := ui.Row(c).Gap(6).Padding(6, 12).Radius(999).
 			AlignItems(ui.Center).
 			Cursor(ui.CursorPointer)
 		if pillHighlight != nil {
-			pill.Background(WithAlpha(*pillHighlight, 0.13)).
-				Border(1, WithAlpha(*pillHighlight, 0.45)).
-				InsetShadow(0, 1, 0, 0, WithAlpha(*pillHighlight, 0.18))
+			alpha := float32(0.14)
+			if pill.Hovered() {
+				alpha = 0.22
+			}
+			pill.Background(WithAlpha(*pillHighlight, alpha))
 		} else {
-			pill.Background(pal.SubtleBg).
-				Border(1, ui.Color{}).
-				BorderLinearGradient(ui.LinearGradient{From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180}).
-				InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight)
+			bg := pal.SubtleBg
+			if pill.Hovered() {
+				bg = pal.SubtleHoverBg
+			}
+			pill.Background(bg)
 		}
 		pill.OnClick(pillClick).Children(func() {
 			if pillColor != nil {
-				DrawPrecisionLED(c, *pillColor, 9)
+				ui.Box(c).Width(6).Height(6).Radius(3).Background(*pillColor).Shrink(0)
 			}
 			txtCol := pal.TextMuted
 			txtWeight := 500
@@ -719,7 +711,7 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 				txtCol = pal.TextPrimary
 				txtWeight = 600
 			}
-			ui.Text(c, pillLabel).FontSize(12.5).FontWeight(txtWeight).FontFeatures("tnum").TextColor(txtCol).MaxLines(1)
+			ui.Text(c, pillLabel).FontSize(12).FontWeight(txtWeight).FontFeatures("tnum").TextColor(txtCol).MaxLines(1)
 		})
 	})
 }
@@ -1049,304 +1041,18 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		})
 	}
 
-	// Primary Top Power & Live Stopwatch Control Strip: [Left: Machine + Memory] [Center: Clickable Power + Stopwatch] [Right: Available Time]
-	m.renderPowerHeroStrip(c, pal, acc, rt)
-
-	// Unified 3x2 Zero-Duplication Bento Dashboard (both Idle and Active)
-	ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(14).Children(func() {
+	// Concept C: Unified 4x2 Frosted Bento Matrix (Top Row: Monitoring + Hero Power Orb; Bottom Row: Controls)
+	ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(12).Children(func() {
+		m.bentoPowerHero(c, pal, acc, rt)
+		m.bentoGPULoad(c, pal, acc, rt)
+		m.bentoVRAMUsage(c, pal, acc, rt)
 		m.bentoBillingCU(c, pal, acc, rt)
-		m.bentoLiveLoad(c, pal, acc, rt)
-		m.bentoCurrentTask(c, pal, acc, rt)
 		m.bentoWorkloadOutput(c, pal, acc, rt)
-		m.bentoIdleWatchdog(c, pal, acc, rt)
+		m.bentoCurrentTask(c, pal, acc, rt)
 		m.bentoStrategy(c, pal, acc)
+		m.bentoIdleWatchdog(c, pal, acc, rt)
 	})
 
-	// Unified Accounts & Running Cloud Machines Table (hidden when single-account & 0 running)
+	// Unified Borderless Minimal Accounts & Running Cloud Machines List (hidden when single-account & 0 running)
 	m.renderAccountsAndMachinesTable(c, pal, acc)
-}
-
-func (m *MainUI) renderPowerHeroStrip(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
-	isRunning := rt.Phase.IsRunning()
-	isQueuing := rt.Phase.IsQueuing()
-	isStarting := rt.Phase.Kind == core.PhaseStarting
-	isStopping := rt.Phase.Kind == core.PhaseStopping
-	isCooling := rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now())
-
-	targets := core.EffectiveQueueTargets(acc)
-	targetsSummary := core.QueueTargetsSummary(targets)
-
-	// Compute right-side available time
-	remCapSec := rt.RemainingCapSecondsForAccount(acc)
-	hrs, basis, hasEst := rt.EstimatedHoursRemaining(acc)
-
-	card := PrecisionCard(c, pal, 16, 14, func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
-			// LEFT: Allocated machine + VRAM & RAM info
-			ui.Column(c).Grow(1).MinWidth(220).Gap(4).Children(func() {
-				leftLED := pal.TextFaint
-				leftTitle := "云端机器与内存"
-				if isRunning {
-					leftLED = pal.Emerald
-				} else if isQueuing || isStarting {
-					leftLED = pal.Amber
-					leftTitle = "正在申请机器"
-				}
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					DrawPrecisionLED(c, leftLED, 10)
-					ui.Text(c, leftTitle).FontSize(12).FontWeight(500).TextColor(pal.TextMuted)
-				})
-
-				if isRunning {
-					shape := "Standard RAM"
-					if core.EffectiveUseHighMem(acc) && !rt.SessionUsedStandardRAM {
-						shape = "High-RAM"
-					}
-					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, rt.ShortGPUName()).FontSize(21).Bold().TextColor(pal.TextPrimary).MaxLines(1)
-						e := pal.Emerald
-						Badge(c, pal, shape, &e)
-					})
-					memLine := fmt.Sprintf("显存 — · %s", shape)
-					if rt.VRAMTotalMB > 0 && rt.RAMTotalMB > 0 {
-						memLine = fmt.Sprintf("显存 %.1f/%.1f GB · 内存 %.1f/%.0f GB",
-							float64(rt.VRAMUsedMB)/1024.0, float64(rt.VRAMTotalMB)/1024.0,
-							float64(rt.RAMUsedMB)/1024.0, float64(rt.RAMTotalMB)/1024.0)
-					} else if rt.VRAMTotalMB > 0 {
-						memLine = fmt.Sprintf("显存 %.1f/%.1f GB · %s",
-							float64(rt.VRAMUsedMB)/1024.0, float64(rt.VRAMTotalMB)/1024.0, shape)
-					} else if rt.RAMTotalMB > 0 {
-						memLine = fmt.Sprintf("内存 %.1f/%.0f GB · 显存同步中",
-							float64(rt.RAMUsedMB)/1024.0, float64(rt.RAMTotalMB)/1024.0)
-					}
-					ui.Text(c, memLine).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				} else if isQueuing || isStarting {
-					tgt := rt.Phase.TargetsSummary
-					if tgt == "" {
-						tgt = targetsSummary
-					}
-					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, tgt).FontSize(19).Bold().TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
-						a := pal.Amber
-						if rt.Phase.QueuePersistent {
-							Badge(c, pal, fmt.Sprintf("守候 第%d轮", max(1, rt.Phase.QueueAttempt)), &a)
-						} else if isQueuing {
-							Badge(c, pal, fmt.Sprintf("第 %d/%d 轮", max(1, rt.Phase.QueueAttempt), max(1, rt.Phase.QueueMax)), &a)
-						}
-					})
-					sub := "正在向官方申请显卡与内存…"
-					if rt.Phase.Detail != "" {
-						sub = rt.Phase.Detail
-					}
-					ui.Text(c, sub).FontSize(12).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				} else {
-					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "未分配机器").FontSize(19).Bold().TextColor(pal.TextMuted).MaxLines(1)
-						Badge(c, pal, "已停机", nil)
-					})
-					preCol := pal.TextMuted
-					if acc.DeployRecipe.IsVideoComfy() && !acc.UseGoogleDrive {
-						preCol = pal.Amber
-					}
-					ui.Text(c, core.PrelaunchSummary(acc)).FontSize(12).FontFeatures("tnum").TextColor(preCol).MaxLines(1).Ellipsis("…")
-				}
-			})
-
-			// CENTER: Unmistakable Power Status & Live Stopwatch Button (click when offline to start)
-			centerBg := pal.SubtleBg
-			centerBorder := WithAlpha(pal.Amber, 0.44)
-			iconBg := WithAlpha(pal.TextFaint, 0.14)
-			iconCol := pal.TextMuted
-			stateLbl := "已关机"
-			stateCol := pal.TextPrimary
-			subBadge := "点击开机"
-			subBadgeCol := pal.Amber
-			watchText := "00:00:00"
-			watchCol := pal.TextFaint
-			clickable := !isCooling && m.Svc.ViewState().CLIInstalled
-			var onCenterClick func()
-
-			if isRunning {
-				centerBg = WithAlpha(pal.Emerald, 0.13)
-				centerBorder = WithAlpha(pal.Emerald, 0.50)
-				iconBg = WithAlpha(pal.Emerald, 0.22)
-				iconCol = pal.Emerald
-				stateLbl = "已开机"
-				stateCol = pal.Emerald
-				subBadge = "点此关机"
-				subBadgeCol = pal.Coral
-				watchText = core.FormatStopwatch(rt.SessionUptimeSec)
-				watchCol = pal.TextPrimary
-				clickable = true
-				onCenterClick = func() { m.Svc.RequestConfirmStop(acc.ID) }
-			} else if isQueuing || isStarting {
-				centerBg = WithAlpha(pal.Amber, 0.13)
-				centerBorder = WithAlpha(pal.Amber, 0.48)
-				iconBg = WithAlpha(pal.Amber, 0.22)
-				iconCol = pal.Amber
-				if rt.Phase.QueuePersistent {
-					stateLbl = "守候中"
-				} else if isQueuing {
-					stateLbl = "抢卡中"
-				} else {
-					stateLbl = "开机中"
-				}
-				stateCol = pal.Amber
-				subBadge = "等待中"
-				subBadgeCol = pal.Amber
-				waitSec := 0
-				if !rt.QueueStartedAt.IsZero() {
-					waitSec = max(0, int(time.Since(rt.QueueStartedAt).Seconds()))
-				}
-				watchText = core.FormatStopwatch(waitSec)
-				watchCol = pal.TextPrimary
-				clickable = isQueuing
-				if isQueuing {
-					subBadge = "点此取消"
-					onCenterClick = func() { m.Svc.CancelQueue(acc.ID) }
-				}
-			} else if isStopping {
-				centerBg = WithAlpha(pal.Coral, 0.12)
-				centerBorder = WithAlpha(pal.Coral, 0.42)
-				iconBg = WithAlpha(pal.Coral, 0.20)
-				iconCol = pal.Coral
-				stateLbl = "关机中"
-				stateCol = pal.Coral
-				subBadge = "释放中"
-				subBadgeCol = pal.Coral
-				watchText = core.FormatStopwatch(rt.SessionUptimeSec)
-				watchCol = pal.TextMuted
-				clickable = false
-			} else {
-				if !clickable {
-					centerBorder = pal.SubtleBorder
-					subBadge = "暂不可用"
-					subBadgeCol = pal.TextFaint
-				} else {
-					onCenterClick = func() { m.Svc.DeployNow(acc.ID) }
-				}
-			}
-
-			powerEl := ui.Row(c).Width(256).Padding(10, 14).Radius(13).
-				AlignItems(ui.Center).Gap(12)
-			if clickable && powerEl.Hovered() {
-				if isRunning {
-					centerBg = WithAlpha(pal.Coral, 0.14)
-					centerBorder = WithAlpha(pal.Coral, 0.56)
-					iconBg = WithAlpha(pal.Coral, 0.22)
-					iconCol = pal.Coral
-					stateCol = pal.Coral
-				} else if isQueuing {
-					centerBg = WithAlpha(pal.Coral, 0.13)
-					centerBorder = WithAlpha(pal.Coral, 0.52)
-				} else {
-					centerBg = WithAlpha(pal.Amber, 0.10)
-					centerBorder = WithAlpha(pal.Amber, 0.65)
-				}
-			}
-			powerEl.Background(centerBg).Border(1.2, centerBorder)
-			if clickable && onCenterClick != nil {
-				powerEl.Cursor(ui.CursorPointer).OnClick(onCenterClick)
-			}
-			powerEl.Children(func() {
-				// Crisp circular power emblem
-				ui.Row(c).Width(38).Height(38).Radius(19).Background(iconBg).Border(1, WithAlpha(iconCol, 0.45)).
-					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-					ui.Text(c, "⏻").FontSize(18).Bold().TextColor(iconCol)
-				})
-				ui.Column(c).Grow(1).Gap(2).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-						ui.Text(c, stateLbl).FontSize(15).Bold().TextColor(stateCol).MaxLines(1)
-						ui.Spacer(c)
-						ui.Text(c, subBadge).FontSize(11).FontWeight(600).TextColor(subBadgeCol).MaxLines(1)
-					})
-					ui.Text(c, watchText).FontSize(20).Bold().FontFeatures("tnum").TextColor(watchCol).MaxLines(1)
-				})
-			})
-
-			// RIGHT: Available time (remaining session cap + estimated balance runtime)
-			ui.Column(c).Grow(1).MinWidth(220).AlignItems(ui.End).Gap(4).Children(func() {
-				rightLED := pal.TextFaint
-				rightTitle := "预计可用时间"
-				if isRunning {
-					rightTitle = "本轮可用时间"
-					rightLED = pal.Emerald
-					if remCapSec < 2*3600 {
-						rightLED = pal.Amber
-					}
-				}
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, rightTitle).FontSize(12).FontWeight(500).TextColor(pal.TextMuted)
-					DrawPrecisionLED(c, rightLED, 10)
-				})
-
-				if isRunning {
-					remCol := pal.TextPrimary
-					if remCapSec < 2*3600 {
-						remCol = pal.Amber
-					}
-					ui.Row(c).Gap(5).AlignItems(ui.End).Children(func() {
-						ui.Text(c, core.FormatDuration(remCapSec)).FontSize(21).Bold().FontFeatures("tnum").TextColor(remCol).MaxLines(1)
-						ui.Text(c, "剩余").FontSize(12).TextColor(pal.TextMuted).Padding(0, 0, 2, 0)
-					})
-					detail := fmt.Sprintf("单次上限 %dh", acc.MaxSessionHours())
-					if hasEst {
-						detail = fmt.Sprintf("余额可跑约 %.0fh · 上限 %dh", hrs, acc.MaxSessionHours())
-					}
-					if acc.AutoShutdownEnabled && !rt.ActivitySignal.IsBusy() {
-						effMins := rt.EffectiveSessionIdleTimeout(acc)
-						remIdle := max(0, (rt.RemainingIdleSeconds(effMins)+59)/60)
-						detail = fmt.Sprintf("余额可跑 %.0fh · 空闲停卡 %dm", hrs, remIdle)
-						if !hasEst {
-							detail = fmt.Sprintf("空闲停卡倒计时 %d 分钟", remIdle)
-						}
-					}
-					ui.Text(c, detail).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				} else {
-					if rt.LastUsageFetchAt == nil {
-						if rt.LastError != "" {
-							ui.Text(c, "—").FontSize(21).Bold().TextColor(pal.TextMuted)
-							ui.Text(c, "点数读取失败 · 可在菜单栏点立即刷新").FontSize(12).TextColor(pal.Amber).MaxLines(1).Ellipsis("…")
-						} else {
-							ui.Text(c, "读取中…").FontSize(19).Bold().TextColor(pal.TextMuted).MaxLines(1)
-							ui.Text(c, "正在读取账号点数与运行状态").FontSize(12).TextColor(pal.TextFaint).MaxLines(1).Ellipsis("…")
-						}
-					} else {
-						if hasEst {
-							ui.Row(c).Gap(4).AlignItems(ui.End).Children(func() {
-								ui.Textf(c, "%.0f", hrs).FontSize(21).Bold().FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
-								ui.Text(c, "小时").FontSize(12.5).FontWeight(500).TextColor(pal.TextMuted).Padding(0, 0, 2, 0)
-							})
-						} else if acc.IsFreeOnly() {
-							ui.Text(c, "免费池 · 12h").FontSize(19).Bold().TextColor(pal.TextPrimary).MaxLines(1)
-						} else {
-							ui.Text(c, "0.0 CU").FontSize(19).Bold().FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
-						}
-						subRight := fmt.Sprintf("当前未扣点 · 0.00 CU/h（按 %s 估）", basis)
-						if !hasEst {
-							subRight = "当前未扣点 · 0.00 CU/h"
-						}
-						subRightCol := pal.TextFaint
-						if rt.CURatePerHour > 0 {
-							subRight = fmt.Sprintf("Colab 网页端扣点中 · %.2f CU/h", rt.CURatePerHour)
-							subRightCol = pal.Amber
-						}
-						ui.Text(c, subRight).FontSize(12).FontFeatures("tnum").TextColor(subRightCol).MaxLines(1).Ellipsis("…")
-					}
-				}
-			})
-		})
-	})
-	if isRunning {
-		card.Draw(func(p *ui.Painter, r ui.Rect) {
-			p.FillRadialGradient(r, ui.RadialGradient{
-				Center: ui.Point{X: 0.5, Y: 0.5},
-				Radius: max(r.W, r.H) * 0.48,
-				Stops: []ui.GradientStop{
-					{Color: WithAlpha(pal.Emerald, 0.07), At: 0.0},
-					{Color: WithAlpha(pal.Emerald, 0.0), At: 1.0},
-				},
-			}, 16)
-		})
-	}
 }

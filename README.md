@@ -87,13 +87,13 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 Open **Apple menu → About This Mac** to choose your download.
 
-| What you see | v0.3.30 download |
+| What you see | v0.3.31 download |
 | --- | --- |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.30/Colab-Tools-v0.3.30-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.30/Colab-Tools-v0.3.30-macOS-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-x86_64.zip) |
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it (future updates download and verify silently in the background; click **Restart to update** in the top-right corner when ready without stopping running cloud GPUs).
-2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-center **Power button** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
+2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-left **Cloud Power orb** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
 
 > **Signature note:** Community builds are self-signed. On first launch, right-click → **Open** (or run `xattr -cr "/Applications/Colab Tools.app"`).
 

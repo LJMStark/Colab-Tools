@@ -1298,39 +1298,45 @@ func SessionEffectiveProfile(acc AccountProfile, rt AccountRuntimeState) Account
 	return eff
 }
 
+// PrelaunchRateEstimate returns a concise estimated hourly CU rate string for an account's priority targets.
+func PrelaunchRateEstimate(acc AccountProfile) string {
+	targets := EffectiveQueueTargets(acc)
+	if acc.IsFreeOnly() {
+		if acc.Tier == TierFree && len(acc.EligibleAccelerators) == 0 {
+			return "免费池"
+		}
+		return "免费池/约 1.3 CU/h"
+	}
+	if len(targets) == 0 {
+		return "费率待定"
+	}
+	var rates []string
+	seenRate := map[string]bool{}
+	for _, t := range targets {
+		if len(rates) >= 2 {
+			break
+		}
+		r := EstimatedHourlyCU(string(t))
+		var s string
+		if r == math.Trunc(r) {
+			s = fmt.Sprintf("%.0f", r)
+		} else {
+			s = fmt.Sprintf("%.1f", r)
+		}
+		if seenRate[s] {
+			continue
+		}
+		seenRate[s] = true
+		rates = append(rates, s)
+	}
+	return fmt.Sprintf("约 %s CU/h", strings.Join(rates, "/"))
+}
+
 // PrelaunchSummary returns a concise plain-Chinese pre-start overview: priority GPUs, estimated CU/h, and output destination.
 func PrelaunchSummary(acc AccountProfile) string {
 	targets := EffectiveQueueTargets(acc)
 	tgtText := QueueTargetsSummary(targets)
-	rateText := "费率待定"
-	if acc.IsFreeOnly() {
-		if acc.Tier == TierFree && len(acc.EligibleAccelerators) == 0 {
-			rateText = "免费池"
-		} else {
-			rateText = "免费池/约 1.3 CU/h"
-		}
-	} else if len(targets) > 0 {
-		var rates []string
-		seenRate := map[string]bool{}
-		for _, t := range targets {
-			if len(rates) >= 2 {
-				break
-			}
-			r := EstimatedHourlyCU(string(t))
-			var s string
-			if r == math.Trunc(r) {
-				s = fmt.Sprintf("%.0f", r)
-			} else {
-				s = fmt.Sprintf("%.1f", r)
-			}
-			if seenRate[s] {
-				continue
-			}
-			seenRate[s] = true
-			rates = append(rates, s)
-		}
-		rateText = fmt.Sprintf("约 %s CU/h", strings.Join(rates, "/"))
-	}
+	rateText := PrelaunchRateEstimate(acc)
 	dest := "纯开机"
 	switch {
 	case acc.EnableLLMModule || acc.DeployRecipe == RecipeLLMProxy:

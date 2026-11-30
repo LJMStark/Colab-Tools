@@ -3,6 +3,13 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.31] - 2026-11-30
+
+### UI & Visual Redesign
+- **macOS 原生毛玻璃与无硬边通透视觉体系**：主窗口启用 macOS `VibrancyUnderWindow` 原生毛玻璃、菜单栏托盘接入原生 `NSPopover` 毛玻璃并叠轻度护眼遮罩（深浅色主题自动适配）；全局卡片、按钮、芯片与徽章去除冗余硬边框，卡片右上角徽章统一收为低饱和中性灰，配以 8 枚纤细线框微图标。
+- **主页升级为 4×2 监控/操控分层矩阵**：取消顶部全宽冗余电源横条，悬浮导航下直接呈现上排 4 卡实时监控（发光玻璃电源圆球、GPU 蓝绿阶梯柱图、显存暖金渐隐折线、CU 余额占比细条）与下排 4 卡操控台（画布与产出微光进度环、当前任务分组菜单、挑卡与守候顺位细条、空闲自动关机 `关 / 10m / 15m / 40m` 四枚无框柔和胶囊）。
+- **无框极简云端机器清单与全站统一收口**：底部运行中机器表取消外卡与行硬框，采用等宽右对齐数字、纤细胶囊显存条与轻量文字操作链；记录、账号、设置、开箱向导与弹窗同步去硬边对齐质感。
+
 ## [0.3.30] - 2026-11-30
 
 ### Added & Improved

@@ -38,7 +38,7 @@ func (m *MainUI) renderSmartStrategyDetails(c *ui.Context, pal Palette, acc core
 		note = "当前方案已按显存需求自动匹配稳妥顺位，不会误开不兼容显卡。"
 	}
 
-	ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).AlignItems(ui.Center).Gap(8).Children(func() {
+	ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).AlignItems(ui.Center).Gap(8).Children(func() {
 		DrawPrecisionLED(c, pal.Amber, 10)
 		ui.Text(c, note).FontSize(12).TextColor(noteCol).Grow(1)
 	})
@@ -415,7 +415,7 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 
 	if m.ShowAddAccPanel {
 		SectionCard(c, pal, "通过 Google 官方 OAuth2 绑定新账号", "", func() {
-			ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).AlignItems(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "本机终端若已登录过 google-colab-cli，可直接一键导入：").FontSize(12).TextColor(pal.TextMuted).Grow(1)
 				SmallActionButton(c, pal, "导入终端已登账号", nil, !vs.CLIInstalled || vs.IsImportingDefault, func() {
 					go func() {
@@ -656,7 +656,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 				ui.Text(c, "界面外观").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 				ui.Text(c, "默认跟随系统深浅色自动切换").FontSize(12).TextColor(pal.TextMuted)
 			})
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow).Gap(2).Shrink(0).Children(func() {
+			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
 				for _, o := range [][2]string{{"system", "跟随系统"}, {"dark", "深色"}, {"light", "浅色"}} {
 					k, lbl := o[0], o[1]
 					ChipToggle(c, pal, lbl, vs.ThemePreference == k, false, func() {
@@ -673,7 +673,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 				ui.Text(c, "顶部菜单栏状态显示").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 				ui.Text(c, "控制顶部菜单栏图标旁是否显示运行卡数与点数（macOS）").FontSize(12).TextColor(pal.TextMuted)
 			})
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow).Gap(2).Shrink(0).Children(func() {
+			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
 				cur := vs.StatusBarMode
 				if cur == "" {
 					cur = core.StatusBarCompact

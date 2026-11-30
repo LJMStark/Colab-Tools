@@ -55,18 +55,14 @@ func (p *PopoverUI) View(c *ui.Context) {
 	}
 	pal := PaletteFor(dark)
 
-	ui.Column(c).Fill().LinearGradient(ui.LinearGradient{
-		From:  pal.BgTop,
-		To:    pal.BgBottom,
-		Angle: 180,
-	}).Children(func() {
+	ApplyWindowBackdrop(c, ui.Column(c).Fill(), pal).Children(func() {
 		p.renderHeader(c, pal)
-		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+		ui.Box(c).FillWidth().Height(1).Background(pal.RowDivider)
 
 		accounts := p.Svc.AccountsSnapshot()
 		if len(accounts) >= 2 {
 			p.renderAccountStrip(c, pal, accounts)
-			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+			ui.Box(c).FillWidth().Height(1).Background(pal.RowDivider)
 		}
 
 		ui.Scroll(c).FillWidth().Grow(1).Children(func() {
@@ -95,7 +91,7 @@ func (p *PopoverUI) View(c *ui.Context) {
 			})
 		})
 
-		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+		ui.Box(c).FillWidth().Height(1).Background(pal.RowDivider)
 		p.renderFooter(c, pal)
 	})
 }
@@ -488,11 +484,9 @@ func popoverIconButton(c *ui.Context, pal Palette, iconName string, onClick func
 
 	top := pal.SubtleBg
 	if el.Hovered() {
-		top = pal.CardTop
+		top = pal.SubtleHoverBg
 	}
-	el.Background(top).
-		Border(1, pal.SubtleBorder).
-		InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight)
+	el.Background(top)
 	if onClick != nil {
 		el.Cursor(ui.CursorPointer).OnClick(onClick)
 	}

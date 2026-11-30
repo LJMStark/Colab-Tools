@@ -43,6 +43,7 @@ func main() {
 				MinHeight:     660,
 				StateKey:      "colab-tools-main-console",
 				TitleBarStyle: mygo.TitleBarHidden,
+				Vibrancy:      mygo.VibrancyUnderWindow,
 				Content:       ui.View(mainUI.View),
 			})
 			mainWin.OnClose(func(e *mygo.CloseEvent) {

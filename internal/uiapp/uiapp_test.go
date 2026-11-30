@@ -100,6 +100,7 @@ func makeDemoService(section app.MainSection, onboarding, idleHome bool) *app.Se
 	rt1.RAMTotalMB = 85504
 	rt1.GPUUtilPercent = 86
 	rt1.GPUUtilHistory = []float64{42, 68, 84, 92, 88, 76, 85, 91, 89, 82, 88, 86, 84}
+	rt1.VRAMHistory = []float64{46, 51, 56, 55, 58, 57, 57}
 	rt1.SessionUptimeSec = 1*3600 + 18*60
 	rt1.WorkloadName = "H3 Flash 极速版"
 	rt1.WorkloadDetail = "H3 Flash 极速版 · 成片直存 Drive"
@@ -268,11 +269,11 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	cleanIdleUI.ForceTheme = "dark"
 	cleanIdleTester := ui.NewTester(cleanIdleUI.View, 1160, 760)
 	for _, want := range []string{
-		"CU 余额与速率", "实时负载", "当前任务", "空闲自动关机", "挑卡与守候",
-		"调整策略与进阶选项", "›", "点击开机", "账单 ›", "H3 Flash 极速版", "切换任务方案",
+		"云端电源", "GPU", "显存", "CU 余额", "画布与产出", "当前任务", "挑卡与守候", "空闲关机",
+		"调整策略 ›", "点击开机", "账单 ›", "H3 Flash 极速版", "切换任务方案", "关", "10m", "15m", "40m",
 	} {
 		if !cleanIdleTester.HasText(want) {
-			t.Fatalf("missing %q on standby 3x2 dashboard: %q", want, cleanIdleTester.Texts())
+			t.Fatalf("missing %q on standby 4x2 dashboard: %q", want, cleanIdleTester.Texts())
 		}
 	}
 	for _, unwanted := range []string{"算力续航", "本机通道", "更多玩法", "账号与运行机器", "运行中的云端机器"} {
@@ -344,7 +345,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if acc, _ := idleSvc.SelectedAccount(); acc.H3Variant != core.H3VariantOriginal {
 		t.Fatalf("expected H3 original variant, got %q", acc.H3Variant)
 	}
-	if err := idleTester.Click("调整策略与进阶选项"); err != nil {
+	if err := idleTester.Click("调整策略 ›"); err != nil {
 		t.Fatalf("click open overlay options failed: %v", err)
 	}
 	for _, want := range []string{
@@ -444,11 +445,11 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 
 	for _, want := range []string{
 		"2374.8", "Personal", "G4 → A100", "2轮保底 L4", "开 ComfyUI", "后台",
-		"CU 余额与速率", "实时负载", "当前任务", "空闲自动关机", "挑卡与守候",
-		"调整策略与进阶选项", "点此关机", "账单 ›", "账号与运行机器 (3 账号 · 2 台运行中)",
+		"云端电源", "GPU", "显存", "CU 余额", "画布与产出", "当前任务", "挑卡与守候", "空闲关机",
+		"调整策略 ›", "点此关机", "账单 ›", "账号与运行机器 (3 账号 · 2 台运行中)",
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("missing %q on running 3x2 dashboard: %q", want, tt.Texts())
+			t.Fatalf("missing %q on running 4x2 dashboard: %q", want, tt.Texts())
 		}
 	}
 	for _, unwanted := range []string{"算力续航", "本机通道", "更多玩法", "账号与活跃会话", "运行中的云端机器 (2)"} {
@@ -672,7 +673,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	pqUI := uiapp.NewMainUI(pqSvc)
 	pqUI.ForceTheme = "dark"
 	pqTester := ui.NewTester(pqUI.View, 1160, 760)
-	if err := pqTester.Click("调整策略与进阶选项"); err != nil {
+	if err := pqTester.Click("调整策略 ›"); err != nil {
 		t.Fatalf("click 调整策略与进阶选项 failed: %v", err)
 	}
 	if !pqTester.HasText("抢不到就持续守候（低频挂机，最长 8 小时）") {
@@ -773,8 +774,8 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	offUI := uiapp.NewMainUI(offSvc)
 	offUI.ForceTheme = "dark"
 	offTester := ui.NewTester(offUI.View, 1160, 820)
-	if !offTester.HasText("已关机") || !offTester.HasText("点击开机") || !offTester.HasText("00:00:00") || !offTester.HasText("未分配机器") || !offTester.HasText("预计可用时间") || !offTester.HasText("上次云端机器已被 Google 自动回收停机") {
-		t.Fatalf("missing offline power hero strip or reclaim banner elements: %q", offTester.Texts())
+	if !offTester.HasText("已关机") || !offTester.HasText("点击开机") || !offTester.HasText("00:00:00") || !offTester.HasText("CU/h") || !offTester.HasText("337h") || !offTester.HasText("上次云端机器已被 Google 自动回收停机") {
+		t.Fatalf("missing offline power hero card or reclaim banner elements: %q", offTester.Texts())
 	}
 	if offTester.HasText("待机就绪") || offTester.HasText("已配齐") {
 		t.Fatalf("offline dashboard must not show misleading 待机就绪/已配齐 labels: %q", offTester.Texts())
@@ -784,8 +785,8 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	runHeroUI := uiapp.NewMainUI(runHeroSvc)
 	runHeroUI.ForceTheme = "dark"
 	runHeroTester := ui.NewTester(runHeroUI.View, 1160, 820)
-	if !runHeroTester.HasText("已开机") || !runHeroTester.HasText("01:18:00") || !runHeroTester.HasText("本轮可用时间") || !runHeroTester.HasText("内存 18.0/84 GB") {
-		t.Fatalf("missing running power hero strip stopwatch/RAM/available-time elements: %q", runHeroTester.Texts())
+	if !runHeroTester.HasText("已开机") || !runHeroTester.HasText("01:18:00") || !runHeroTester.HasText("剩 22h 42m") || !runHeroTester.HasText("已用 45.8 GB · 内存 18/84G") {
+		t.Fatalf("missing running power hero / VRAM card stopwatch/RAM/available-time elements: %q", runHeroTester.Texts())
 	}
 	openPop := uiapp.NewPopoverUI(openSvc)
 	openPop.ForceTheme = "dark"
@@ -893,6 +894,18 @@ func TestExportOfficialShowcasePreviews(t *testing.T) {
 	popSingle := uiapp.NewPopoverUI(singleSvc)
 	popSingle.ForceTheme = "dark"
 	renderPNG(t, popSingle.View, 420, 560, filepath.Join(outDir, "preview-dashboard.png"))
+
+	if extraDir := os.Getenv("EXPORT_UI_V2_EXTRA_DIR"); extraDir != "" {
+		runLight := uiapp.NewMainUI(runSvc)
+		runLight.PreviewMode = true
+		runLight.ForceTheme = "light"
+		renderPNG(t, runLight.View, 1160, 760, filepath.Join(extraDir, "preview-light-1160x760.png"))
+
+		runMin := uiapp.NewMainUI(runSvc)
+		runMin.PreviewMode = true
+		runMin.ForceTheme = "dark"
+		renderPNG(t, runMin.View, 980, 660, filepath.Join(extraDir, "preview-min-980x660.png"))
+	}
 }
 
 func TestConcurrentBackgroundMutationsAndUIRenderNoRace(t *testing.T) {
@@ -1055,8 +1068,8 @@ func TestV0323RunningMachinesCardAndWebStopGuideModal(t *testing.T) {
 	tester := ui.NewTester(m.View, 1160, 880)
 	for _, want := range []string{
 		"运行中的云端机器 (2)",
-		"实时总扣点 13.87 CU/h",
-		"本软件",
+		"总扣点 13.87 CU/h",
+		"H3 Flash 极速版",
 		"需去网页关",
 		"A100 · High-RAM",
 		"T4 · High-RAM",
@@ -1074,7 +1087,7 @@ func TestV0323RunningMachinesCardAndWebStopGuideModal(t *testing.T) {
 	svc.Settings.Accounts = append(svc.Settings.Accounts, dupAcc)
 	svc.Runtime[dupAcc.ID] = rt
 	dupTester := ui.NewTester(m.View, 980, 960)
-	if !dupTester.HasText("账号与运行机器 (2 账号 · 2 台运行中)") || !dupTester.HasText("实时总扣点 13.87 CU/h") || !dupTester.HasText("需去网页关") {
+	if !dupTester.HasText("账号与运行机器 (2 账号 · 2 台运行中)") || !dupTester.HasText("总扣点 13.87 CU/h") || !dupTester.HasText("需去网页关") {
 		t.Fatalf("expected duplicate email account deduplicated to 2 machines & 13.87 CU/h in unified table, got %q", dupTester.Texts())
 	}
 	svc.Settings.Accounts = []core.AccountProfile{acc}
@@ -1124,14 +1137,14 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
 	tPending := ui.NewTester(m.View, 1160, 820)
-	if !tPending.HasText("读取中…") || !tPending.HasText("正在读取点数与运行状态") {
+	if !tPending.HasText("读取中…") || !tPending.HasText("正在读取点数…") {
 		t.Fatalf("expected loading state before first usage fetch, got %q", tPending.Texts())
 	}
-	if tPending.HasText("当前未扣点 · 0.00 CU/h") {
-		t.Fatalf("must NOT show 当前未扣点 before first usage fetch: %q", tPending.Texts())
+	if tPending.HasText("0.00 CU/h · 未扣点") {
+		t.Fatalf("must NOT show 未扣点 before first usage fetch: %q", tPending.Texts())
 	}
-	if !tPending.HasText("优先抢 A100 高配 → A100 标准 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("成片存 Google Drive") {
-		t.Fatalf("expected prelaunch overview next to power button, got %q", tPending.Texts())
+	if !tPending.HasText("A100 高配 → A100 标准 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("成片存 Drive") {
+		t.Fatalf("expected prelaunch GPU strategy, CU/h rate & Drive destination on 4x2 home, got %q", tPending.Texts())
 	}
 
 	// 2. OAuth binding panel must NOT force choosing among 6 subscription tier buttons
@@ -1173,7 +1186,7 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	svc.Runtime[acc.ID] = rt
 
 	tRun := ui.NewTester(m.View, 1160, 820)
-	for _, want := range []string{"临时盘·1条(关机清)", "最新：first_clip.mp4", "预览", "下载"} {
+	for _, want := range []string{"临时盘·1条(关机清)", "临时盘 · first_clip.mp4", "预览", "下载"} {
 		if !tRun.HasText(want) {
 			t.Fatalf("missing %q on running video output card: %q", want, tRun.Texts())
 		}
@@ -1266,7 +1279,7 @@ func TestCustomH3TaskConfigAndGPUStrategyOverlaysAreSeparated(t *testing.T) {
 	// 2. Card 6 "调整策略与进阶选项" opens pure GPU Strategy modal without task-specific inputs
 	m.ShowTaskConfig = false
 	tt2 := ui.NewTester(m.View, 1160, 860)
-	if err := tt2.Click("调整策略与进阶选项"); err != nil {
+	if err := tt2.Click("调整策略 ›"); err != nil {
 		t.Fatalf("click 调整策略与进阶选项 failed: %v", err)
 	}
 	if !tt2.HasText("显卡策略与守候") || !tt2.HasText("显卡怎么挑") {

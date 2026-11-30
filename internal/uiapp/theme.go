@@ -17,6 +17,8 @@ var (
 	appIconBitmap     *ui.Bitmap
 	svgToolbarRefresh *ui.SVG
 	svgToolbarPlay    *ui.SVG
+	svgPowerSymbol    *ui.SVG
+	cardIcons         map[string]*ui.SVG
 )
 
 func init() {
@@ -32,6 +34,51 @@ func init() {
 	svgToolbarPlay = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" stroke="none">
   <path d="M7.5 5.4C7.5 4.55 8.43 4.03 9.15 4.48L19.45 10.98C20.12 11.4 20.12 12.38 19.45 12.8L9.15 19.3C8.43 19.75 7.5 19.23 7.5 18.38V5.4Z"/>
 </svg>`))
+	svgPowerSymbol = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3.5V11"/>
+  <path d="M7.05 6.45A7.5 7.5 0 1 0 16.95 6.45"/>
+</svg>`))
+	cardIcons = map[string]*ui.SVG{
+		"power": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M13 2.5L4.8 13.4H12L11 21.5L19.2 10.6H12L13 2.5Z"/>
+</svg>`)),
+		"gpu": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="6" y="6" width="12" height="12" rx="2.5"/>
+  <rect x="9.5" y="9.5" width="5" height="5" rx="1"/>
+  <path d="M9 2.5V6M15 2.5V6M9 18V21.5M15 18V21.5M2.5 9H6M2.5 15H6M18 9H21.5M18 15H21.5"/>
+</svg>`)),
+		"vram": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3" y="6.5" width="18" height="11" rx="2.5"/>
+  <path d="M7.5 10.5V13.5M12 10.5V13.5M16.5 10.5V13.5"/>
+</svg>`)),
+		"cu": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <ellipse cx="12" cy="7" rx="7" ry="3.2"/>
+  <path d="M5 7V12C5 13.77 8.13 15.2 12 15.2C15.87 15.2 19 13.77 19 12V7"/>
+  <path d="M5 12V17C5 18.77 8.13 20.2 12 20.2C15.87 20.2 19 18.77 19 17V12"/>
+</svg>`)),
+		"canvas": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="3.5" y="4.5" width="17" height="15" rx="2.8"/>
+  <circle cx="9" cy="9.5" r="1.5"/>
+  <path d="M4.5 16.8L9.6 12.2L13.4 15.6L16.2 13L19.5 16.2"/>
+</svg>`)),
+		"task": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3.5L20 7.8L12 12.1L4 7.8L12 3.5Z"/>
+  <path d="M4 12.2L12 16.5L20 12.2"/>
+  <path d="M4 16.5L12 20.8L20 16.5"/>
+</svg>`)),
+		"strategy": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M4 7H14M18 7H20"/>
+  <circle cx="16" cy="7" r="2"/>
+  <path d="M4 12H8M12 12H20"/>
+  <circle cx="10" cy="12" r="2"/>
+  <path d="M4 17H13M17 17H20"/>
+  <circle cx="15" cy="17" r="2"/>
+</svg>`)),
+		"idle": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="8.5"/>
+  <path d="M12 7.5V12.2L15 14"/>
+</svg>`)),
+	}
 }
 
 // TrayIconPNG generates a crisp 36x36 monochrome template PNG for the macOS menu bar.
@@ -69,9 +116,12 @@ type Palette struct {
 	Dark                   bool
 	BgTop                  ui.Color
 	BgBottom               ui.Color
+	VibrancyScrimTop       ui.Color
+	VibrancyScrimBottom    ui.Color
 	CardBg                 ui.Color
 	CardTop                ui.Color
 	CardBottom             ui.Color
+	ModalBg                ui.Color
 	CardBorderTop          ui.Color
 	CardBorderBottom       ui.Color
 	CardInnerTopLight      ui.Color
@@ -80,6 +130,7 @@ type Palette struct {
 	RecessedBorder         ui.Color
 	RecessedInnerShadow    ui.Color
 	SubtleBg               ui.Color
+	SubtleHoverBg          ui.Color
 	SubtleBorder           ui.Color
 	DisabledBg             ui.Color
 	DisabledBorder         ui.Color
@@ -111,91 +162,155 @@ func PaletteFor(dark bool) Palette {
 	if dark {
 		return Palette{
 			Dark:                   true,
-			BgTop:                  ui.RGB(34, 32, 28),
-			BgBottom:               ui.RGB(24, 23, 20),
-			CardBg:                 ui.RGB(40, 38, 34),
-			CardTop:                ui.RGB(45, 42, 37),
-			CardBottom:             ui.RGB(36, 34, 30),
-			CardBorderTop:          ui.RGBA(255, 255, 255, 0.14),
-			CardBorderBottom:       ui.RGBA(255, 255, 255, 0.04),
-			CardInnerTopLight:      ui.RGBA(255, 255, 255, 0.09),
-			CardShadow:             ui.RGBA(0, 0, 0, 0.34),
-			RecessedBg:             ui.RGB(23, 21, 18),
-			RecessedBorder:         ui.RGBA(255, 255, 255, 0.06),
-			RecessedInnerShadow:    ui.RGBA(0, 0, 0, 0.36),
-			SubtleBg:               ui.RGBA(255, 255, 255, 0.055),
-			SubtleBorder:           ui.RGBA(255, 255, 255, 0.10),
-			DisabledBg:             ui.RGBA(255, 255, 255, 0.025),
-			DisabledBorder:         ui.RGBA(255, 255, 255, 0.055),
-			RowSelectedBg:          ui.RGBA(255, 255, 255, 0.06),
-			RowSelectedBorder:      ui.RGBA(255, 255, 255, 0.115),
-			RowDivider:             ui.RGBA(255, 255, 255, 0.055),
-			Divider:                ui.RGBA(255, 255, 255, 0.09),
-			TextPrimary:            ui.RGBA(252, 250, 245, 0.94),
-			TextMuted:              ui.RGBA(252, 250, 245, 0.64),
-			TextFaint:              ui.RGBA(252, 250, 245, 0.42),
-			NavBg:                  ui.RGBA(255, 255, 255, 0.075),
-			NavPillBg:              ui.RGBA(252, 250, 245, 0.94),
-			NavPillText:            ui.RGB(24, 22, 20),
-			Emerald:                ui.RGB(48, 209, 132),
-			Amber:                  ui.RGB(245, 166, 35),
-			Sky:                    ui.RGB(90, 168, 255),
-			Coral:                  ui.RGB(240, 96, 86),
-			Cyan:                   ui.RGB(72, 200, 220),
-			Violet:                 ui.RGB(154, 118, 250),
-			PrimaryBtnBg:           ui.RGB(245, 166, 35),
-			PrimaryBtnFg:           ui.RGB(22, 20, 18),
-			PrimaryBtnTop:          ui.RGB(255, 184, 61),
-			PrimaryBtnBottom:       ui.RGB(235, 142, 10),
-			PrimaryBtnBorderTop:    ui.RGB(255, 226, 163),
-			PrimaryBtnBorderBottom: ui.RGB(182, 105, 0),
+			BgTop:                  ui.RGB(62, 48, 29),
+			BgBottom:               ui.RGB(29, 23, 17),
+			VibrancyScrimTop:       ui.RGBA(34, 26, 17, 0.44),
+			VibrancyScrimBottom:    ui.RGBA(20, 16, 12, 0.56),
+			CardBg:                 ui.RGBA(22, 18, 13, 0.44),
+			CardTop:                ui.RGBA(28, 22, 16, 0.46),
+			CardBottom:             ui.RGBA(20, 16, 12, 0.38),
+			ModalBg:                ui.RGBA(36, 30, 23, 0.96),
+			CardBorderTop:          ui.RGBA(255, 246, 230, 0.085),
+			CardBorderBottom:       ui.RGBA(255, 246, 230, 0.025),
+			CardInnerTopLight:      ui.RGBA(255, 246, 230, 0.045),
+			CardShadow:             ui.RGBA(0, 0, 0, 0.22),
+			RecessedBg:             ui.RGBA(14, 11, 8, 0.34),
+			RecessedBorder:         ui.RGBA(255, 246, 230, 0.04),
+			RecessedInnerShadow:    ui.RGBA(0, 0, 0, 0.18),
+			SubtleBg:               ui.RGBA(255, 248, 235, 0.065),
+			SubtleHoverBg:          ui.RGBA(255, 248, 235, 0.12),
+			SubtleBorder:           ui.RGBA(255, 246, 230, 0.07),
+			DisabledBg:             ui.RGBA(255, 248, 235, 0.03),
+			DisabledBorder:         ui.RGBA(255, 246, 230, 0.04),
+			RowSelectedBg:          ui.RGBA(255, 248, 235, 0.055),
+			RowSelectedBorder:      ui.RGBA(255, 246, 230, 0.08),
+			RowDivider:             ui.RGBA(255, 246, 230, 0.045),
+			Divider:                ui.RGBA(255, 246, 230, 0.075),
+			TextPrimary:            ui.RGBA(253, 249, 242, 0.93),
+			TextMuted:              ui.RGBA(250, 243, 230, 0.58),
+			TextFaint:              ui.RGBA(248, 240, 224, 0.38),
+			NavBg:                  ui.RGBA(18, 14, 10, 0.36),
+			NavPillBg:              ui.RGBA(253, 250, 244, 0.95),
+			NavPillText:            ui.RGB(28, 23, 18),
+			Emerald:                ui.RGB(68, 206, 138),
+			Amber:                  ui.RGB(238, 178, 84),
+			Sky:                    ui.RGB(94, 168, 245),
+			Coral:                  ui.RGB(236, 106, 96),
+			Cyan:                   ui.RGB(84, 198, 214),
+			Violet:                 ui.RGB(160, 128, 246),
+			PrimaryBtnBg:           ui.RGB(238, 172, 68),
+			PrimaryBtnFg:           ui.RGB(26, 21, 16),
+			PrimaryBtnTop:          ui.RGB(246, 188, 88),
+			PrimaryBtnBottom:       ui.RGB(224, 152, 46),
+			PrimaryBtnBorderTop:    ui.RGBA(255, 236, 192, 0.55),
+			PrimaryBtnBorderBottom: ui.RGBA(172, 108, 20, 0.45),
 		}
 	}
 	return Palette{
 		Dark:                   false,
-		BgTop:                  ui.RGB(238, 236, 231),
-		BgBottom:               ui.RGB(228, 226, 220),
-		CardBg:                 ui.RGBA(252, 251, 248, 0.95),
-		CardTop:                ui.RGBA(255, 254, 251, 0.96),
-		CardBottom:             ui.RGBA(248, 247, 243, 0.94),
-		CardBorderTop:          ui.RGBA(255, 255, 255, 0.92),
-		CardBorderBottom:       ui.RGBA(24, 22, 18, 0.12),
-		CardInnerTopLight:      ui.RGBA(255, 255, 255, 0.90),
-		CardShadow:             ui.RGBA(24, 22, 18, 0.07),
-		RecessedBg:             ui.RGB(234, 231, 224),
-		RecessedBorder:         ui.RGBA(24, 22, 18, 0.09),
-		RecessedInnerShadow:    ui.RGBA(24, 22, 18, 0.08),
-		SubtleBg:               ui.RGBA(24, 22, 18, 0.045),
-		SubtleBorder:           ui.RGBA(24, 22, 18, 0.09),
-		DisabledBg:             ui.RGBA(24, 22, 18, 0.025),
-		DisabledBorder:         ui.RGBA(24, 22, 18, 0.055),
-		RowSelectedBg:          ui.RGBA(224, 132, 8, 0.08),
-		RowSelectedBorder:      ui.RGBA(224, 132, 8, 0.24),
-		RowDivider:             ui.RGBA(24, 22, 18, 0.055),
-		Divider:                ui.RGBA(24, 22, 18, 0.09),
-		TextPrimary:            ui.RGB(25, 24, 22),
-		TextMuted:              ui.RGBA(25, 24, 22, 0.62),
-		TextFaint:              ui.RGBA(25, 24, 22, 0.42),
-		NavBg:                  ui.RGBA(24, 22, 18, 0.065),
-		NavPillBg:              ui.RGB(34, 32, 29),
+		BgTop:                  ui.RGB(244, 240, 232),
+		BgBottom:               ui.RGB(231, 225, 214),
+		VibrancyScrimTop:       ui.RGBA(248, 244, 236, 0.56),
+		VibrancyScrimBottom:    ui.RGBA(238, 233, 222, 0.64),
+		CardBg:                 ui.RGBA(255, 253, 249, 0.72),
+		CardTop:                ui.RGBA(255, 254, 250, 0.78),
+		CardBottom:             ui.RGBA(250, 247, 240, 0.68),
+		ModalBg:                ui.RGBA(252, 250, 245, 0.97),
+		CardBorderTop:          ui.RGBA(255, 255, 255, 0.75),
+		CardBorderBottom:       ui.RGBA(38, 30, 20, 0.08),
+		CardInnerTopLight:      ui.RGBA(255, 255, 255, 0.65),
+		CardShadow:             ui.RGBA(36, 28, 18, 0.06),
+		RecessedBg:             ui.RGBA(38, 30, 20, 0.05),
+		RecessedBorder:         ui.RGBA(38, 30, 20, 0.06),
+		RecessedInnerShadow:    ui.RGBA(38, 30, 20, 0.05),
+		SubtleBg:               ui.RGBA(38, 30, 20, 0.055),
+		SubtleHoverBg:          ui.RGBA(38, 30, 20, 0.10),
+		SubtleBorder:           ui.RGBA(38, 30, 20, 0.08),
+		DisabledBg:             ui.RGBA(38, 30, 20, 0.03),
+		DisabledBorder:         ui.RGBA(38, 30, 20, 0.05),
+		RowSelectedBg:          ui.RGBA(218, 138, 30, 0.08),
+		RowSelectedBorder:      ui.RGBA(218, 138, 30, 0.18),
+		RowDivider:             ui.RGBA(38, 30, 20, 0.055),
+		Divider:                ui.RGBA(38, 30, 20, 0.085),
+		TextPrimary:            ui.RGB(28, 25, 21),
+		TextMuted:              ui.RGBA(28, 25, 21, 0.58),
+		TextFaint:              ui.RGBA(28, 25, 21, 0.38),
+		NavBg:                  ui.RGBA(38, 30, 20, 0.075),
+		NavPillBg:              ui.RGB(34, 30, 26),
 		NavPillText:            ui.RGB(252, 250, 245),
-		Emerald:                ui.RGB(16, 164, 98),
-		Amber:                  ui.RGB(224, 132, 8),
-		Sky:                    ui.RGB(36, 118, 228),
-		Coral:                  ui.RGB(218, 66, 56),
-		Cyan:                   ui.RGB(16, 148, 174),
-		Violet:                 ui.RGB(122, 82, 230),
-		PrimaryBtnBg:           ui.RGB(245, 166, 35),
-		PrimaryBtnFg:           ui.RGB(22, 20, 18),
-		PrimaryBtnTop:          ui.RGB(255, 178, 46),
-		PrimaryBtnBottom:       ui.RGB(232, 138, 6),
-		PrimaryBtnBorderTop:    ui.RGB(255, 222, 148),
-		PrimaryBtnBorderBottom: ui.RGB(186, 108, 0),
+		Emerald:                ui.RGB(20, 158, 96),
+		Amber:                  ui.RGB(212, 128, 18),
+		Sky:                    ui.RGB(36, 118, 224),
+		Coral:                  ui.RGB(212, 68, 58),
+		Cyan:                   ui.RGB(20, 146, 170),
+		Violet:                 ui.RGB(122, 82, 226),
+		PrimaryBtnBg:           ui.RGB(232, 156, 36),
+		PrimaryBtnFg:           ui.RGB(24, 20, 16),
+		PrimaryBtnTop:          ui.RGB(244, 170, 52),
+		PrimaryBtnBottom:       ui.RGB(220, 136, 18),
+		PrimaryBtnBorderTop:    ui.RGBA(255, 228, 168, 0.7),
+		PrimaryBtnBorderBottom: ui.RGBA(178, 102, 8, 0.45),
 	}
 }
 
 func WithAlpha(c ui.Color, a float32) ui.Color {
 	return ui.RGBA(c.R, c.G, c.B, a)
+}
+
+// ApplyWindowBackdrop configures a root container to blend seamlessly with macOS native Vibrancy
+// when available (explicitly clearing MyGo's opaque theme root fill), or paints a warm bronze/amber
+// ambient frosted-glass fallback when offscreen.
+func ApplyWindowBackdrop(c *ui.Context, el ui.Element, pal Palette) ui.Element {
+	if c.Vibrancy() {
+		c.Root().Background(ui.Transparent)
+		return el.LinearGradient(ui.LinearGradient{
+			From:  pal.VibrancyScrimTop,
+			To:    pal.VibrancyScrimBottom,
+			Angle: 180,
+		}).Draw(func(p *ui.Painter, r ui.Rect) {
+			drawAmbientWarmth(p, r, pal, true)
+		})
+	}
+	return el.LinearGradient(ui.LinearGradient{
+		From:  pal.BgTop,
+		To:    pal.BgBottom,
+		Angle: 180,
+	}).Draw(func(p *ui.Painter, r ui.Rect) {
+		drawAmbientWarmth(p, r, pal, false)
+	})
+}
+
+func drawAmbientWarmth(p *ui.Painter, r ui.Rect, pal Palette, vibrant bool) {
+	if r.W <= 0 || r.H <= 0 {
+		return
+	}
+	topAlpha := float32(0.14)
+	sideAlpha := float32(0.08)
+	if !pal.Dark {
+		topAlpha = 0.08
+		sideAlpha = 0.045
+	}
+	if vibrant {
+		topAlpha *= 0.48
+		sideAlpha *= 0.45
+	}
+	p.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.24, Y: 0.14},
+		Radius: max(r.W, r.H) * 0.68,
+		Stops: []ui.GradientStop{
+			{Color: WithAlpha(pal.Amber, topAlpha), At: 0.0},
+			{Color: WithAlpha(pal.Amber, topAlpha*0.35), At: 0.48},
+			{Color: WithAlpha(pal.Amber, 0.0), At: 1.0},
+		},
+	}, 0)
+	p.FillRadialGradient(r, ui.RadialGradient{
+		Center: ui.Point{X: 0.84, Y: 0.78},
+		Radius: max(r.W, r.H) * 0.56,
+		Stops: []ui.GradientStop{
+			{Color: WithAlpha(pal.Amber, sideAlpha), At: 0.0},
+			{Color: WithAlpha(pal.Amber, 0.0), At: 1.0},
+		},
+	}, 0)
 }
 
 func AccountTagColor(pal Palette, tag core.AccountColorTag) ui.Color {
@@ -257,12 +372,12 @@ func AccountDisplayStatus(acc core.AccountProfile, rt core.AccountRuntimeState, 
 	return "待机中", pal.TextMuted
 }
 
-// Core UI Primitives (consolidated from legacy scattered button/pill helpers)
+// Core UI Primitives (borderless warm frosted-glass design language)
 
-// PrimaryBtn renders an amber metallic or coral danger primary action button.
+// PrimaryBtn renders a refined warm-amber or soft-coral primary action button.
 func PrimaryBtn(c *ui.Context, pal Palette, label, iconName string, danger, disabled bool, onClick func()) {
 	el := ui.Row(c).
-		Height(35).
+		Height(34).
 		Padding(0, 16).
 		Radius(9).
 		Gap(6).
@@ -273,22 +388,17 @@ func PrimaryBtn(c *ui.Context, pal Palette, label, iconName string, danger, disa
 	fg := pal.PrimaryBtnFg
 	if disabled {
 		fg = pal.TextFaint
-		el.Background(pal.DisabledBg).Border(1, pal.DisabledBorder)
+		el.Background(pal.DisabledBg)
 	} else if danger {
 		topCol := pal.Coral
 		botCol := pal.Coral.Mix(ui.RGB(0, 0, 0), 0.14)
-		shadowBlur := float32(14)
-		shadowAlpha := float32(0.34)
 		if el.Hovered() {
 			topCol = topCol.Mix(ui.RGB(255, 255, 255), 0.08)
 			botCol = botCol.Mix(ui.RGB(255, 255, 255), 0.06)
-			shadowBlur = 18
-			shadowAlpha = 0.44
 		}
 		el.LinearGradient(ui.LinearGradient{From: topCol, To: botCol, Angle: 180}).
-			Border(1, WithAlpha(pal.Coral, 0.85)).
-			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.28)).
-			Shadow(0, 5, shadowBlur, -3, WithAlpha(pal.Coral, shadowAlpha)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
+			Shadow(0, 4, 14, -4, WithAlpha(pal.Coral, 0.32)).
 			Cursor(ui.CursorPointer)
 		fg = ui.RGB(255, 255, 255)
 		if onClick != nil {
@@ -309,105 +419,139 @@ func PrimaryBtn(c *ui.Context, pal Palette, label, iconName string, danger, disa
 	})
 }
 
-// ActionBtn renders a unified secondary/accent action button for cards, toolbars, and drawers.
+// ActionBtn renders a clean borderless translucent button for cards, toolbars, and drawers.
 func ActionBtn(c *ui.Context, pal Palette, label string, tint *ui.Color, iconName string, grow, disabled bool, onClick func()) {
-	bg := pal.SubtleBg
-	border := pal.SubtleBorder
-	fg := pal.TextPrimary
-	icCol := pal.TextMuted
-	if disabled {
-		bg = pal.DisabledBg
-		border = pal.DisabledBorder
-		fg = pal.TextFaint
-		icCol = pal.TextFaint
-	} else if tint != nil {
-		bg = WithAlpha(*tint, 0.14)
-		border = WithAlpha(*tint, 0.38)
-		fg = *tint
-		icCol = *tint
-	}
-	el := ui.Row(c).Padding(6, 11).Radius(8).Gap(5).Background(bg).Border(1, border).
+	el := ui.Row(c).Padding(6, 10).Radius(8).Gap(5).
 		AlignItems(ui.Center).Justify(ui.Center)
 	if grow {
 		el.Grow(1)
 	} else {
 		el.Shrink(0)
 	}
+
+	bg := pal.SubtleBg
+	fg := pal.TextPrimary
+	icCol := pal.TextMuted
+	if disabled {
+		bg = pal.DisabledBg
+		fg = pal.TextFaint
+		icCol = pal.TextFaint
+	} else if tint != nil {
+		alpha := float32(0.15)
+		if el.Hovered() {
+			alpha = 0.22
+		}
+		bg = WithAlpha(*tint, alpha)
+		fg = *tint
+		icCol = *tint
+	} else if el.Hovered() {
+		bg = pal.SubtleHoverBg
+	}
+
+	el.Background(bg)
 	if !disabled && onClick != nil {
 		el.Cursor(ui.CursorPointer).OnClick(onClick)
 	}
 	el.Children(func() {
 		if iconName != "" {
-			ToolbarIcon(c, iconName, 13, icCol)
+			ToolbarIcon(c, iconName, 12.5, icCol)
 		}
-		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(fg).MaxLines(1)
+		ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(fg).MaxLines(1).Ellipsis("…")
 	})
 }
 
-// ChipToggle renders a unified selectable chip or segmented option pill.
+// ChipToggle renders a borderless soft capsule toggle (matching the serene fan-mode pills).
 func ChipToggle(c *ui.Context, pal Palette, label string, active, fill bool, onClick func()) {
-	bg := pal.SubtleBg
-	border := pal.SubtleBorder
-	borderW := float32(1)
-	fg := pal.TextMuted
-	fw := 500
-	if fill {
-		fg = pal.TextPrimary
-	}
-	if active {
-		bg = WithAlpha(pal.Amber, 0.15)
-		border = WithAlpha(pal.Amber, 0.62)
-		borderW = 1.2
-		fg = pal.TextPrimary
-		fw = 600
-	}
-	el := ui.Row(c).Padding(6, 9).Radius(8).Gap(5).Background(bg).Border(borderW, border).
+	el := ui.Row(c).Padding(5, 9).Radius(8).Gap(4).
 		AlignItems(ui.Center).Justify(ui.Center)
 	if fill {
 		el.FillWidth()
 	} else {
 		el.Shrink(0)
 	}
-	if !active && el.Hovered() {
-		el.Background(pal.CardTop).Border(1, pal.CardBorderBottom)
+
+	bg := pal.SubtleBg
+	fg := pal.TextMuted
+	fw := 500
+	if active {
+		if pal.Dark {
+			bg = WithAlpha(pal.Amber, 0.24)
+			fg = pal.TextPrimary
+		} else {
+			bg = WithAlpha(pal.Amber, 0.20)
+			fg = pal.TextPrimary
+		}
+		fw = 600
+	} else if el.Hovered() {
+		bg = pal.SubtleHoverBg
 		fg = pal.TextPrimary
 	}
+
+	el.Background(bg).Role(ui.RoleButton).Label(label).AccessSelected(active)
 	if onClick != nil {
-		el.Cursor(ui.CursorPointer).OnClick(onClick)
+		el.Cursor(ui.CursorPointer).Focusable().OnClick(onClick)
 	}
 	el.Children(func() {
 		ui.Text(c, label).FontSize(11.5).FontWeight(fw).TextColor(fg).MaxLines(1).Ellipsis("…")
 	})
 }
 
-// StatusPill renders a recessed metadata pill with an optional leading LED dot.
+// SilentLinkBtn renders an ultra-clean text-only action button (e.g., "账单 ›", "策略 ›", "关机").
+func SilentLinkBtn(c *ui.Context, pal Palette, label string, tint *ui.Color, disabled bool, onClick func()) {
+	el := ui.Row(c).Padding(3, 6).Radius(6).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+	fg := pal.TextMuted
+	if tint != nil {
+		fg = *tint
+	}
+	if disabled {
+		fg = pal.TextFaint
+	} else if el.Hovered() {
+		el.Background(pal.SubtleBg)
+		if tint == nil {
+			fg = pal.TextPrimary
+		}
+	}
+	if !disabled && onClick != nil {
+		el.Cursor(ui.CursorPointer).OnClick(onClick)
+	}
+	el.Children(func() {
+		ui.Text(c, label).FontSize(11.5).FontWeight(500).TextColor(fg).MaxLines(1)
+	})
+}
+
+// StatusPill renders a quiet borderless metadata pill with an optional leading dot.
 func StatusPill(c *ui.Context, pal Palette, dotCol *ui.Color, label string) {
 	ui.Row(c).
-		Padding(4, 9).
-		Radius(7).
-		Background(pal.RecessedBg).
-		Border(1, pal.RecessedBorder).
-		InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow).
+		Padding(3, 8).
+		Radius(6).
+		Background(pal.SubtleBg).
 		Gap(5).
 		AlignItems(ui.Center).
 		Shrink(0).
 		Children(func() {
 			if dotCol != nil {
-				DrawPrecisionLED(c, *dotCol, 9)
+				ui.Box(c).Width(6).Height(6).Radius(3).Background(*dotCol).Shrink(0)
 			}
-			ui.Text(c, label).FontSize(11.5).FontWeight(600).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
+			ui.Text(c, label).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
 		})
+}
+
+// NeutralBadge renders the uniform quiet dark-gray translucent pill used on every card top-right.
+func NeutralBadge(c *ui.Context, pal Palette, text string) {
+	ui.Row(c).Padding(3, 8).Radius(6).Background(pal.SubtleBg).Shrink(0).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, text).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
+	})
 }
 
 func Badge(c *ui.Context, pal Palette, text string, tint *ui.Color) {
 	bg := pal.SubtleBg
 	fg := pal.TextMuted
 	if tint != nil {
-		bg = WithAlpha(*tint, 0.16)
+		bg = WithAlpha(*tint, 0.14)
 		fg = *tint
 	}
 	ui.Row(c).Padding(3, 8).Radius(6).Background(bg).Shrink(0).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, text).FontSize(11.5).FontWeight(600).TextColor(fg).MaxLines(1)
+		ui.Text(c, text).FontSize(11).FontWeight(500).TextColor(fg).MaxLines(1)
 	})
 }
 
@@ -416,20 +560,21 @@ func PillButton(c *ui.Context, pal Palette, label string, primary bool, disabled
 		PrimaryBtn(c, pal, label, "", false, disabled, onClick)
 		return
 	}
+	el := ui.Row(c).Padding(8, 15).Radius(9).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
 	bg := pal.SubtleBg
-	border := pal.SubtleBorder
 	fg := pal.TextPrimary
 	if disabled {
 		bg = pal.DisabledBg
-		border = pal.DisabledBorder
 		fg = pal.TextFaint
+	} else if el.Hovered() {
+		bg = pal.SubtleHoverBg
 	}
-	el := ui.Row(c).Padding(8, 15).Radius(9).Background(bg).Border(1, border).AlignItems(ui.Center).Justify(ui.Center).Shrink(0)
+	el.Background(bg)
 	if !disabled && onClick != nil {
 		el.Cursor(ui.CursorPointer).OnClick(onClick)
 	}
 	el.Children(func() {
-		ui.Text(c, label).FontSize(13).FontWeight(500).TextColor(fg).MaxLines(1)
+		ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(fg).MaxLines(1)
 	})
 }
 
@@ -437,10 +582,9 @@ func SmallActionButton(c *ui.Context, pal Palette, label string, tint *ui.Color,
 	ActionBtn(c, pal, label, tint, "", false, disabled, onClick)
 }
 
-// Precision Surfaces, Icons & Micro-Charts (merged from components.go)
+// Frosted Glass Surfaces, Line Icons & Micro-Charts
 
-// PrecisionCard renders a CNC anodized metallic container with gradient fill,
-// bevel border gradient, 1px inner top highlight, and subtle contact shadow.
+// PrecisionCard renders a serene frosted-glass container with barely-visible hairline edge.
 func PrecisionCard(c *ui.Context, pal Palette, radius, pad float32, fn func()) ui.Element {
 	el := ui.Column(c).FillWidth().Padding(pad).Gap(10).Radius(radius).
 		LinearGradient(ui.LinearGradient{
@@ -450,12 +594,40 @@ func PrecisionCard(c *ui.Context, pal Palette, radius, pad float32, fn func()) u
 		BorderLinearGradient(ui.LinearGradient{
 			From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180,
 		}).
-		InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight).
-		Shadow(0, 8, 24, -6, pal.CardShadow)
+		InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight)
 	if fn != nil {
 		el.Children(fn)
 	}
 	return el
+}
+
+// ModalCard renders an elevated higher-opacity frosted sheet for centered overlays so underlying cards never bleed through.
+func ModalCard(c *ui.Context, pal Palette, radius, pad float32, fn func()) ui.Element {
+	borderCol := ui.RGBA(255, 246, 230, 0.11)
+	if !pal.Dark {
+		borderCol = ui.RGBA(38, 30, 20, 0.10)
+	}
+	el := ui.Column(c).FillWidth().Padding(pad).Gap(12).Radius(radius).
+		Background(pal.ModalBg).
+		Border(1, borderCol).
+		InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight).
+		Shadow(0, 22, 54, -10, ui.RGBA(0, 0, 0, 0.45))
+	if fn != nil {
+		el.Children(fn)
+	}
+	return el
+}
+
+// CardIcon renders a refined 13.5px monochrome line icon for card headers.
+func CardIcon(c *ui.Context, name string, size float32, tint ui.Color) {
+	svg, ok := cardIcons[name]
+	if !ok {
+		return
+	}
+	if size <= 0 {
+		size = 13.5
+	}
+	ui.Icon(c, svg).Width(size).Height(size).TextColor(tint).Shrink(0)
 }
 
 // ToolbarIcon renders a precompiled vector toolbar/popover icon ("refresh" or "play").
@@ -465,16 +637,15 @@ func ToolbarIcon(c *ui.Context, name string, size float32, tint ui.Color) {
 		svg = svgToolbarPlay
 	}
 	if size <= 0 {
-		size = 16
+		size = 15
 	}
 	ui.Icon(c, svg).Width(size).Height(size).TextColor(tint)
 }
 
-// DrawPrecisionLED renders a hardware status LED with radial glow halo,
-// solid core, and top-left specular highlight.
+// DrawPrecisionLED renders a subtle status indicator dot (toned down for visual calm).
 func DrawPrecisionLED(c *ui.Context, col ui.Color, size float32) {
 	if size <= 0 {
-		size = 14
+		size = 10
 	}
 	ui.Box(c).Width(size).Height(size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
@@ -482,89 +653,47 @@ func DrawPrecisionLED(c *ui.Context, col ui.Color, size float32) {
 			Center: ui.Point{X: 0.5, Y: 0.5},
 			Radius: r.W * 0.5,
 			Stops: []ui.GradientStop{
-				{Color: WithAlpha(col, 0.38), At: 0.0},
-				{Color: WithAlpha(col, 0.12), At: 0.55},
+				{Color: WithAlpha(col, 0.24), At: 0.0},
 				{Color: WithAlpha(col, 0.0), At: 1.0},
 			},
 		}, r.W/2)
 
-		core := max(float32(4.0), size*0.43)
+		core := max(float32(4.0), size*0.48)
 		p.Fill(ui.Rect{
 			X: cx - core/2,
 			Y: cy - core/2,
 			W: core,
 			H: core,
 		}, col, core/2)
-
-		spec := max(float32(1.2), size*0.11)
-		p.Fill(ui.Rect{
-			X: cx - core*0.26,
-			Y: cy - core*0.26,
-			W: spec,
-			H: spec,
-		}, ui.RGBA(255, 255, 255, 0.65), spec/2)
 	})
 }
 
 func styleAmberMetallicButton(el ui.Element, pal Palette, disabled bool) {
 	if disabled {
-		el.Background(pal.DisabledBg).Border(1, pal.DisabledBorder)
+		el.Background(pal.DisabledBg)
 		return
 	}
 	topCol := pal.PrimaryBtnTop
 	botCol := pal.PrimaryBtnBottom
-	shadowBlur := float32(18)
-	shadowAlpha := float32(0.42)
 	if el.Hovered() {
-		topCol = topCol.Mix(ui.RGB(255, 255, 255), 0.08)
-		botCol = botCol.Mix(ui.RGB(255, 255, 255), 0.06)
-		shadowBlur = 22
-		shadowAlpha = 0.52
+		topCol = topCol.Mix(ui.RGB(255, 255, 255), 0.07)
+		botCol = botCol.Mix(ui.RGB(255, 255, 255), 0.05)
 	}
 	el.LinearGradient(ui.LinearGradient{
 		From: topCol, To: botCol, Angle: 180,
 	}).
-		Border(1, ui.Color{}).
-		BorderLinearGradient(ui.LinearGradient{
-			From: pal.PrimaryBtnBorderTop, To: pal.PrimaryBtnBorderBottom, Angle: 180,
-		}).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.48)).
-		Shadow(0, 6, shadowBlur, -3, ui.RGBA(235, 148, 14, shadowAlpha)).
+		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.36)).
+		Shadow(0, 5, 16, -4, ui.RGBA(235, 158, 36, 0.34)).
 		Cursor(ui.CursorPointer)
 }
 
-// DrawPrecisionBackdrop paints a soft warm-amber ambient glow behind the console
-// and a subtle 28px coordinate dot matrix across the canvas.
+// DrawPrecisionBackdrop is kept for compatibility; delegates to the warm ambient renderer.
 func DrawPrecisionBackdrop(p *ui.Painter, r ui.Rect, pal Palette) {
-	if r.W <= 0 || r.H <= 0 {
-		return
-	}
-	glowAlpha := float32(0.055)
-	dotCol := ui.RGBA(24, 22, 18, 0.035)
-	if pal.Dark {
-		glowAlpha = 0.075
-		dotCol = ui.RGBA(255, 255, 255, 0.035)
-	}
-	p.FillRadialGradient(r, ui.RadialGradient{
-		Center: ui.Point{X: 0.22, Y: 0.44},
-		Radius: max(r.W, r.H) * 0.55,
-		Stops: []ui.GradientStop{
-			{Color: WithAlpha(pal.Amber, glowAlpha), At: 0.0},
-			{Color: WithAlpha(pal.Amber, glowAlpha*0.35), At: 0.5},
-			{Color: WithAlpha(pal.Amber, 0.0), At: 1.0},
-		},
-	}, 0)
-
-	const step = float32(28)
-	for y := r.Y + 14; y < r.Y+r.H-8; y += step {
-		for x := r.X + 14; x < r.X+r.W-8; x += step {
-			p.Fill(ui.Rect{X: x, Y: y, W: 1.2, H: 1.2}, dotCol, 0.6)
-		}
-	}
+	drawAmbientWarmth(p, r, pal, false)
 }
 
 func BentoCard(c *ui.Context, pal Palette, height float32, fn func()) {
-	el := PrecisionCard(c, pal, 16, 16, nil).Gap(8)
+	el := PrecisionCard(c, pal, 16, 15, nil).Gap(6)
 	if height > 0 {
 		el.Height(height)
 	}
@@ -577,10 +706,10 @@ func SectionCard(c *ui.Context, pal Palette, title, rightNote string, fn func())
 	PrecisionCard(c, pal, 16, 18, func() {
 		if title != "" {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 				ui.Spacer(c)
 				if rightNote != "" {
-					ui.Text(c, rightNote).FontSize(12).TextColor(pal.TextMuted)
+					ui.Text(c, rightNote).FontSize(11.5).TextColor(pal.TextMuted)
 				}
 			})
 		}
@@ -590,10 +719,26 @@ func SectionCard(c *ui.Context, pal Palette, title, rightNote string, fn func())
 	}).Gap(12)
 }
 
+// TileIconHeader renders the serene Concept-C card header: tiny line icon + muted label + uniform neutral badge.
+func TileIconHeader(c *ui.Context, pal Palette, iconName string, iconCol ui.Color, title, badge string, alertTint *ui.Color) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		CardIcon(c, iconName, 13.5, iconCol)
+		ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(pal.TextMuted).MaxLines(1)
+		ui.Spacer(c)
+		if badge != "" {
+			if alertTint != nil {
+				Badge(c, pal, badge, alertTint)
+			} else {
+				NeutralBadge(c, pal, badge)
+			}
+		}
+	})
+}
+
 func TileHeader(c *ui.Context, pal Palette, dot ui.Color, title, badge string, badgeTint *ui.Color) {
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(7).Children(func() {
-		DrawPrecisionLED(c, dot, 12)
-		ui.Text(c, title).FontSize(13).FontWeight(500).TextColor(pal.TextMuted).MaxLines(1)
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		DrawPrecisionLED(c, dot, 10)
+		ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(pal.TextMuted).MaxLines(1)
 		ui.Spacer(c)
 		if badge != "" {
 			Badge(c, pal, badge, badgeTint)
@@ -601,44 +746,217 @@ func TileHeader(c *ui.Context, pal Palette, dot ui.Color, title, badge string, b
 	})
 }
 
-// Vector Micro-Charts
+// Vector Micro-Charts & Luminous Hero Orb
 
-func DrawVRAMSegments(c *ui.Context, pal Palette, ratio float64, tint ui.Color, height float32) {
+// PowerOrbState controls the luminous hero power sphere appearance in Card 1.
+type PowerOrbState int
+
+const (
+	PowerOrbIdle PowerOrbState = iota
+	PowerOrbRunning
+	PowerOrbQueuing
+	PowerOrbStopping
+	PowerOrbDisabled
+)
+
+// DrawPowerOrb renders the luminous warm-amber/emerald glass power orb (sole focal visual anchor of the console).
+func DrawPowerOrb(c *ui.Context, pal Palette, state PowerOrbState, size float32, a11yLabel string, onClick func()) {
+	if size <= 0 {
+		size = 62
+	}
+	clickable := state != PowerOrbStopping && state != PowerOrbDisabled && onClick != nil
+	box := ui.Box(c).Width(size).Height(size).Shrink(0).Role(ui.RoleButton)
+	if a11yLabel != "" {
+		box.Label(a11yLabel)
+	}
+	hovered := clickable && box.Hovered()
+	if clickable {
+		box.Cursor(ui.CursorPointer).Focusable().OnClick(onClick)
+	} else {
+		box.AccessDisabled(true)
+	}
+
+	box.Draw(func(p *ui.Painter, r ui.Rect) {
+		cx, cy := r.X+r.W/2, r.Y+r.H/2
+		orbR := min(r.W, r.H) * 0.44
+
+		var haloCol, coreTop, coreMid, coreEdge, iconCol ui.Color
+		switch state {
+		case PowerOrbRunning:
+			if hovered {
+				haloCol = pal.Coral
+				coreTop = ui.RGB(255, 168, 152)
+				coreMid = pal.Coral
+				coreEdge = ui.RGB(154, 46, 40)
+				iconCol = ui.RGB(255, 248, 244)
+			} else {
+				haloCol = pal.Amber
+				coreTop = ui.RGB(255, 232, 164)
+				coreMid = ui.RGB(234, 174, 72)
+				coreEdge = ui.RGB(152, 98, 26)
+				iconCol = ui.RGBA(68, 42, 10, 0.88)
+			}
+		case PowerOrbQueuing:
+			haloCol = pal.Amber
+			coreTop = ui.RGB(255, 224, 148)
+			coreMid = ui.RGB(228, 162, 58)
+			coreEdge = ui.RGB(136, 86, 20)
+			iconCol = ui.RGBA(62, 38, 10, 0.86)
+		case PowerOrbStopping:
+			haloCol = pal.Coral
+			coreTop = WithAlpha(pal.Coral, 0.52)
+			coreMid = WithAlpha(pal.Coral, 0.34)
+			coreEdge = WithAlpha(pal.Coral, 0.18)
+			iconCol = ui.RGBA(255, 240, 236, 0.72)
+		case PowerOrbDisabled:
+			haloCol = pal.TextFaint
+			coreTop = pal.SubtleBg
+			coreMid = pal.DisabledBg
+			coreEdge = pal.DisabledBg
+			iconCol = pal.TextFaint
+		default: // Idle — inviting warm amber glass orb
+			haloCol = pal.Amber
+			if hovered {
+				coreTop = ui.RGB(255, 226, 154)
+				coreMid = ui.RGB(232, 168, 66)
+				coreEdge = ui.RGB(142, 90, 24)
+				iconCol = ui.RGBA(54, 34, 8, 0.90)
+			} else {
+				coreTop = ui.RGBA(244, 198, 118, 0.36)
+				coreMid = ui.RGBA(224, 164, 74, 0.22)
+				coreEdge = ui.RGBA(146, 98, 36, 0.16)
+				iconCol = pal.Amber
+			}
+		}
+
+		// Soft outer ambient halo
+		haloAlpha := float32(0.32)
+		if state == PowerOrbIdle && !hovered {
+			haloAlpha = 0.16
+		} else if state == PowerOrbDisabled {
+			haloAlpha = 0.0
+		}
+		if haloAlpha > 0 {
+			p.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{X: 0.5, Y: 0.5},
+				Radius: min(r.W, r.H) * 0.52,
+				Stops: []ui.GradientStop{
+					{Color: WithAlpha(haloCol, haloAlpha), At: 0.38},
+					{Color: WithAlpha(haloCol, haloAlpha*0.35), At: 0.72},
+					{Color: WithAlpha(haloCol, 0.0), At: 1.0},
+				},
+			}, min(r.W, r.H)/2)
+		}
+
+		// Main glass sphere body
+		orbRect := ui.Rect{X: cx - orbR, Y: cy - orbR, W: orbR * 2, H: orbR * 2}
+		p.FillRadialGradient(orbRect, ui.RadialGradient{
+			Center: ui.Point{X: 0.38, Y: 0.30},
+			Radius: orbR * 1.25,
+			Stops: []ui.GradientStop{
+				{Color: coreTop, At: 0.0},
+				{Color: coreMid, At: 0.58},
+				{Color: coreEdge, At: 1.0},
+			},
+		}, orbR)
+
+		// Subtle specular rim
+		rimAlpha := float32(0.28)
+		if state == PowerOrbIdle && !hovered {
+			rimAlpha = 0.22
+		} else if state == PowerOrbDisabled {
+			rimAlpha = 0.08
+		}
+		p.Stroke(orbRect, WithAlpha(ui.RGB(255, 246, 224), rimAlpha), orbR, 1.0)
+
+		// Centered crisp vector power icon
+		icSz := orbR * 0.92
+		p.Icon(svgPowerSymbol, ui.Rect{X: cx - icSz/2, Y: cy - icSz/2, W: icSz, H: icSz}, iconCol)
+	})
+}
+
+// DrawGPUStepBars renders the serene sky-to-emerald vertical bar cluster (Concept C Card 2).
+// Uses real sampled history when available, or truthful proportional active segments when history < 2.
+func DrawGPUStepBars(c *ui.Context, pal Palette, utilPct int, history []float64, active bool, height float32) {
 	ui.Box(c).FillWidth().Height(height).Draw(func(p *ui.Painter, r ui.Rect) {
-		const segs = 10
-		gap := float32(4.5)
-		segW := (r.W - gap*float32(segs-1)) / float32(segs)
-		active := int(math.Round(math.Min(1, math.Max(0, ratio)) * segs))
-		for i := 0; i < segs; i++ {
-			hFrac := float32(0.42 + 0.58*(float64(i)/float64(segs-1)))
-			h := r.H * hFrac
-			if ratio <= 0 {
-				h = 6
+		const bars = 10
+		gap := float32(4.0)
+		barW := (r.W - gap*float32(bars-1)) / float32(bars)
+		if barW <= 1 {
+			return
+		}
+		useHistory := active && len(history) >= 2
+		litCount := 0
+		if active && !useHistory {
+			litCount = int(math.Round(math.Min(100, math.Max(0, float64(utilPct))) / 100.0 * bars))
+		}
+		for i := 0; i < bars; i++ {
+			t := float32(i) / float32(bars-1)
+			x := r.X + float32(i)*(barW+gap)
+			if !active {
+				h := float32(4)
+				p.Fill(ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}, pal.SubtleBg, 2)
+				continue
 			}
-			x := r.X + float32(i)*(segW+gap)
-			y := r.Y + r.H - h
-			col := pal.SubtleBg
-			if i < active {
-				col = tint
+			if useHistory {
+				srcIdx := int(math.Round(float64(t) * float64(len(history)-1)))
+				if srcIdx < 0 {
+					srcIdx = 0
+				}
+				if srcIdx >= len(history) {
+					srcIdx = len(history) - 1
+				}
+				val := math.Min(100, math.Max(0, history[srcIdx]))
+				if val <= 0.5 {
+					h := float32(4)
+					p.Fill(ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}, pal.SubtleBg, 2)
+					continue
+				}
+				h := max(float32(5), r.H*float32(val/100.0))
+				barRect := ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}
+				topCol := pal.Sky.Mix(pal.Emerald, t)
+				p.FillGradient(barRect, ui.LinearGradient{
+					From:  topCol,
+					To:    WithAlpha(topCol, 0.34),
+					Angle: 180,
+				}, 2.5)
+				continue
 			}
-			p.Fill(ui.Rect{X: x, Y: y, W: segW, H: h}, col, 3)
+			// Truthful proportional meter when <2 history points exist
+			hFrac := float32(0.38 + 0.62*float64(t))
+			h := max(float32(4), r.H*hFrac)
+			barRect := ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}
+			if i < litCount {
+				topCol := pal.Sky.Mix(pal.Emerald, t)
+				p.FillGradient(barRect, ui.LinearGradient{
+					From:  topCol,
+					To:    WithAlpha(topCol, 0.38),
+					Angle: 180,
+				}, 2.5)
+			} else {
+				p.Fill(ui.Rect{X: x, Y: r.Y + r.H - 4, W: barW, H: 4}, pal.SubtleBg, 2)
+			}
 		}
 	})
 }
 
-func DrawSparkline(c *ui.Context, pal Palette, points []float64, tint ui.Color, height float32) {
-	pts := points
-	if len(pts) < 2 {
-		pts = []float64{2, 2, 2, 2}
-	}
+// DrawAmberAreaCurve renders a smooth warm-amber glowing sparkline with soft downward fade.
+func DrawAmberAreaCurve(c *ui.Context, pal Palette, points []float64, tint ui.Color, active bool, height float32) {
 	ui.Box(c).FillWidth().Height(height).Draw(func(p *ui.Painter, r ui.Rect) {
+		pts := points
+		if !active || len(pts) < 2 {
+			// Subtle calm flat baseline when idle
+			y := r.Y + r.H - 4
+			p.Line(r.X, y, r.X+r.W, y, 1.4, WithAlpha(tint, 0.22))
+			return
+		}
 		poly := make([][2]float32, len(pts))
 		area := &ui.Path{}
 		stepX := r.W / float32(len(pts)-1)
 		for i, v := range pts {
-			clamped := math.Min(100, math.Max(0, v))
+			clamped := math.Min(100, math.Max(4, v))
 			x := r.X + float32(i)*stepX
-			y := r.Y + r.H - float32(clamped/100.0)*(r.H-4) - 2
+			y := r.Y + r.H - float32(clamped/100.0)*(r.H-6) - 3
 			poly[i] = [2]float32{x, y}
 			if i == 0 {
 				area.MoveTo(x, r.Y+r.H)
@@ -650,22 +968,107 @@ func DrawSparkline(c *ui.Context, pal Palette, points []float64, tint ui.Color, 
 		area.LineTo(r.X+r.W, r.Y+r.H)
 		area.Close()
 		p.FillPathGradient(area, ui.LinearGradient{
-			From:  WithAlpha(tint, 0.22),
+			From:  WithAlpha(tint, 0.24),
 			To:    WithAlpha(tint, 0.0),
 			Angle: 180,
 		})
-		p.StrokePolyline(poly, 2.0, tint)
+		p.StrokePolyline(poly, 1.8, tint)
 	})
 }
 
-func DrawHorizonBar(c *ui.Context, pal Palette, progress float64, tint ui.Color, height float32) {
+// DrawProgressRing renders a minimal 34-40px ring indicator (Concept C Card 5).
+func DrawProgressRing(c *ui.Context, pal Palette, progress float64, tint ui.Color, size float32) {
+	if size <= 0 {
+		size = 34
+	}
+	ratio := math.Min(1, math.Max(0, progress))
+	ui.Box(c).Width(size).Height(size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+		cx, cy := r.X+r.W/2, r.Y+r.H/2
+		rad := min(r.W, r.H)/2 - 3
+		strokeW := float32(3.0)
+		// Base track circle
+		p.Stroke(ui.Rect{X: cx - rad, Y: cy - rad, W: rad * 2, H: rad * 2}, pal.SubtleBg, rad, strokeW)
+		if ratio <= 0.01 {
+			return
+		}
+		// Smooth arc using polyline segments
+		segs := max(8, int(math.Ceil(ratio*36)))
+		arc := &ui.Path{}
+		startAng := -math.Pi / 2
+		sweep := ratio * 2 * math.Pi
+		for i := 0; i <= segs; i++ {
+			a := startAng + sweep*(float64(i)/float64(segs))
+			x := cx + rad*float32(math.Cos(a))
+			y := cy + rad*float32(math.Sin(a))
+			if i == 0 {
+				arc.MoveTo(x, y)
+			} else {
+				arc.LineTo(x, y)
+			}
+		}
+		p.StrokePath(arc, strokeW, tint)
+	})
+}
+
+// DrawSlimPillBar renders a borderless soft-rounded horizontal capsule bar (Concept C Card 7 & machine table).
+func DrawSlimPillBar(c *ui.Context, pal Palette, progress float64, tint ui.Color, width, height float32) {
 	ratio := float32(math.Min(1, math.Max(0, progress)))
-	ui.Box(c).FillWidth().Height(height).Draw(func(p *ui.Painter, r ui.Rect) {
+	box := ui.Box(c).Height(height)
+	if width > 0 {
+		box.Width(width).Shrink(0)
+	} else {
+		box.FillWidth()
+	}
+	box.Draw(func(p *ui.Painter, r ui.Rect) {
 		rad := r.H / 2
 		p.Fill(r, pal.SubtleBg, rad)
-		if ratio > 0 {
+		if ratio > 0.005 {
 			w := max(r.H, r.W*ratio)
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, tint, rad)
+			p.FillGradient(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, ui.LinearGradient{
+				From:  WithAlpha(tint, 0.72),
+				To:    tint,
+				Angle: 90,
+			}, rad)
 		}
 	})
+}
+
+func DrawVRAMSegments(c *ui.Context, pal Palette, ratio float64, tint ui.Color, height float32) {
+	ui.Box(c).FillWidth().Height(height).Draw(func(p *ui.Painter, r ui.Rect) {
+		const segs = 10
+		gap := float32(4.0)
+		segW := (r.W - gap*float32(segs-1)) / float32(segs)
+		if segW <= 1 {
+			return
+		}
+		clamped := math.Min(1, math.Max(0, ratio))
+		active := int(math.Round(clamped * segs))
+		for i := 0; i < segs; i++ {
+			hFrac := float32(0.44 + 0.56*(float64(i)/float64(segs-1)))
+			h := max(float32(4), r.H*hFrac)
+			if clamped <= 0 {
+				h = 5
+			}
+			x := r.X + float32(i)*(segW+gap)
+			y := r.Y + r.H - h
+			rect := ui.Rect{X: x, Y: y, W: segW, H: h}
+			if i < active {
+				p.FillGradient(rect, ui.LinearGradient{
+					From:  tint,
+					To:    WithAlpha(tint, 0.45),
+					Angle: 180,
+				}, 2.5)
+			} else {
+				p.Fill(rect, pal.SubtleBg, 2.5)
+			}
+		}
+	})
+}
+
+func DrawSparkline(c *ui.Context, pal Palette, points []float64, tint ui.Color, height float32) {
+	DrawAmberAreaCurve(c, pal, points, tint, len(points) >= 2, height)
+}
+
+func DrawHorizonBar(c *ui.Context, pal Palette, progress float64, tint ui.Color, height float32) {
+	DrawSlimPillBar(c, pal, progress, tint, 0, height)
 }
