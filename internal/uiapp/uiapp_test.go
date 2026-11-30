@@ -1,9 +1,14 @@
 package uiapp_test
 
 import (
+	"context"
+	"encoding/json"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -343,7 +348,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		t.Fatalf("click open overlay options failed: %v", err)
 	}
 	for _, want := range []string{
-		"显卡策略与进阶选项",
+		"显卡策略与守候",
 		"智能挑卡", "省点模式", "高级自定义", "成片自动存进 Google Drive",
 	} {
 		if !idleTester.HasText(want) {
@@ -1201,12 +1206,24 @@ func TestLLMModelConfigSelectorUI(t *testing.T) {
 	m := uiapp.NewMainUI(svc)
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
-	m.ShowHomeOptions = true
 
+	// Clicking Card 3 "参数 ›" opens the dedicated task config modal (not GPU strategy modal)
+	tHome := ui.NewTester(m.View, 1160, 960)
+	if err := tHome.Click("参数 ›"); err != nil {
+		t.Fatalf("click Card 3 参数 › failed: %v", err)
+	}
+	if !m.ShowTaskConfig || m.ShowHomeOptions {
+		t.Fatalf("expected ShowTaskConfig=true and ShowHomeOptions=false, got task=%v homeOpt=%v", m.ShowTaskConfig, m.ShowHomeOptions)
+	}
 	tt := ui.NewTester(m.View, 1160, 960)
-	for _, want := range []string{"大模型代理模型配置", "Qwen2.5-Coder 14B", "Qwen2.5-Coder 32B", "Qwen3 32B", "自定义 HF 仓库"} {
+	for _, want := range []string{"大模型代理配置", "大模型代理模型配置", "Qwen2.5-Coder 14B", "Qwen2.5-Coder 32B", "Qwen3 32B", "自定义 HF 仓库"} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected LLM model selector text %q in options drawer, got %q", want, tt.Texts())
+			t.Fatalf("expected LLM model selector text %q in task config overlay, got %q", want, tt.Texts())
+		}
+	}
+	for _, unwanted := range []string{"显卡怎么挑", "按抢到的显卡切换配置", "成片自动存进 Google Drive"} {
+		if tt.HasText(unwanted) {
+			t.Fatalf("task config overlay must not mix GPU strategy text %q, got %q", unwanted, tt.Texts())
 		}
 	}
 	if err := tt.Click("Qwen2.5-Coder 32B"); err != nil {
@@ -1215,6 +1232,51 @@ func TestLLMModelConfigSelectorUI(t *testing.T) {
 	got, _ := svc.SelectedAccount()
 	if got.LLMPreset != core.LLMPresetCoder32B {
 		t.Fatalf("expected LLMPreset=%q after click, got %q", core.LLMPresetCoder32B, got.LLMPreset)
+	}
+}
+
+func TestCustomH3TaskConfigAndGPUStrategyOverlaysAreSeparated(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, true)
+	defer svc.Shutdown()
+	acc, _ := svc.SelectedAccount()
+	acc.DeployRecipe = core.RecipeH3Video
+	acc.H3Variant = core.H3VariantCustom
+	acc.EnableLLMModule = false
+	svc.UpdateAccount(acc)
+
+	m := uiapp.NewMainUI(svc)
+	m.PreviewMode = true
+	m.ForceTheme = "dark"
+
+	// 1. Card 3 "参数 ›" opens pure Custom H3 config modal
+	tt := ui.NewTester(m.View, 1160, 860)
+	if err := tt.Click("参数 ›"); err != nil {
+		t.Fatalf("click 参数 › for Custom H3 failed: %v", err)
+	}
+	if !tt.HasText("自定义 H3 参数") || !tt.HasText("自定义 H3 模型来源") {
+		t.Fatalf("expected Custom H3 task config modal, got %q", tt.Texts())
+	}
+	if tt.HasText("显卡怎么挑") || tt.HasText("按抢到的显卡切换配置") {
+		t.Fatalf("Custom H3 task config modal must not contain GPU strategy controls: %q", tt.Texts())
+	}
+	if dir := os.Getenv("EXPORT_UI_CHECK_DIR"); dir != "" {
+		renderPNG(t, m.View, 1160, 760, filepath.Join(dir, "03-custom-h3-task-config.png"))
+	}
+
+	// 2. Card 6 "调整策略与进阶选项" opens pure GPU Strategy modal without task-specific inputs
+	m.ShowTaskConfig = false
+	tt2 := ui.NewTester(m.View, 1160, 860)
+	if err := tt2.Click("调整策略与进阶选项"); err != nil {
+		t.Fatalf("click 调整策略与进阶选项 failed: %v", err)
+	}
+	if !tt2.HasText("显卡策略与守候") || !tt2.HasText("显卡怎么挑") {
+		t.Fatalf("expected GPU strategy modal, got %q", tt2.Texts())
+	}
+	if tt2.HasText("自定义 H3 模型来源") {
+		t.Fatalf("GPU strategy modal must not contain Custom H3 task parameters: %q", tt2.Texts())
+	}
+	if dir := os.Getenv("EXPORT_UI_CHECK_DIR"); dir != "" {
+		renderPNG(t, m.View, 1160, 760, filepath.Join(dir, "04-gpu-strategy-modal.png"))
 	}
 }
 
@@ -1244,53 +1306,102 @@ func TestGPUOverrideRulesEditorUI(t *testing.T) {
 }
 
 func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v9.9.9",
+			"name":     "Colab Tools v9.9.9",
+			"body":     "- 新增无痛后台自动更新与热重启隧道交接",
+			"html_url": "https://github.com/LJMStark/Colab-Tools/releases/tag/v9.9.9",
+			"assets": []map[string]any{
+				{
+					"name":                 "Colab-Tools-v9.9.9-macOS-arm64.zip",
+					"browser_download_url": "https://example.invalid/v9.9.9-arm64.zip",
+					"digest":               "sha256:" + strings.Repeat("a", 64),
+					"size":                 9_600_000,
+				},
+				{
+					"name":                 "Colab-Tools-v9.9.9-macOS-x86_64.zip",
+					"browser_download_url": "https://example.invalid/v9.9.9-x86_64.zip",
+					"digest":               "sha256:" + strings.Repeat("a", 64),
+					"size":                 9_600_000,
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
 	svc := makeDemoService(app.SectionHome, false, true)
 	defer svc.Shutdown()
-	svc.AvailableUpdate = &updater.ReleaseInfo{
-		Version:     "0.3.30",
-		TagName:     "v0.3.30",
-		Name:        "Colab Tools v0.3.30",
-		Body:        "- 新增应用内自动升级与热重启隧道交接\n- 拆分 A100 高配/标准显卡",
-		HTMLURL:     "https://github.com/LJMStark/Colab-Tools/releases/tag/v0.3.30",
-		AssetName:   "Colab-Tools-v0.3.30-macOS-arm64.zip",
-		DownloadURL: "https://example.invalid/v0.3.30.zip",
+	svc.UpdateClient = &updater.Client{
+		LatestReleaseURL: srv.URL,
+		HTTPClient:       srv.Client(),
+		Arch:             "arm64",
+	}
+	svc.UpdateInstaller = func(_ context.Context, _ updater.ReleaseInfo, onProg func(int64, int64)) error {
+		onProg(100, 100)
+		return nil
 	}
 
 	m := uiapp.NewMainUI(svc)
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
 
-	// 1. Top non-blocking update banner appears on Home
-	tHome := ui.NewTester(m.View, 1160, 860)
-	for _, want := range []string{"发现新版本 v0.3.30", "立即下载并重启升级", "跳过此版本"} {
-		if !tHome.HasText(want) {
-			t.Fatalf("expected update banner text %q on home, got %q", want, tHome.Texts())
-		}
+	// 1. Idle state: top-right shows clean version pill "vX.Y.Z" (no duplicate power status)
+	tIdle := ui.NewTester(m.View, 1160, 860)
+	if !tIdle.HasText("v" + app.AppVersion) {
+		t.Fatalf("expected top-right version pill %q on home, got %q", "v"+app.AppVersion, tIdle.Texts())
+	}
+	if dir := os.Getenv("EXPORT_UI_CHECK_DIR"); dir != "" {
+		renderPNG(t, m.View, 1160, 760, filepath.Join(dir, "01-home-idle-version-pill.png"))
 	}
 
-	// 2. Settings page displays Application Update card and suppresses duplicate top banner
+	// 2. Background check stages v9.9.9 silently -> top-right flips to "重启以安装更新" with no bulky banner
+	svc.CheckForUpdates(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.ViewState().UpdateReady {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !svc.ViewState().UpdateReady {
+		t.Fatalf("expected UpdateReady=true after background stage, got %+v", svc.ViewState())
+	}
+	tHome := ui.NewTester(m.View, 1160, 860)
+	if !tHome.HasText("重启以安装更新") {
+		t.Fatalf("expected top-right restart-to-update pill on home, got %q", tHome.Texts())
+	}
+	if tHome.HasText("立即下载并重启升级") || tHome.HasText("发现新版本 v9.9.9") {
+		t.Fatalf("expected bulky home update banner removed, got %q", tHome.Texts())
+	}
+	if dir := os.Getenv("EXPORT_UI_CHECK_DIR"); dir != "" {
+		renderPNG(t, m.View, 1160, 760, filepath.Join(dir, "02-home-update-ready-pill.png"))
+	}
+
+	// 3. Settings page displays Application Update card with ready status + skip & restart buttons
 	svc.SetSection(app.SectionSettings)
 	tSet := ui.NewTester(m.View, 1160, 1100)
-	for _, want := range []string{"应用更新", "自动检查新版本", "立即检查更新", "发现新版本 v0.3.30"} {
+	for _, want := range []string{"应用更新", "自动检查并在后台准备更新", "立即检查更新", "v9.9.9 已下载并验签就绪", "重启以安装更新", "跳过此版本"} {
 		if !tSet.HasText(want) {
 			t.Fatalf("expected settings update card text %q, got %q", want, tSet.Texts())
 		}
 	}
-	if tSet.HasText("跳过此版本") {
-		t.Fatalf("expected top update banner hidden on Settings page to avoid duplicate buttons: %q", tSet.Texts())
-	}
 
-	// 3. Back on Home, clicking "跳过此版本" dismisses banner and persists SkippedUpdateVersion
+	// 4. Clicking "跳过此版本" in Settings clears ready update and restores version pill on Home
+	if err := tSet.Click("跳过此版本"); err != nil {
+		t.Fatalf("click skip update in Settings failed: %v", err)
+	}
+	if vs := svc.ViewState(); vs.AvailableUpdate != nil || vs.UpdateReady || vs.SkippedUpdateVersion != "9.9.9" {
+		t.Fatalf("expected skipped v9.9.9 cleared, got avail=%+v ready=%v skipped=%q", vs.AvailableUpdate, vs.UpdateReady, vs.SkippedUpdateVersion)
+	}
 	svc.SetSection(app.SectionHome)
-	tHome2 := ui.NewTester(m.View, 1160, 860)
-	if err := tHome2.Click("跳过此版本"); err != nil {
-		t.Fatalf("click skip update failed: %v", err)
-	}
-	if vs := svc.ViewState(); vs.AvailableUpdate != nil || vs.SkippedUpdateVersion != "0.3.30" {
-		t.Fatalf("expected skipped v0.3.30 after click, got avail=%+v skipped=%q", vs.AvailableUpdate, vs.SkippedUpdateVersion)
+	tHomeAfterSkip := ui.NewTester(m.View, 1160, 860)
+	if !tHomeAfterSkip.HasText("v" + app.AppVersion) {
+		t.Fatalf("expected top-right pill restored to version %q after skip, got %q", "v"+app.AppVersion, tHomeAfterSkip.Texts())
 	}
 
-	// 4. Both upgrade action prompts render cleanly at minimum window size 980x660
+	// 5. Both upgrade action prompts render cleanly at minimum window size 980x660
 	for _, kind := range []core.ActionPromptKind{core.PromptConfirmUpgrade, core.PromptUpdateManualGuide} {
 		svc.PresentActionPrompt(&core.UserActionPrompt{
 			ID:           string(kind),

@@ -525,3 +525,105 @@ func TestUpgradeDoesNotCancelActiveDriveAuthOrInterruptStopping(t *testing.T) {
 		t.Fatal("installer must not start while an account is in PhaseStopping")
 	}
 }
+
+func TestSeamlessBackgroundStageReadyAndInstantRestart(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+	srv := newMockReleaseServer(t, "v9.9.9", strings.Repeat("e", 64))
+
+	svc := NewService(true)
+	defer svc.Shutdown()
+	svc.UpdateClient = &updater.Client{
+		LatestReleaseURL: srv.URL,
+		HTTPClient:       srv.Client(),
+		Arch:             "arm64",
+	}
+
+	var installerCalls atomic.Int32
+	quitCh := make(chan struct{}, 1)
+	svc.UpdateInstaller = func(_ context.Context, _ updater.ReleaseInfo, onProg func(int64, int64)) error {
+		installerCalls.Add(1)
+		onProg(50, 100)
+		onProg(100, 100)
+		return nil
+	}
+	svc.OnRequestUpgradeQuit = func() {
+		select {
+		case quitCh <- struct{}{}:
+		default:
+		}
+	}
+
+	// Background check discovers release and silently stages it without prompting or quitting
+	svc.CheckForUpdates(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if svc.ViewState().UpdateReady {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	vs := svc.ViewState()
+	if !vs.UpdateReady || vs.UpdateStaging || vs.UpdateManualRequired {
+		t.Fatalf("expected UpdateReady=true after background staging, got ready=%v staging=%v manual=%v err=%q", vs.UpdateReady, vs.UpdateStaging, vs.UpdateManualRequired, vs.UpdateError)
+	}
+	if installerCalls.Load() != 1 {
+		t.Fatalf("expected UpdateInstaller called once during background staging, got %d", installerCalls.Load())
+	}
+	select {
+	case <-quitCh:
+		t.Fatal("background staging must not trigger quit before user clicks restart")
+	default:
+	}
+
+	// Clicking "重启以安装更新" reuses the staged package and quits immediately without re-downloading
+	svc.RequestInstallUpdate()
+	select {
+	case <-quitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected immediate OnRequestUpgradeQuit after RequestInstallUpdate on staged update")
+	}
+	if installerCalls.Load() != 1 {
+		t.Fatalf("expected staged update reused without calling installer twice, got %d calls", installerCalls.Load())
+	}
+}
+
+func TestSkipAndShutdownCleanStagedUpdateWorkDir(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+
+	// 1. SkipAvailableUpdate removes unused staged WorkDir
+	svc1 := NewService(true)
+	defer svc1.Shutdown()
+	dir1 := t.TempDir()
+	svc1.mu.Lock()
+	svc1.AvailableUpdate = &updater.ReleaseInfo{Version: "9.9.9", TagName: "v9.9.9"}
+	svc1.stagedUpdate = &stagedUpdate{Info: updater.ReleaseInfo{Version: "9.9.9"}, WorkDir: dir1}
+	svc1.mu.Unlock()
+
+	svc1.SkipAvailableUpdate()
+	if _, err := os.Stat(dir1); !os.IsNotExist(err) {
+		t.Fatalf("expected staged WorkDir removed on skip, stat err=%v", err)
+	}
+
+	// 2. Normal Shutdown removes unused staged WorkDir
+	svc2 := NewService(true)
+	dir2 := t.TempDir()
+	svc2.mu.Lock()
+	svc2.stagedUpdate = &stagedUpdate{Info: updater.ReleaseInfo{Version: "9.9.9"}, WorkDir: dir2}
+	svc2.mu.Unlock()
+	svc2.Shutdown()
+	if _, err := os.Stat(dir2); !os.IsNotExist(err) {
+		t.Fatalf("expected staged WorkDir removed on normal shutdown, stat err=%v", err)
+	}
+
+	// 3. Upgrade-exit Shutdown preserves staged WorkDir for the detached replace helper
+	svc3 := NewService(true)
+	dir3 := t.TempDir()
+	svc3.mu.Lock()
+	svc3.stagedUpdate = &stagedUpdate{Info: updater.ReleaseInfo{Version: "9.9.9"}, WorkDir: dir3}
+	svc3.upgradeExiting = true
+	svc3.mu.Unlock()
+	svc3.Shutdown()
+	if _, err := os.Stat(dir3); err != nil {
+		t.Fatalf("expected staged WorkDir preserved during upgrade exit, stat err=%v", err)
+	}
+}

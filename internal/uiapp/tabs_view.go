@@ -849,8 +849,8 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		autoUp := vs.AutoCheckUpdates
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "自动检查新版本").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "启动与每 12 小时自动检测 GitHub Releases，发现新版在顶部提示（不会后台偷偷下载或强行重启）").FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, "自动检查并在后台准备更新").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, "启动与每 12 小时自动检查 GitHub Releases；发现新版时后台静默下载验签，就绪后右上角提示「重启以安装更新」").FontSize(12).TextColor(pal.TextMuted)
 			})
 			if ui.Switch(c, &autoUp).Clicked() || autoUp != vs.AutoCheckUpdates {
 				m.Svc.UpdateSettings(func(s *core.AppSettings) { s.AutoCheckUpdates = autoUp })
@@ -861,15 +861,24 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				statusLine := "点击右侧可立即检查 GitHub Releases 新版本"
+				statusLine := "点击右上角版本号或右侧按钮可随时检查 GitHub Releases 新版本"
 				statusColor := pal.TextMuted
 				switch {
 				case vs.UpdateInstalling:
 					statusLine = vs.UpdateStatusText
 					if statusLine == "" {
-						statusLine = "正在下载校验并准备重启升级…"
+						statusLine = "正在保存运行状态并重启安装更新…"
 					}
 					statusColor = pal.Emerald
+				case vs.UpdateReady && vs.AvailableUpdate != nil:
+					statusLine = fmt.Sprintf("v%s 已下载并验签就绪：%s", vs.AvailableUpdate.Version, vs.AvailableUpdate.SummaryLine())
+					statusColor = pal.Emerald
+				case vs.UpdateStaging:
+					statusLine = vs.UpdateStatusText
+					if statusLine == "" {
+						statusLine = "正在后台静默下载并校验更新…"
+					}
+					statusColor = pal.Amber
 				case vs.UpdateChecking:
 					statusLine = "正在检查新版本…"
 					statusColor = pal.TextPrimary
@@ -877,7 +886,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 					statusLine = fmt.Sprintf("发现新版本 v%s：%s", vs.AvailableUpdate.Version, vs.AvailableUpdate.SummaryLine())
 					statusColor = pal.Amber
 				case vs.UpdateError != "":
-					statusLine = "上次检查异常：" + vs.UpdateError
+					statusLine = "上次更新状态：" + vs.UpdateError
 					statusColor = pal.Coral
 				case vs.LastUpdateCheckAt != nil:
 					statusLine = fmt.Sprintf("已是最新版本 v%s（上次检查 %s）", app.AppVersion, vs.LastUpdateCheckAt.Format("15:04"))
@@ -888,12 +897,22 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 					ui.Text(c, fmt.Sprintf("已忽略 v%s 的自动提示，点击「立即检查更新」可重新显示", vs.SkippedUpdateVersion)).FontSize(11.5).TextColor(pal.TextFaint)
 				}
 			})
-			ActionBtn(c, pal, "立即检查更新", nil, "refresh", false, vs.UpdateChecking || vs.UpdateInstalling, func() {
+			ActionBtn(c, pal, "立即检查更新", nil, "refresh", false, vs.UpdateChecking || vs.UpdateStaging || vs.UpdateInstalling, func() {
 				go m.Svc.CheckForUpdates(true)
 			})
 			if vs.AvailableUpdate != nil && !vs.UpdateInstalling {
-				a := pal.Amber
-				ActionBtn(c, pal, "立即下载并重启升级", &a, "", false, false, func() {
+				SmallActionButton(c, pal, "跳过此版本", nil, false, func() {
+					m.Svc.SkipAvailableUpdate()
+				})
+				btnLabel := "准备并重启更新"
+				btnTint := pal.Amber
+				if vs.UpdateReady {
+					btnLabel = "重启以安装更新"
+					btnTint = pal.Emerald
+				} else if vs.UpdateManualRequired {
+					btnLabel = "打开下载页"
+				}
+				ActionBtn(c, pal, btnLabel, &btnTint, "", false, vs.UpdateStaging, func() {
 					m.Svc.RequestInstallUpdate()
 				})
 			}

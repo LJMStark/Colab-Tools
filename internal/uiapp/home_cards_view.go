@@ -267,7 +267,8 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).
 					OnClick(func() {
 						m.ShowTaskPicker = false
-						m.ShowHomeOptions = true
+						m.ShowHomeOptions = false
+						m.ShowTaskConfig = true
 					}).Children(func() {
 					ui.Text(c, "参数 ›").FontSize(12).FontWeight(500).TextColor(pal.TextMuted)
 				})
@@ -885,6 +886,8 @@ func (m *MainUI) bentoStrategy(c *ui.Context, pal Palette, acc core.AccountProfi
 		})
 		ui.Spacer(c)
 		ui.Row(c).FillWidth().Padding(6, 10).Radius(8).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).AlignItems(ui.Center).Cursor(ui.CursorPointer).OnClick(func() {
+			m.ShowTaskPicker = false
+			m.ShowTaskConfig = false
 			m.ShowHomeOptions = !m.ShowHomeOptions
 		}).Children(func() {
 			ui.Text(c, "调整策略与进阶选项").FontSize(12).FontWeight(500).TextColor(pal.TextPrimary)
@@ -894,14 +897,12 @@ func (m *MainUI) bentoStrategy(c *ui.Context, pal Palette, acc core.AccountProfi
 	})
 }
 
-// renderHomeOptionsDrawer renders the focused inspector inside the centered ui.Overlay:
-// contextual recipe parameters (only when GGUF / Custom H3 / LLM selected) + GPU strategy + Drive toggle.
-func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
-	isVideo := !acc.EnableLLMModule && (acc.DeployRecipe.IsVideoComfy() || acc.WorkloadKind == core.WorkloadVideo)
-
+// renderTaskConfigContent renders ONLY the parameters belonging to the currently selected task
+// (opened from Card 3's "参数 ›" button), completely decoupled from GPU queue strategy.
+func (m *MainUI) renderTaskConfigContent(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
 	if acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlashGGUF {
 		SectionCard(c, pal, "轻量 GGUF 精度", acc.H3GGUFQuant, func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).FillWidth().Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 				for _, q := range []struct{ val, lbl string }{
 					{"Q4_K_M", "Q4_K_M（约 8GB · 推荐）"},
 					{"Q6_K", "Q6_K（约 11GB · 更细）"},
@@ -917,7 +918,7 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 			})
 		})
 	} else if acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantCustom {
-		SectionCard(c, pal, "自定义 H3 模型来源", "主页可随时切换任务", func() {
+		SectionCard(c, pal, "自定义 H3 模型来源", "留空即走默认目录", func() {
 			driveOnly := acc.H3DriveOnly
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
@@ -931,21 +932,25 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 				}
 			})
 			if !acc.H3DriveOnly {
-				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.TextInput(c, &m.H3CustomRepoDraft).Placeholder("HuggingFace 仓库，如 owner/repo").Width(220)
-					ui.TextInput(c, &m.H3CustomFilesDraft).Placeholder("模型文件名（多个用英文逗号隔开）").Grow(1)
-					SmallActionButton(c, pal, "保存来源", &pal.Amber, false, func() {
-						repo := strings.TrimSpace(m.H3CustomRepoDraft)
-						files := core.SanitizeCustomHFFiles(m.H3CustomFilesDraft)
-						if !core.IsValidHFRepo(repo) || files == "" {
-							m.Svc.ShowToast("仓库格式应为 owner/repo，且文件名不能包含空格或特殊字符")
-							return
-						}
-						cp := acc
-						cp.H3CustomHFRepo = repo
-						cp.H3CustomHFFiles = files
-						m.Svc.UpdateAccount(cp)
-						m.Svc.ShowToast("已保存自定义 H3 模型来源")
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c, &m.H3CustomRepoDraft).Placeholder("HuggingFace 仓库，如 owner/repo").Grow(1)
+					})
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c, &m.H3CustomFilesDraft).Placeholder("模型文件名（多个用英文逗号隔开）").Grow(1)
+						SmallActionButton(c, pal, "保存来源", &pal.Amber, false, func() {
+							repo := strings.TrimSpace(m.H3CustomRepoDraft)
+							files := core.SanitizeCustomHFFiles(m.H3CustomFilesDraft)
+							if !core.IsValidHFRepo(repo) || files == "" {
+								m.Svc.ShowToast("仓库格式应为 owner/repo，且文件名不能包含空格或特殊字符")
+								return
+							}
+							cp := acc
+							cp.H3CustomHFRepo = repo
+							cp.H3CustomHFFiles = files
+							m.Svc.UpdateAccount(cp)
+							m.Svc.ShowToast("已保存自定义 H3 模型来源")
+						})
 					})
 				})
 			}
@@ -994,7 +999,7 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 			}
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.TextInput(c, &m.LLMFileDraft).Placeholder("可选指定 .gguf 文件名（留空自动挑量化）").Grow(1)
-				ui.TextInput(c, &m.LLMCtxDraft).Placeholder("可选上下文如 65536").Width(150)
+				ui.TextInput(c, &m.LLMCtxDraft).Placeholder("可选上下文如 65536").Width(140)
 				SmallActionButton(c, pal, "保存模型配置", &pal.Amber, false, func() {
 					cp := acc
 					if curPreset == core.LLMPresetCustom {
@@ -1034,7 +1039,23 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 				})
 			})
 		})
+		m.renderIntegrationsPanel(c, pal, acc, rt)
 	}
+
+	if rt.Phase.IsRunning() && acc.DeployRecipe.IsVideoComfy() {
+		cliReady := m.Svc.ViewState().CLIInstalled
+		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+			SmallActionButton(c, pal, "按新参数立即重新部署", &pal.Amber, !cliReady, func() {
+				m.ShowTaskConfig = false
+				m.Svc.DeployNow(acc.ID)
+			})
+		})
+	}
+}
+
+// renderHomeOptionsDrawer renders the dedicated GPU Strategy, Drive storage & Per-GPU Override rules inspector.
+func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
+	isVideo := !acc.EnableLLMModule && (acc.DeployRecipe.IsVideoComfy() || acc.WorkloadKind == core.WorkloadVideo)
 
 	// GPU Strategy & Persistent Queue
 	SectionCard(c, pal, "显卡怎么挑", core.EffectiveGPUPlanSummary(acc), func() {
@@ -1094,9 +1115,6 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 
 	m.renderGPUOverridesCard(c, pal, acc)
 
-	if acc.DeployRecipe == core.RecipeLLMProxy {
-		m.renderIntegrationsPanel(c, pal, acc, rt)
-	}
 	if isVideo {
 		SectionCard(c, pal, "视频存储", "已自动启用本机加密直连与加速", func() {
 			useDrive := acc.UseGoogleDrive

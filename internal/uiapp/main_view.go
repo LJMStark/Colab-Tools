@@ -35,7 +35,8 @@ type MainUI struct {
 	SelectedCopyProto    integrations.CopyProtocolKind
 	AgreedRemoteScript   bool
 	ShowTaskPicker       bool // Grouped task preset popover anchored to Card 3
-	ShowHomeOptions      bool // Centered overlay inspector for recipe, GPU strategy & options
+	ShowTaskConfig       bool // Focused overlay for the selected task's own parameters (Custom H3 / GGUF / LLM)
+	ShowHomeOptions      bool // Centered overlay inspector for GPU strategy, Drive & per-GPU override rules
 	ShowDeployLog        bool // Centered overlay showing remote deploy & ComfyUI logs
 	ShowErrorRaw         bool // Toggle raw CLI snippet in error banner
 	ShowAdvancedSettings bool // Collapsible advanced parameters in Settings (collapsed by default)
@@ -182,7 +183,6 @@ func (m *MainUI) View(c *ui.Context) {
 		} else {
 			m.renderTopCapsuleBar(c, pal)
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
-			m.renderUpdateBanner(c, pal, vs)
 
 			body := func() {
 				ui.Column(c).FillWidth().Padding(16, 24, 22, 24).Gap(14).Children(func() {
@@ -207,9 +207,12 @@ func (m *MainUI) View(c *ui.Context) {
 		}
 	})
 
-	// Centered Inspector Modal Overlay for GPU strategy & run options
-	if m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil || vs.SelectedSection != app.SectionHome {
+	// Centered Inspector Modal Overlays
+	if m.ShowTaskConfig || m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil || vs.SelectedSection != app.SectionHome {
 		m.ShowTaskPicker = false
+	}
+	if m.ShowTaskConfig {
+		m.renderTaskConfigOverlay(c, pal)
 	}
 	if m.ShowHomeOptions {
 		m.renderHomeOptionsOverlay(c, pal)
@@ -234,6 +237,62 @@ func (m *MainUI) View(c *ui.Context) {
 			})
 		})
 	}
+}
+
+func (m *MainUI) renderTaskConfigOverlay(c *ui.Context, pal Palette) {
+	acc, hasAcc := m.Svc.SelectedAccount()
+	if !hasAcc {
+		return
+	}
+	rt := m.Svc.StateFor(acc.ID)
+
+	title := "任务参数配置"
+	led := pal.Amber
+	switch {
+	case acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantFlashGGUF:
+		title = "轻量 GGUF 参数"
+	case acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantCustom:
+		title = "自定义 H3 参数"
+	case acc.DeployRecipe == core.RecipeLLMProxy:
+		title = "大模型代理配置"
+		led = pal.Sky
+	}
+
+	ui.Overlay(c, func() {
+		ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+			Background(ui.RGBA(0, 0, 0, 0.45)).
+			OnClick(func() {
+				m.ShowTaskConfig = false
+			})
+
+		ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).
+			PassThrough().
+			Padding(16, 24).
+			AlignItems(ui.Center).
+			Justify(ui.Center).
+			Children(func() {
+				card := PrecisionCard(c, pal, 20, 18, func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+						DrawPrecisionLED(c, led, 12)
+						ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
+						ui.Spacer(c)
+						SmallActionButton(c, pal, "完成", nil, false, func() {
+							m.ShowTaskConfig = false
+						})
+					})
+
+					ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+
+					ui.Scroll(c).FillWidth().Grow(1).MaxHeight(480).Children(func() {
+						ui.Column(c).FillWidth().Gap(12).Padding(2, 4, 4, 0).Children(func() {
+							m.renderTaskConfigContent(c, pal, acc, rt)
+						})
+					})
+				}).Width(640).MaxHeight(560).Gap(12).
+					Shadow(0, 20, 50, -8, ui.RGBA(0, 0, 0, 0.42))
+				_ = card
+			})
+	})
 }
 
 func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
@@ -267,7 +326,7 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 				card := PrecisionCard(c, pal, 20, 18, func() {
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 						DrawPrecisionLED(c, pal.Amber, 12)
-						ui.Text(c, "显卡策略与进阶选项").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
+						ui.Text(c, "显卡策略与守候").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
 						ui.Spacer(c)
 						SmallActionButton(c, pal, "完成", nil, false, func() {
 							m.ShowHomeOptions = false
@@ -289,6 +348,8 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 }
 
 func (m *MainUI) openDeployLogOverlay(accountID string) {
+	m.ShowTaskPicker = false
+	m.ShowTaskConfig = false
 	m.ShowHomeOptions = false
 	m.ShowDeployLog = true
 	m.Svc.RefreshDeployLog(accountID)
@@ -546,68 +607,6 @@ func (m *MainUI) centeredWorkbench(c *ui.Context, fn func()) {
 	})
 }
 
-func (m *MainUI) renderUpdateBanner(c *ui.Context, pal Palette, vs app.ViewStateSnapshot) {
-	if vs.AvailableUpdate == nil && !vs.UpdateInstalling {
-		return
-	}
-	// On Settings page, the dedicated Application Update card already displays the update controls.
-	if vs.SelectedSection == app.SectionSettings && !vs.UpdateInstalling {
-		return
-	}
-	ui.Column(c).FillWidth().Padding(10, 24, 0, 24).Children(func() {
-		ui.Row(c).FillWidth().Padding(10, 14).Radius(12).
-			Background(pal.CardBg).
-			Border(1, pal.SubtleBorder).
-			AlignItems(ui.Center).
-			Gap(12).Children(func() {
-			led := pal.Amber
-			if vs.UpdateInstalling {
-				led = pal.Emerald
-			}
-			DrawPrecisionLED(c, led, 10)
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				title := "正在准备升级…"
-				subtitle := vs.UpdateStatusText
-				if vs.AvailableUpdate != nil {
-					title = fmt.Sprintf("发现新版本 v%s（当前 v%s）", vs.AvailableUpdate.Version, app.AppVersion)
-					if !vs.UpdateInstalling {
-						subtitle = vs.AvailableUpdate.SummaryLine()
-					}
-				}
-				ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
-				if subtitle != "" {
-					ui.Text(c, subtitle).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				}
-				if vs.UpdateInstalling {
-					pct := vs.UpdateProgress
-					if pct < 0 {
-						pct = 0
-					}
-					if pct > 1 {
-						pct = 1
-					}
-					ui.Box(c).FillWidth().Height(4).Radius(2).Background(pal.RecessedBg).Margin(4, 0, 0, 0).Children(func() {
-						ui.Box(c).WidthPercent(float32(pct * 100)).Height(4).Radius(2).Background(pal.Emerald)
-					})
-				}
-			})
-
-			if vs.UpdateInstalling {
-				e := pal.Emerald
-				StatusPill(c, pal, &e, fmt.Sprintf("%.0f%%", vs.UpdateProgress*100))
-			} else {
-				SmallActionButton(c, pal, "跳过此版本", nil, false, func() {
-					m.Svc.SkipAvailableUpdate()
-				})
-				a := pal.Amber
-				ActionBtn(c, pal, "立即下载并重启升级", &a, "", false, false, func() {
-					m.Svc.RequestInstallUpdate()
-				})
-			}
-		})
-	})
-}
-
 // MARK: - Top Mole-Style Floating Capsule Bar
 
 func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
@@ -689,60 +688,69 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 
 		ui.Spacer(c)
 
-		// Right live status pill with aligned refresh vector icon
-		pillColor, pillLabel := m.topRightPill(pal, vs.CLIInstalled)
-		ui.Row(c).Gap(7).Padding(6, 13).Radius(999).
-			Background(pal.SubtleBg).
-			Border(1, ui.Color{}).
-			BorderLinearGradient(ui.LinearGradient{From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180}).
-			InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight).
+		// Right minimalist Version / Seamless Auto-Update pill (zero duplicate power status)
+		pillColor, pillLabel, pillHighlight, pillClick := m.topRightVersionPill(pal, vs)
+		pill := ui.Row(c).Gap(7).Padding(6, 13).Radius(999).
 			AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).
-			OnClick(func() {
-				if !vs.CLIInstalled {
-					m.Svc.ReopenOnboarding()
-				} else {
-					go m.Svc.RefreshAllAccounts(true, false)
-				}
-			}).Children(func() {
-			DrawPrecisionLED(c, pillColor, 10)
-			ui.Text(c, pillLabel).FontSize(12.5).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
-			if vs.CLIInstalled {
-				ToolbarIcon(c, "refresh", 13, pal.TextMuted)
+			Cursor(ui.CursorPointer)
+		if pillHighlight != nil {
+			pill.Background(WithAlpha(*pillHighlight, 0.13)).
+				Border(1, WithAlpha(*pillHighlight, 0.45)).
+				InsetShadow(0, 1, 0, 0, WithAlpha(*pillHighlight, 0.18))
+		} else {
+			pill.Background(pal.SubtleBg).
+				Border(1, ui.Color{}).
+				BorderLinearGradient(ui.LinearGradient{From: pal.CardBorderTop, To: pal.CardBorderBottom, Angle: 180}).
+				InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight)
+		}
+		pill.OnClick(pillClick).Children(func() {
+			if pillColor != nil {
+				DrawPrecisionLED(c, *pillColor, 9)
 			}
+			txtCol := pal.TextMuted
+			txtWeight := 500
+			if pillHighlight != nil || !vs.CLIInstalled {
+				txtCol = pal.TextPrimary
+				txtWeight = 600
+			}
+			ui.Text(c, pillLabel).FontSize(12.5).FontWeight(txtWeight).FontFeatures("tnum").TextColor(txtCol).MaxLines(1)
 		})
 	})
 }
 
-func (m *MainUI) topRightPill(pal Palette, cliInstalled bool) (ui.Color, string) {
-	if !cliInstalled {
-		return pal.Coral, "需安装 Colab CLI"
+func (m *MainUI) topRightVersionPill(pal Palette, vs app.ViewStateSnapshot) (dot *ui.Color, label string, highlight *ui.Color, onClick func()) {
+	if !vs.CLIInstalled {
+		c := pal.Coral
+		return &c, "需安装 Colab CLI", &c, func() { m.Svc.ReopenOnboarding() }
 	}
-	running := m.Svc.RunningAccountCount()
-	if running >= 2 {
-		return pal.Emerald, fmt.Sprintf("%d 台已开机", running)
+	if vs.UpdateInstalling {
+		e := pal.Emerald
+		return &e, "正在重启更新…", &e, func() {}
 	}
-	if running == 1 {
-		for _, a := range m.Svc.AccountsSnapshot() {
-			rt := m.Svc.StateFor(a.ID)
-			if rt.Phase.IsRunning() {
-				return pal.Emerald, fmt.Sprintf("已开机 · %s", rt.ShortGPUName())
-			}
+	if vs.UpdateReady {
+		e := pal.Emerald
+		return &e, "重启以安装更新", &e, func() { m.Svc.RequestInstallUpdate() }
+	}
+	if vs.UpdateStaging {
+		a := pal.Amber
+		lbl := "准备更新…"
+		if vs.UpdateProgress > 0.05 && vs.UpdateProgress < 0.99 {
+			lbl = fmt.Sprintf("准备更新 %.0f%%", vs.UpdateProgress*100)
 		}
+		return &a, lbl, nil, func() { m.Svc.RequestInstallUpdate() }
 	}
-	for _, a := range m.Svc.AccountsSnapshot() {
-		rt := m.Svc.StateFor(a.ID)
-		if rt.Phase.IsQueuing() {
-			if rt.Phase.QueuePersistent {
-				return pal.Amber, fmt.Sprintf("守候 第%d轮", rt.Phase.QueueAttempt)
-			}
-			return pal.Amber, fmt.Sprintf("排队 %d/%d", rt.Phase.QueueAttempt, rt.Phase.QueueMax)
-		}
-		if rt.Phase.Kind == core.PhaseStarting {
-			return pal.Amber, "正在开机"
-		}
+	if vs.UpdateChecking {
+		mCol := pal.TextMuted
+		return &mCol, "检查更新…", nil, func() {}
 	}
-	return pal.TextFaint, "已关机"
+	if vs.AvailableUpdate != nil {
+		a := pal.Amber
+		if vs.UpdateManualRequired {
+			return &a, fmt.Sprintf("有新版 v%s", vs.AvailableUpdate.Version), &a, func() { m.Svc.RequestInstallUpdate() }
+		}
+		return &a, fmt.Sprintf("升级 v%s", vs.AvailableUpdate.Version), &a, func() { m.Svc.RequestInstallUpdate() }
+	}
+	return nil, "v" + app.AppVersion, nil, func() { go m.Svc.CheckForUpdates(true) }
 }
 
 func drawBannerSemanticBar(p *ui.Painter, r ui.Rect, col ui.Color) {

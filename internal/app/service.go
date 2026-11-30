@@ -57,6 +57,9 @@ type ViewStateSnapshot struct {
 	SkippedUpdateVersion   string
 	AvailableUpdate        *updater.ReleaseInfo
 	UpdateChecking         bool
+	UpdateStaging          bool
+	UpdateReady            bool
+	UpdateManualRequired   bool
 	UpdateInstalling       bool
 	UpdateProgress         float64
 	UpdateStatusText       string
@@ -107,22 +110,27 @@ type Service struct {
 	ToastMessage string
 	toastTimer   *time.Timer
 
-	AvailableUpdate        *updater.ReleaseInfo
-	UpdateChecking         bool
-	UpdateInstalling       bool
-	UpdateProgress         float64
-	UpdateStatusText       string
-	UpdateError            string
-	LastUpdateCheckAt      *time.Time
-	UpdateClient           *updater.Client
-	UpdateInstaller        func(ctx context.Context, info updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
-	OnRequestUpgradeQuit   func()
-	upgradeHandover        map[string]updater.UpgradeHandoverAccount
-	pendingHandoverTunnel  map[string]upgradeHandoverTunnelTask
-	handoverTunnelInFlight map[string]string
-	pendingHandoverLLMKey  map[string]string
-	updateCheckInitDelay   time.Duration
-	updateCheckInterval    time.Duration
+	AvailableUpdate          *updater.ReleaseInfo
+	UpdateChecking           bool
+	UpdateInstalling         bool
+	UpdateProgress           float64
+	UpdateStatusText         string
+	UpdateError              string
+	LastUpdateCheckAt        *time.Time
+	UpdateClient             *updater.Client
+	UpdateInstaller          func(ctx context.Context, info updater.ReleaseInfo, onProgress func(downloaded, total int64)) error
+	OnRequestUpgradeQuit     func()
+	stagedUpdate             *stagedUpdate
+	updateStaging            bool
+	updateManualRequired     bool
+	failedBackgroundStageVer string
+	upgradeExiting           bool
+	upgradeHandover          map[string]updater.UpgradeHandoverAccount
+	pendingHandoverTunnel    map[string]upgradeHandoverTunnelTask
+	handoverTunnelInFlight   map[string]string
+	pendingHandoverLLMKey    map[string]string
+	updateCheckInitDelay     time.Duration
+	updateCheckInterval      time.Duration
 
 	ActiveQueueAccountID string
 	activeQueueToken     string
@@ -451,9 +459,17 @@ func (s *Service) Shutdown() {
 	for id := range s.sshTunnels {
 		ids = append(ids, id)
 	}
+	var unusedStageDir string
+	if !s.upgradeExiting && s.stagedUpdate != nil && s.stagedUpdate.WorkDir != "" {
+		unusedStageDir = s.stagedUpdate.WorkDir
+		s.stagedUpdate = nil
+	}
 	s.mu.Unlock()
 	for _, id := range ids {
 		s.StopSSHTunnel(id)
+	}
+	if unusedStageDir != "" {
+		_ = os.RemoveAll(unusedStageDir)
 	}
 }
 
@@ -625,6 +641,9 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		SkippedUpdateVersion:   s.Settings.SkippedUpdateVersion,
 		AvailableUpdate:        availCopy,
 		UpdateChecking:         s.UpdateChecking,
+		UpdateStaging:          s.updateStaging,
+		UpdateReady:            s.stagedUpdate != nil && s.AvailableUpdate != nil && s.stagedUpdate.Info.Version == s.AvailableUpdate.Version,
+		UpdateManualRequired:   s.updateManualRequired,
 		UpdateInstalling:       s.UpdateInstalling,
 		UpdateProgress:         s.UpdateProgress,
 		UpdateStatusText:       s.UpdateStatusText,
