@@ -64,7 +64,7 @@
 3. **直接拿软链接挂 Google Drive 读几十 GB 大模型，慢到卡死还动不动掉盘**
    - **Colab Tools 怎么帮**：聪明分工——有 Google Drive 时，开机先把 H3 底座与主权重按需顺序拷到云端本地高速盘（并消除 HF 下载双倍占盘），你放进 `ColabTools/models/` 里的其他模型通过 `extra_model_paths.yaml` 零拷贝直挂立即可见；工作流开机从 `ColabTools/workflows/` 拷入本地高速盘，运行期加锁单向增量备份回 Drive 并在关机前冲刷落盘，同时预装官方 **ComfyUI-Manager v4** 与画布内服务端补模插件，**每生成完一条视频立刻自动写进 Drive 的 `outputs` 文件夹**。不想绑 Drive 也能直接纯云端试跑。
 4. **Colab 网页一关就断连，原生代理开 ComfyUI 动不动黑屏**
-   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道（`127.0.0.1:8188`）**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。纯 Go 零依赖打包（每个 ZIP 约 10 MB，无 Electron），在 **macOS** 上轻量顺滑。
+   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。默认使用 `127.0.0.1:8188`，端口被占用时会自动换一个可用的本机端口。纯 Go 零依赖打包（每个 ZIP 约 10 MB，无 Electron），在 **macOS** 上轻量顺滑。
 
 ---
 
@@ -87,10 +87,10 @@
 
 点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
 
-| 「关于本机」显示的内容 | v0.3.28 安装包 |
+| 「关于本机」显示的内容 | v0.3.29 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.28/Colab-Tools-v0.3.28-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.28/Colab-Tools-v0.3.28-macOS-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-x86_64.zip) |
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点顶部中央的 **电源大标志（已关机 · 点击开机）** 就行。

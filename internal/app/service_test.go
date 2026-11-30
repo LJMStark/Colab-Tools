@@ -315,6 +315,15 @@ func TestFailureNotificationsTestNotificationAndTrayLiveStatus(t *testing.T) {
 	svc.Settings.SelectedAccountID = acc.ID
 	svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
 
+	refreshDone := make(chan struct{})
+	finishRefresh := sync.OnceFunc(func() { close(refreshDone) })
+	svc.OnUIInvalidate = func() {
+		state := svc.StateFor(acc.ID)
+		if state.LastUsageFetchAt != nil && !state.UsageFetching {
+			finishRefresh()
+		}
+	}
+
 	var sessionOnline bool
 	var mockMu sync.Mutex
 	fr := &fakeRunner{}
@@ -370,6 +379,14 @@ func TestFailureNotificationsTestNotificationAndTrayLiveStatus(t *testing.T) {
 	}
 	for _, fc := range failureCases {
 		svc.handleProvisionFailure(acc, fc)
+		if fc.Kind == core.OutcomePrecondition412 {
+			// This case refreshes the account asynchronously. Finish it before simulating the next failure.
+			select {
+			case <-refreshDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("account refresh did not finish after the 412 response")
+			}
+		}
 	}
 	mu.Lock()
 	if len(notices) != len(failureCases) {

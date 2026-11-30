@@ -17,6 +17,8 @@ chmod +x scripts/package.sh
 
 The script builds for the current Mac by default. To package for another Mac, use `--arch=arm64` for Apple silicon or `--arch=x86_64` for Intel. Each ZIP contains one architecture.
 
+CI builds on both architectures, extracts each ZIP, verifies the app signature, and opens the main window. The Intel job also runs the bundled first-time installer and checks that the official Colab CLI can generate a Google sign-in URL. See the [macOS CI workflow](.github/workflows/ci.yml).
+
 ## Coding Guidelines
 
 1. **Official CLI Only**: Never add private/undocumented Colab web endpoints, cookie scrapers, or fake kernel keepalive loops.
@@ -25,7 +27,7 @@ The script builds for the current Mac by default. To package for another Mac, us
    - Run `GOTOOLCHAIN=auto go vet ./...`, `GOTOOLCHAIN=auto go tool mygo vet .`, and `GOTOOLCHAIN=auto go test -race ./...` and ensure all tests pass.
    - Verify LLM script parity (`cmp -s scripts/templates/llm-proxy.sh scripts/remote/start_server.sh`) and run shell syntax checks one file at a time (never `bash -n a.sh b.sh`, which only checks the first file):
      ```bash
-     for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh docs/examples/*.sh; do bash -n "$f" || exit 1; done
+     for f in scripts/package.sh scripts/remote/start_server.sh scripts/templates/*.sh resources/darwin-amd64/*.sh docs/examples/*.sh; do bash -n "$f" || exit 1; done
      ```
    - Ensure release binaries do not leak local workspace paths (`./scripts/package.sh --mac --zip`).
 

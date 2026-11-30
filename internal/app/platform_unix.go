@@ -5,6 +5,7 @@ package app
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/LJMStark/Colab-Tools/internal/core"
 	"github.com/LJMStark/Colab-Tools/internal/runner"
+	"github.com/LJMStark/Colab-Tools/internal/vault"
 	"github.com/google/uuid"
 )
 
@@ -22,17 +24,20 @@ func openTerminalCommand(shellCmd string) error {
 	if err := os.MkdirAll(scriptDir, 0o700); err != nil {
 		return err
 	}
-	scriptPath := filepath.Join(scriptDir, fmt.Sprintf("launch-%s.command", uuid.New().String()[:8]))
-	body := fmt.Sprintf("#!/usr/bin/env bash\nrm -f %s\n%s\n", runner.ShellEscapePOSIX(scriptPath), shellCmd)
-	if err := os.WriteFile(scriptPath, []byte(body), 0o700); err != nil {
+	scriptPath := filepath.Join(scriptDir, "launch-"+uuid.NewString()+".command")
+	script, err := os.OpenFile(scriptPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+	if err != nil {
 		return err
 	}
-	cmd := exec.Command("open", "-a", "Terminal", scriptPath)
-	if err := cmd.Start(); err != nil {
-		return err
+	_, writeErr := fmt.Fprintf(script, "#!/bin/bash\n/bin/rm -f -- \"$0\"\n%s\n", shellCmd)
+	if err = errors.Join(writeErr, script.Close()); err == nil {
+		// Without -W, open returns as soon as Terminal accepts or rejects the launcher.
+		err = exec.Command("open", "-a", "Terminal", scriptPath).Run()
 	}
-	go func() { _ = cmd.Wait() }()
-	return nil
+	if err != nil {
+		vault.ShredAndRemove(scriptPath)
+	}
+	return err
 }
 
 // ensureLocalSSHKey 检查本地 ~/.ssh 下是否有可用的密钥对；若均不存在则静默生成 ed25519 密钥。
@@ -128,8 +133,21 @@ func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile,
 	}
 	cmd := strings.Join(escaped, " ")
 	if adcPath != "" {
-		escADC := runner.ShellEscapePOSIX(adcPath)
-		cmd = fmt.Sprintf("export GOOGLE_APPLICATION_CREDENTIALS=%s && trap 'rm -f %s' EXIT && %s", escADC, escADC, cmd)
+		// The independent Terminal session can outlive the app. Its shell owns cleanup.
+		cmd = fmt.Sprintf(`export GOOGLE_APPLICATION_CREDENTIALS=%s
+cleanup_adc() {
+  local file="$GOOGLE_APPLICATION_CREDENTIALS" size
+  [[ -f "$file" && ! -L "$file" ]] || return 0
+  size=$(/usr/bin/wc -c < "$file") || return 1
+  if (( size > 0 )); then
+    /bin/dd if=/dev/zero of="$file" bs="$((size))" count=1 conv=notrunc,fsync 2>/dev/null || return 1
+  fi
+  /bin/rm -f -- "$file"
+}
+trap 'cleanup_adc || echo "临时登录文件清理失败，请重新打开 Colab Tools 重试清理。" >&2' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+%s`, runner.ShellEscapePOSIX(adcPath), cmd)
 	}
 	return cmd, false
 }

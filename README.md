@@ -64,7 +64,7 @@ Renting A100 / G4 / H100 GPUs through Google Colab is great value for running vi
 3. **Symlinking 20GB+ weights straight from Google Drive FUSE causes stalls and disconnects**
    - **How Colab Tools helps**: When Google Drive is enabled, Colab Tools sequentially copies active H3 base weights onto the VM's fast local NVMe SSD (`rsync -ahW`) with zero double-copy HF downloads, mounts your custom `ColabTools/models/` subfolders zero-copy via `extra_model_paths.yaml`, seeds workflows on boot and backs up changes incrementally to `ColabTools/workflows/` (`flock`-guarded, plus pre-shutdown flush), pre-installs **ComfyUI-Manager v4** + **Workflow Models Downloader** for in-canvas missing model/node downloads, and **writes every finished video clip straight to Drive `outputs/`**. You can also turn Drive off for quick cloud-only trials.
 4. **Colab tabs drop connections and native port proxy breaks ComfyUI WebSockets**
-   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel (`127.0.0.1:8188`)** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), fast and lightweight on **macOS**.
+   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. The tunnel listens only on `127.0.0.1`. It defaults to port `8188` and picks another available local port if needed. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), fast and lightweight on **macOS**.
 
 ---
 
@@ -87,10 +87,10 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 Open **Apple menu → About This Mac** to choose your download.
 
-| What you see | v0.3.28 download |
+| What you see | v0.3.29 download |
 | --- | --- |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.28/Colab-Tools-v0.3.28-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.28/Colab-Tools-v0.3.28-macOS-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.29/Colab-Tools-v0.3.29-macOS-x86_64.zip) |
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it.
 2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-center **Power button** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).

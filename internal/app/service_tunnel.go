@@ -151,11 +151,13 @@ func (s *Service) LaunchClaudeTerminal(accountID string) {
 	if opener == nil {
 		opener = openTerminalCommand
 	}
-	if err := opener(cmd); err != nil {
-		s.ShowToast("拉起终端失败：" + err.Error())
-	} else {
-		s.ShowToast("已在独立终端安全拉起 Claude Code")
-	}
+	go func() {
+		if err := opener(cmd); err != nil {
+			s.ShowToast("没能打开 Claude 终端。这次操作不影响云端计费。请先打开 Mac 的「终端」，再重试。")
+		} else {
+			s.ShowToast("已在独立终端安全拉起 Claude Code")
+		}
+	}()
 }
 
 func (s *Service) OpenCloudTerminal(accountID string) {
@@ -215,7 +217,7 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 		if !reused && adcPath != "" {
 			vault.ShredAndRemove(adcPath)
 		}
-		s.ShowToast("打开云端终端失败：" + err.Error())
+		s.ShowToast("打开云端终端失败。这次操作不影响云端计费。请先打开 Mac 的「终端」，再点「云端终端」重试。")
 		return
 	}
 	if reused {

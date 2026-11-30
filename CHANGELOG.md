@@ -3,6 +3,11 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.29] - 2026-11-30
+
+- 隔离账号的云端终端退出时，会先覆写再删除临时登录文件。如果 Mac 拒绝打开终端，应用会立即清理临时文件，并提示如何重试。
+- 打开 Claude Code 时，主窗口可以继续操作。云端终端和 Claude Code 的启动失败提示都会说明此次操作对云端计费的影响。
+
 ## [0.3.28] - 2026-11-29
 
 - 修复「一键下回本机」在临时盘清单读取失败时误报「已全部下回本机」的问题。现在会显示实际保存条数，提醒在关机前重试。只有完整扫描确认空盘时，才会提示「临时盘未发现成片」。
