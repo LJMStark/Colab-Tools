@@ -206,7 +206,7 @@ func (m *MainUI) renderPersistentQueueSection(c *ui.Context, pal Palette, acc co
 			applyToggle(!acc.QueuePersistentMode)
 		}).Children(func() {
 			ui.Text(c, "抢不到就持续守候（低频挂机，最长 8 小时）").FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, "前 3 轮快速试，之后每 8–12 分钟探一次防风控；遇限流立刻停，抢到自动开启闲置关机").FontSize(11.5).TextColor(pal.TextMuted)
+			ui.Text(c, "前 2 轮自动冲刺（30–90 秒），第 4 轮起每 4–6 分钟探一次；遇限流立刻保护停机，抢到自动开启闲置关机").FontSize(11.5).TextColor(pal.TextMuted)
 			if acc.UseGoogleDrive {
 				ui.Text(c, "提醒：已勾选挂 Google Drive，抢到卡后需在 90 秒内点浏览器「允许」；若人不在电脑前，超时会自动切纯云端继续跑（记得手动下成片）。").FontSize(11.5).TextColor(pal.Amber)
 			}
@@ -840,6 +840,56 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 						ui.Text(c, "⚠ "+m.PortValidationErr).FontSize(12).TextColor(pal.Coral)
 					}
 				}
+
+				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+
+				if !m.ProvisionProxyDraftSynced {
+					m.ProvisionProxyDraft = vs.ProvisionProxyURL
+					m.ProvisionProxyDraftSynced = true
+				}
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "开机请求代理").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+						ui.TextInput(c, &m.ProvisionProxyDraft).Placeholder("留空沿用系统默认网络；如 http://127.0.0.1:7890").Grow(1)
+						if vs.ProvisionProxyHasAuth {
+							Badge(c, pal, "钥匙串加密", nil)
+						}
+						SmallActionButton(c, pal, "保存代理", nil, false, func() {
+							raw := strings.TrimSpace(m.ProvisionProxyDraft)
+							if raw != "" && vs.ProvisionProxyHasAuth && raw == vs.ProvisionProxyURL {
+								m.ProvisionProxyErr = ""
+								m.Svc.ShowToast("当前带认证的开机代理已安全保存在钥匙串")
+								return
+							}
+							if err := m.Svc.SetProvisionProxyURL(raw); err != nil {
+								m.ProvisionProxyErr = err.Error()
+								return
+							}
+							m.ProvisionProxyErr = ""
+							m.ProvisionProxyDraft = m.Svc.ViewState().ProvisionProxyURL
+							if raw == "" {
+								m.Svc.ShowToast("已清空开机请求代理，恢复沿用系统默认网络")
+							} else {
+								m.Svc.ShowToast("已保存开机请求代理（仅作用于申请开机）")
+							}
+						})
+						if vs.ProvisionProxyURL != "" || m.ProvisionProxyDraft != "" {
+							SmallActionButton(c, pal, "清空", nil, false, func() {
+								if err := m.Svc.SetProvisionProxyURL(""); err != nil {
+									m.ProvisionProxyErr = err.Error()
+									return
+								}
+								m.ProvisionProxyDraft = ""
+								m.ProvisionProxyErr = ""
+								m.Svc.ShowToast("已清空开机请求代理，恢复沿用系统默认网络")
+							})
+						}
+					})
+					ui.Text(c, "仅作用于向 Google 申请开机（留空沿用系统默认网络，不影响 SSH / ComfyUI / 大模型通道）；亚太连续没货时可指向本机欧美代理端口").FontSize(11).TextColor(pal.TextMuted)
+					if m.ProvisionProxyErr != "" {
+						ui.Text(c, "⚠ "+m.ProvisionProxyErr).FontSize(11.5).TextColor(pal.Coral)
+					}
+				})
 			}
 		})
 	}

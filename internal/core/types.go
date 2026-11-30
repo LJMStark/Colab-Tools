@@ -266,9 +266,9 @@ func (a AcceleratorOption) SpecSubtitle() string {
 	case AccH100:
 		return "80GB HBM3 · 约 18 CU/h"
 	case AccA100High:
-		return "锁定高内存池 · 80G 或 40G 高内存 · 约 12 CU/h"
+		return "请求高系统内存 (High-RAM) · 显存随机 40/80GB · 约 12 CU/h"
 	case AccA100Std:
-		return "40G 标准池 · 易抢到 · 约 12 CU/h"
+		return "请求标准系统内存 · 显存随机 40/80GB · 约 12 CU/h"
 	case AccA100:
 		return "40/80GB · 约 12 CU/h"
 	case AccL4:
@@ -297,9 +297,9 @@ func (a AcceleratorOption) RoleTag() string {
 	case AccH100:
 		return "极速旗舰"
 	case AccA100High:
-		return "高配锁池"
+		return "高系统内存"
 	case AccA100Std:
-		return "40G 稳妥"
+		return "标准内存"
 	case AccA100:
 		return "训练/视频"
 	case AccL4:
@@ -1741,6 +1741,8 @@ type AppSettings struct {
 	SkippedUpdateVersion     string               `json:"skippedUpdateVersion,omitempty"`
 	HasCompletedOnboarding   bool                 `json:"hasCompletedOnboarding"`
 	ThemePreference          string               `json:"themePreference"` // "system", "dark", "light"
+	ProvisionProxyURL        string               `json:"provisionProxyUrl,omitempty"`
+	ProvisionProxyHasAuth    bool                 `json:"provisionProxyHasAuth,omitempty"`
 	QueueCooldownsByAccount  map[string]time.Time `json:"queueCooldownsByAccount,omitempty"`
 }
 
@@ -2157,15 +2159,19 @@ type AccountRuntimeState struct {
 
 	UsageFetching         bool
 	LastUsageFetchAt      *time.Time
+	LastSessionFetchAt    *time.Time
 	CCSwitchSynced        bool
 	OpenCodeSynced        bool
 	CodexSynced           bool
 	SSHTunnelActive       bool
 	ActiveSSHTunnelPort   *int
 	QueueCircuitBreakTill *time.Time
+	LastRateLimitCode     string
+	PendingProvisionCheck bool
+	PendingProvisionNote  string
 	LastError             string
 	LastErrorTitle        string
-	LastErrorAction       string // "", "retry", "stop_existing", "reauth", "clear_cooldown"
+	LastErrorAction       string // "", "retry", "stop_existing", "reauth", "clear_cooldown", "reconcile"
 	LastErrorRaw          string
 
 	// In-memory runtime ledger for current active session & last allocation

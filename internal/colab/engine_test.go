@@ -160,12 +160,14 @@ func TestStrictParsersHandleNamedSessionsAndRejectPartialUsage(t *testing.T) {
 }
 
 func TestProvisionSession_412CheckErrorContinuesQueue(t *testing.T) {
+	// Reversed safety contract: 412 with failed sessions check MUST NOT blindly continue to the next card;
+	// it must return OutcomeUncertain (412_VERIFY_FAILED) to avoid duplicate billing.
 	mr := &mockRunner{}
 	mr.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
 			return runner.Result{ExitCode: 1, Stderr: "[colab] Allocation refused (precondition failed)"}
-		case strings.Contains(cmd, "usage"):
+		case strings.Contains(cmd, "sessions"):
 			return runner.Result{ExitCode: 1, Stderr: "temporary network error"}
 		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "L4"):
 			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
@@ -179,22 +181,42 @@ func TestProvisionSession_412CheckErrorContinuesQueue(t *testing.T) {
 	acc.GPUStrategy = core.GPUStrategyCustom
 	acc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccL4}
 
-	var progress []string
-	res := eng.ProvisionSession(context.Background(), acc, nil, nil, nil, func(s string) {
-		progress = append(progress, s)
-	})
-	if res.Outcome.Kind != core.OutcomeAllocated || res.Outcome.Hardware != "L4" {
-		t.Fatalf("expected 412 with usage checkErr to continue to L4 and allocate, got %+v", res.Outcome)
+	res := eng.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
+	if res.Outcome.Kind != core.OutcomeUncertain || res.Outcome.Code != "412_VERIFY_FAILED" {
+		t.Fatalf("expected 412 with sessions verify error to return OutcomeUncertain(412_VERIFY_FAILED), got %+v", res.Outcome)
+	}
+	for _, c := range mr.recordedCommands() {
+		if strings.Contains(c, "--gpu") && strings.Contains(c, "L4") {
+			t.Fatalf("must NOT switch to L4 when 412 verification failed: %v", mr.recordedCommands())
+		}
 	}
 
-	// Only when checkErr == nil && len(activeSessions) > 0 should 412 abort early
+	// Case 2: 412 with verified 0 active sessions treats G4 as capacity-limited and continues to L4
+	mrEmpty := &mockRunner{}
+	mrEmpty.onShell = func(cmd string) runner.Result {
+		switch {
+		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
+			return runner.Result{ExitCode: 1, Stderr: "[colab] Allocation refused (precondition failed)"}
+		case strings.Contains(cmd, "sessions"):
+			return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "L4"):
+			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
+		default:
+			return runner.Result{ExitCode: 0}
+		}
+	}
+	engEmpty := colab.NewEngine(mrEmpty, vault.New(vault.NewMemoryBackend()))
+	resEmpty := engEmpty.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
+	if resEmpty.Outcome.Kind != core.OutcomeAllocated || resEmpty.Outcome.Hardware != "L4" {
+		t.Fatalf("expected 412 with verified empty sessions to continue and allocate L4, got %+v", resEmpty.Outcome)
+	}
+
+	// Case 3: 412 with active session aborts early with OutcomePrecondition412
 	mr2 := &mockRunner{}
 	mr2.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
 			return runner.Result{ExitCode: 1, Stderr: "[colab] 412 precondition failed"}
-		case strings.Contains(cmd, "usage"):
-			return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 2.33/hr\nActive assignments: 1\n"}
 		case strings.Contains(cmd, "sessions"):
 			return runner.Result{ExitCode: 0, Stdout: "[other] m-s-old | Hardware: L4 | Shape: Standard | Variant: GPU\n"}
 		default:
@@ -214,69 +236,181 @@ func TestProvisionSession_TimeoutDedupAndContinue(t *testing.T) {
 	acc.GPUStrategy = core.GPUStrategyCustom
 	acc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccL4}
 
-	// Case 1: TIMEOUT on G4, FetchUsageAndSessions finds session already running -> return OutcomeAllocated immediately, never try L4
-	mr1 := &mockRunner{}
-	mr1.onShell = func(cmd string) runner.Result {
-		switch {
-		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
-			return runner.Result{ExitCode: -1, TimedOut: true}
-		case strings.Contains(cmd, "usage"):
-			return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 7.00/hr\nActive assignments: 1\n"}
-		case strings.Contains(cmd, "sessions"):
-			return runner.Result{ExitCode: 0, Stdout: "[" + acc.SessionName + "] m-s-g4ok | Hardware: G4 | Shape: Standard | Variant: GPU\n"}
-		default:
-			return runner.Result{ExitCode: 0}
-		}
+	// All uncertain delivery failures (Go TIMEOUT, CLI ReadTimeout, 502, 504) MUST return OutcomeUncertain
+	// without clearing pending state and without blindly firing L4 (reconciliation happens in Service layer).
+	cases := []struct {
+		name string
+		res  runner.Result
+		code string
+	}{
+		{"go_timeout", runner.Result{ExitCode: -15, TimedOut: true}, "TIMEOUT"},
+		{"cli_read_timeout", runner.Result{ExitCode: 1, Stderr: "requests.exceptions.ReadTimeout: Read timed out"}, "READ_TIMEOUT"},
+		{"http_502", runner.Result{ExitCode: 1, Stderr: "HTTP 502 Bad Gateway"}, "502"},
+		{"http_504", runner.Result{ExitCode: 1, Stderr: "HTTP 504 Gateway Timeout"}, "504"},
 	}
-	eng1 := colab.NewEngine(mr1, vault.New(vault.NewMemoryBackend()))
-	res1 := eng1.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
-	if res1.Outcome.Kind != core.OutcomeAllocated || res1.Outcome.Hardware != "G4" {
-		t.Fatalf("expected already-online session after timeout to return Allocated G4, got %+v", res1.Outcome)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := &mockRunner{}
+			mr.onShell = func(cmd string) runner.Result {
+				if strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4") {
+					return tc.res
+				}
+				return runner.Result{ExitCode: 0}
+			}
+			cleared := false
+			eng := colab.NewEngine(mr, vault.New(vault.NewMemoryBackend()))
+			res := eng.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+				OnDefiniteNoAlloc: func() { cleared = true },
+			})
+			if res.Outcome.Kind != core.OutcomeUncertain || res.Outcome.Code != tc.code {
+				t.Fatalf("expected OutcomeUncertain(%s), got %+v", tc.code, res.Outcome)
+			}
+			if cleared {
+				t.Fatalf("uncertain outcome must NOT clear pending provision marker")
+			}
+			for _, c := range mr.recordedCommands() {
+				if strings.Contains(c, "--gpu") && strings.Contains(c, "L4") {
+					t.Fatalf("must NEVER fire L4 after uncertain G4 result: %v", mr.recordedCommands())
+				}
+			}
+		})
 	}
-	for _, c := range mr1.recordedCommands() {
-		if strings.Contains(c, "--gpu") && strings.Contains(c, "L4") {
-			t.Fatalf("must not attempt L4 after timeout verified G4 is online: %v", mr1.recordedCommands())
-		}
-	}
+}
 
-	// Case 2: TIMEOUT on G4, checkErr == nil and confirmed NOT online -> continue and allocate L4
-	mr2 := &mockRunner{}
-	mr2.onShell = func(cmd string) runner.Result {
-		switch {
-		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
-			return runner.Result{ExitCode: -1, TimedOut: true}
-		case strings.Contains(cmd, "usage"):
-			return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
-		case strings.Contains(cmd, "sessions"):
-			return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
-		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "L4"):
+func TestProvisionSession_EnvProxyIsolationDedupBudgetAndPreSubmitRetries(t *testing.T) {
+	// 1. Proxy env + COLAB_CLI_ASSIGN_RETRIES=0 + COLAB_CLI_REQUEST_TIMEOUT=180 + isolated ADC merge ONLY on `new`
+	v := vault.New(vault.NewMemoryBackend())
+	acc := core.NewDefaultAccountProfile("Iso", "iso@example.com", core.TierAIUltra, core.AuthIsolatedVaultADC)
+	if err := v.SaveADCCredentials(acc.ID, `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rt"}`); err != nil {
+		t.Fatal(err)
+	}
+	acc.HighMem = true
+	acc.GPUStrategy = core.GPUStrategyCustom
+	acc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccG4} // duplicate target tests per-round dedup
+
+	var newEnv map[string]string
+	var newTimeout time.Duration
+	var sessEnv map[string]string
+	newCalls := 0
+	mr := &mockRunner{}
+	mr.onShellOpts = func(cmd string, opts runner.RunOptions) runner.Result {
+		if strings.Contains(cmd, "'new'") || strings.Contains(cmd, " new ") {
+			newCalls++
+			newEnv = opts.ExtraEnv
+			newTimeout = opts.Timeout
 			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
-		default:
-			return runner.Result{ExitCode: 0}
 		}
+		if strings.Contains(cmd, "sessions") {
+			sessEnv = opts.ExtraEnv
+			return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+		}
+		return runner.Result{ExitCode: 0}
 	}
-	eng2 := colab.NewEngine(mr2, vault.New(vault.NewMemoryBackend()))
-	res2 := eng2.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
-	if res2.Outcome.Kind != core.OutcomeAllocated || res2.Outcome.Hardware != "L4" {
-		t.Fatalf("expected confirmed-offline timeout on G4 to continue and allocate L4, got %+v", res2.Outcome)
+	eng := colab.NewEngine(mr, v)
+	res := eng.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		ProxyURL: "http://alice:s3cr3t@127.0.0.1:7890",
+	})
+	if res.Outcome.Kind != core.OutcomeAllocated || newCalls != 1 {
+		t.Fatalf("expected 1 allocated new call, got calls=%d outcome=%+v", newCalls, res.Outcome)
+	}
+	if newTimeout != core.QueueProvisionStepTimeout {
+		t.Fatalf("expected step timeout %v, got %v", core.QueueProvisionStepTimeout, newTimeout)
+	}
+	if newEnv["COLAB_CLI_ASSIGN_RETRIES"] != "0" || newEnv["COLAB_CLI_REQUEST_TIMEOUT"] != "180" {
+		t.Fatalf("missing CLI retry/timeout env: %+v", newEnv)
+	}
+	if newEnv["HTTPS_PROXY"] != "http://alice:s3cr3t@127.0.0.1:7890" || newEnv["http_proxy"] != "http://alice:s3cr3t@127.0.0.1:7890" {
+		t.Fatalf("missing proxy env on new: %+v", newEnv)
+	}
+	if !strings.Contains(newEnv["NO_PROXY"], "127.0.0.1") || !strings.Contains(newEnv["no_proxy"], "localhost") {
+		t.Fatalf("loopback missing from NO_PROXY: %+v", newEnv)
+	}
+	if newEnv["GOOGLE_APPLICATION_CREDENTIALS"] == "" {
+		t.Fatalf("isolated ADC credentials env lost when merging proxy env: %+v", newEnv)
+	}
+	if _, err := eng.FetchSessions(context.Background(), acc); err != nil {
+		t.Fatalf("FetchSessions failed: %v", err)
+	}
+	if sessEnv["HTTPS_PROXY"] != "" || sessEnv["HTTP_PROXY"] != "" {
+		t.Fatalf("proxy env must NOT leak into FetchSessions: %+v", sessEnv)
 	}
 
-	// Case 3: TIMEOUT on G4, verification check fails -> conservatively abort with TIMEOUT
-	mr3 := &mockRunner{}
-	mr3.onShell = func(cmd string) runner.Result {
-		switch {
-		case strings.Contains(cmd, "--gpu") && strings.Contains(cmd, "G4"):
-			return runner.Result{ExitCode: -1, TimedOut: true}
-		case strings.Contains(cmd, "usage"):
-			return runner.Result{ExitCode: 1, Stderr: "network unreachable"}
-		default:
-			return runner.Result{ExitCode: 0}
+	// 2. ProxyError stops immediately, redacts credentials, and never retries direct
+	mrProxy := &mockRunner{}
+	proxyCalls := 0
+	mrProxy.onShell = func(cmd string) runner.Result {
+		proxyCalls++
+		return runner.Result{ExitCode: 1, Stderr: "ProxyError: Cannot connect to proxy http://alice:s3cr3t@127.0.0.1:7890"}
+	}
+	engProxy := colab.NewEngine(mrProxy, v)
+	resProxy := engProxy.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		ProxyURL:             "http://alice:s3cr3t@127.0.0.1:7890",
+		PreSubmitRetryDelays: []time.Duration{time.Millisecond, time.Millisecond},
+	})
+	if resProxy.Outcome.Kind != core.OutcomePreSubmitError || resProxy.Outcome.Code != "PROXY_ERROR" || proxyCalls != 1 {
+		t.Fatalf("expected immediate stop on ProxyError with 1 call, got calls=%d outcome=%+v", proxyCalls, resProxy.Outcome)
+	}
+	if strings.Contains(resProxy.Outcome.RawDetail, "s3cr3t") {
+		t.Fatalf("proxy password leaked into RawDetail: %q", resProxy.Outcome.RawDetail)
+	}
+
+	// 3. Provable pre-submit DNS error retries at most 2 extra times (total 3 attempts)
+	mrDNS := &mockRunner{}
+	dnsCalls := 0
+	mrDNS.onShell = func(cmd string) runner.Result {
+		dnsCalls++
+		return runner.Result{ExitCode: 1, Stderr: "Failed to resolve 'colab.research.google.com'"}
+	}
+	engDNS := colab.NewEngine(mrDNS, v)
+	resDNS := engDNS.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		PreSubmitRetryDelays: []time.Duration{time.Millisecond, time.Millisecond},
+	})
+	if resDNS.Outcome.Kind != core.OutcomePreSubmitError || resDNS.Outcome.Code != "PRE_SUBMIT" || dnsCalls != 3 {
+		t.Fatalf("expected exactly 3 calls (1 + 2 pre-submit retries), got calls=%d outcome=%+v", dnsCalls, resDNS.Outcome)
+	}
+
+	// 4. Insufficient remaining budget fires ZERO `new` calls; BeforeAttempt error fires ZERO `new` calls
+	mrZero := &mockRunner{}
+	engZero := colab.NewEngine(mrZero, v)
+	tightDeadline := time.Now().Add(100 * time.Second) // < 240s MinBudget
+	resBudget := engZero.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		Deadline: &tightDeadline,
+	})
+	if resBudget.Outcome.Kind != core.OutcomeBudgetExhausted || len(mrZero.recordedCommands()) != 0 {
+		t.Fatalf("expected BudgetExhausted with 0 calls, got calls=%d outcome=%+v", len(mrZero.recordedCommands()), resBudget.Outcome)
+	}
+	resWriteFail := engZero.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		BeforeAttempt: func(core.ProbeTarget, bool) error { return fmt.Errorf("disk full") },
+	})
+	if resWriteFail.Outcome.Code != "PENDING_WRITE_FAILED" || len(mrZero.recordedCommands()) != 0 {
+		t.Fatalf("expected PENDING_WRITE_FAILED with 0 calls, got calls=%d outcome=%+v", len(mrZero.recordedCommands()), resWriteFail.Outcome)
+	}
+
+	// 5. FetchSessions strictly rejects empty stdout, header-only output, auth-swallowed fake empty output, and 0.8.0 ADC credential failure
+	for _, bad := range []runner.Result{
+		{ExitCode: 0, Stdout: ""},
+		{ExitCode: 0, Stdout: "Active sessions:\n"},
+		{ExitCode: 0, Stdout: "No active sessions.\n", Stderr: "To authorize colab-cli, open https://accounts.google.com/..."},
+		{ExitCode: 0, Stdout: "No active sessions found on server.\n", Stderr: "No valid default credentials found"},
+	} {
+		mrBad := &mockRunner{}
+		mrBad.onShell = func(string) runner.Result { return bad }
+		if _, err := colab.NewEngine(mrBad, v).FetchSessions(context.Background(), acc); err == nil {
+			t.Fatalf("expected FetchSessions to reject untrusted output: %+v", bad)
 		}
 	}
-	eng3 := colab.NewEngine(mr3, vault.New(vault.NewMemoryBackend()))
-	res3 := eng3.ProvisionSession(context.Background(), acc, nil, nil, nil, nil)
-	if res3.Outcome.Kind != core.OutcomeTransientError || res3.Outcome.Code != "TIMEOUT" {
-		t.Fatalf("expected conservative TIMEOUT when verification fails, got %+v", res3.Outcome)
+
+	// 6. Unknown generic failure (e.g. CLI local state disk-full after server assigned VM) MUST be OutcomeUncertain and keep pending marker
+	mrDiskFull := &mockRunner{}
+	mrDiskFull.onShell = func(string) runner.Result {
+		return runner.Result{ExitCode: 1, Stderr: "OSError: [Errno 28] No space left on device"}
+	}
+	clearedOnDiskErr := false
+	resDiskErr := colab.NewEngine(mrDiskFull, v).ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		OnDefiniteNoAlloc: func() { clearedOnDiskErr = true },
+	})
+	if resDiskErr.Outcome.Kind != core.OutcomeUncertain || clearedOnDiskErr {
+		t.Fatalf("unknown generic exit-1 error must remain OutcomeUncertain without clearing pending marker, got %+v cleared=%v", resDiskErr.Outcome, clearedOnDiskErr)
 	}
 }
 
@@ -674,5 +808,96 @@ func TestParseUsageEligibleAcceleratorsSanitizeErrorAndSessionOutputs(t *testing
 	dlErr := colab.NewEngine(mrDL, vault.New(vault.NewMemoryBackend())).DownloadRemoteFile(context.Background(), acc, "/content/output/a.mp4", filepath.Join(t.TempDir(), "a.mp4"))
 	if dlErr == nil || strings.Contains(dlErr.Error(), "SECRET_XYZ_999") || strings.Contains(dlErr.Error(), "proxy-token") {
 		t.Fatalf("DownloadRemoteFile leaked proxy token or missed error: %v", dlErr)
+	}
+}
+
+func TestProvisionSession_RealSubprocessEnvIsolation(t *testing.T) {
+	// Real OSRunner + fake `colab` executable to verify actual child process environment
+	// across system OAuth and isolated ADC, plus strict isolation between `new` and `sessions`.
+	tmpHome := t.TempDir()
+	binDir := filepath.Join(tmpHome, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	envLogPath := filepath.Join(tmpHome, "env.log")
+	fakeColab := filepath.Join(binDir, "colab")
+	script := fmt.Sprintf(`#!/bin/sh
+{
+  echo "ARGS=$*"
+  echo "RETRIES=$COLAB_CLI_ASSIGN_RETRIES"
+  echo "REQ_TIMEOUT=$COLAB_CLI_REQUEST_TIMEOUT"
+  echo "HTTPS_PROXY=$HTTPS_PROXY"
+  echo "https_proxy=$https_proxy"
+  echo "ALL_PROXY=$ALL_PROXY"
+  echo "NO_PROXY=$NO_PROXY"
+  echo "ADC=$GOOGLE_APPLICATION_CREDENTIALS"
+  echo "---"
+} >> %q
+case "$*" in
+  *sessions*) echo "No active sessions." ;;
+  *) echo "Created session." ;;
+esac
+`, envLogPath)
+	if err := os.WriteFile(fakeColab, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("ALL_PROXY", "socks5://stale-global:1080")
+	t.Setenv("NO_PROXY", ".google.com,*")
+
+	v := vault.New(vault.NewMemoryBackend())
+	acc := core.NewDefaultAccountProfile("RealSub", "sub@example.com", core.TierAIUltra, core.AuthIsolatedVaultADC)
+	if err := v.SaveADCCredentials(acc.ID, `{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rt"}`); err != nil {
+		t.Fatal(err)
+	}
+	acc.HighMem = false
+	acc.GPUStrategy = core.GPUStrategyCustom
+	acc.QueueTargets = []core.AcceleratorOption{core.AccG4}
+
+	eng := colab.NewEngine(runner.NewOSRunner(), v)
+	res := eng.ProvisionSessionWithOptions(context.Background(), acc, colab.ProvisionOptions{
+		ProxyURL: "http://127.0.0.1:7890",
+	})
+	if res.Outcome.Kind != core.OutcomeAllocated {
+		t.Fatalf("real subprocess provision failed: %+v", res.Outcome)
+	}
+	if _, err := eng.FetchSessions(context.Background(), acc); err != nil {
+		t.Fatalf("real subprocess FetchSessions failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(envLogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := strings.Split(strings.TrimSpace(string(raw)), "---")
+	if len(blocks) < 2 {
+		t.Fatalf("expected 2 logged CLI invocations (new + sessions), got:\n%s", string(raw))
+	}
+	newBlock := blocks[0]
+	sessBlock := blocks[1]
+	for _, want := range []string{
+		"RETRIES=0",
+		"REQ_TIMEOUT=180",
+		"HTTPS_PROXY=http://127.0.0.1:7890",
+		"https_proxy=http://127.0.0.1:7890",
+		"ALL_PROXY=http://127.0.0.1:7890",
+		"NO_PROXY=localhost,127.0.0.1,::1",
+	} {
+		if !strings.Contains(newBlock, want) {
+			t.Fatalf("expected %q in `colab new` child env, got:\n%s", want, newBlock)
+		}
+	}
+	if strings.Contains(newBlock, ".google.com") {
+		t.Fatalf("explicit provision proxy must NOT inherit host NO_PROXY wildcards like .google.com:\n%s", newBlock)
+	}
+	if !strings.Contains(newBlock, "ADC=") || strings.Contains(newBlock, "ADC=\n") {
+		t.Fatalf("expected isolated ADC file merged into `colab new` env, got:\n%s", newBlock)
+	}
+	if strings.Contains(sessBlock, "127.0.0.1:7890") || strings.Contains(sessBlock, "stale-global") {
+		t.Fatalf("proxy must NOT leak into `colab sessions` env, got:\n%s", sessBlock)
+	}
+	if !strings.Contains(sessBlock, "RETRIES=0") {
+		t.Fatalf("expected RETRIES=0 preserved in BaseEnvironment, got:\n%s", sessBlock)
 	}
 }

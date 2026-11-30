@@ -289,21 +289,24 @@ func TestProvisionAutoSkips400AndEmpty412AndManualCooldownClear(t *testing.T) {
 		t.Fatalf("412 must offer stop_existing without 15m lock, got till=%v action=%q", rt.QueueCircuitBreakTill, rt.LastErrorAction)
 	}
 
-	// Case 3: True 429 triggers cooldown, and ClearCooldown clears it immediately
-	svc.handleProvisionFailure(acc, core.ProvisionOutcome{Kind: core.OutcomeRateLimited, Code: "429", Message: "请求偏频繁"})
-	if rt := svc.StateFor(acc.ID); rt.QueueCircuitBreakTill == nil || !rt.QueueCircuitBreakTill.After(time.Now()) {
-		t.Fatalf("429 must trigger cooldown, got %+v", rt.QueueCircuitBreakTill)
+	// Case 3: True 429 triggers cooldown (honoring longer Retry-After), and neither ClearCooldown nor ResetAccountToRecommendedDefaults may bypass it
+	svc.handleProvisionFailure(acc, core.ProvisionOutcome{Kind: core.OutcomeRateLimited, Code: "429", Message: "请求偏频繁", RetryAfter: 30 * time.Minute})
+	if rt := svc.StateFor(acc.ID); rt.QueueCircuitBreakTill == nil || time.Until(*rt.QueueCircuitBreakTill) < 25*time.Minute {
+		t.Fatalf("429 with 30m Retry-After must honor >=25m cooldown, got %+v", rt.QueueCircuitBreakTill)
 	}
 	svc.ClearCooldown(acc.ID)
-	if rt := svc.StateFor(acc.ID); rt.QueueCircuitBreakTill != nil || rt.LastError != "" {
-		t.Fatalf("ClearCooldown must clear lock & error banner, got till=%v err=%q", rt.QueueCircuitBreakTill, rt.LastError)
+	if rt := svc.StateFor(acc.ID); rt.QueueCircuitBreakTill == nil || !rt.QueueCircuitBreakTill.After(time.Now()) {
+		t.Fatalf("ClearCooldown must NOT bypass active real 429 cooldown, got %+v", rt.QueueCircuitBreakTill)
 	}
 
-	// Case 4: ResetAccountToRecommendedDefaults restores H3 Flash + Smart GPU picking cleanly
+	// Case 4: ResetAccountToRecommendedDefaults restores H3 Flash + Smart GPU picking cleanly while preserving real 429 cooldown
 	svc.ResetAccountToRecommendedDefaults(acc.ID)
 	resetAcc, _ := svc.accountByID(acc.ID)
 	if resetAcc.GPUStrategy != core.GPUStrategyAutoSmart || resetAcc.DeployRecipe != core.RecipeH3Video || resetAcc.H3Variant != core.H3VariantFlash {
 		t.Fatalf("expected clean beginner defaults after reset, got %+v", resetAcc)
+	}
+	if rt := svc.StateFor(acc.ID); rt.QueueCircuitBreakTill == nil || !rt.QueueCircuitBreakTill.After(time.Now()) {
+		t.Fatalf("ResetAccountToRecommendedDefaults must preserve active real 429 cooldown")
 	}
 }
 
@@ -1547,7 +1550,13 @@ func TestReviewFixesDeployPreLaunchStopCancelAndQueueRace(t *testing.T) {
 			return runner.Result{ExitCode: 0, Stdout: "Created session.\n"}
 		}
 		if strings.Contains(cmd, "usage") {
-			return runner.Result{ExitCode: 0, Stdout: "Current balance: 200.0 compute units\nUsage rate: 7.00/hr\nActive assignments: 1\n"}
+			mu.Lock()
+			isUp := allocated
+			mu.Unlock()
+			if isUp {
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 200.0 compute units\nUsage rate: 7.00/hr\nActive assignments: 1\n"}
+			}
+			return runner.Result{ExitCode: 0, Stdout: "Current balance: 200.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
 		}
 		if strings.Contains(cmd, "sessions") {
 			mu.Lock()
@@ -2707,4 +2716,373 @@ func TestGPUOverridePostAllocationVRAMDispatchAndSessionLock(t *testing.T) {
 	if !found40GNotice {
 		t.Fatalf("expected notification explaining 40G actual VRAM match, got %v", notifications)
 	}
+}
+
+func TestProvisionReconcilePendingRecoveryProxyVaultAndA100VRAMGuard(t *testing.T) {
+	// 1. Uncertain outcome (ReadTimeout) -> 3 bounded reconciles:
+	//    Case A: target appears on 2nd reconcile -> allocated once, ZERO extra `colab new` fired
+	t.Run("uncertain_reconcile_late_target", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		svc.NotifySender = func(_, _ string) {}
+		svc.reconcileDelays = []time.Duration{0, 5 * time.Millisecond, 5 * time.Millisecond}
+
+		acc := core.NewDefaultAccountProfile("RecA", "reca@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		acc.DeployRecipe = core.RecipeNone
+		acc.UseGoogleDrive = false
+		acc.GPUStrategy = core.GPUStrategyCustom
+		acc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccL4}
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		svc.Settings.SelectedAccountID = acc.ID
+		svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+		var mu sync.Mutex
+		newCalls := 0
+		sessCalls := 0
+		fr := &fakeRunner{}
+		fr.onShell = func(cmd string) runner.Result {
+			switch {
+			case strings.Contains(cmd, " new ") || strings.Contains(cmd, "'new'"):
+				mu.Lock()
+				newCalls++
+				mu.Unlock()
+				return runner.Result{ExitCode: 1, Stderr: "requests.exceptions.ReadTimeout: Read timed out"}
+			case strings.Contains(cmd, "usage"):
+				mu.Lock()
+				sc := sessCalls
+				mu.Unlock()
+				if sc >= 3 {
+					return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 7.00/hr\nActive assignments: 1\n"}
+				}
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
+			case strings.Contains(cmd, "sessions"):
+				mu.Lock()
+				sessCalls++
+				sc := sessCalls
+				mu.Unlock()
+				// call 1 = preflight empty; call 2 = 1st reconcile empty; call 3+ = target online
+				if sc >= 3 {
+					return runner.Result{ExitCode: 0, Stdout: "[" + acc.SessionName + "] m-s-late-g4 | Hardware: G4 | Shape: High-RAM | Variant: GPU\n"}
+				}
+				return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+			default:
+				return runner.Result{ExitCode: 0}
+			}
+		}
+		svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+		svc.StartAccountSession(acc.ID)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && !svc.StateFor(acc.ID).Phase.IsRunning() {
+			time.Sleep(10 * time.Millisecond)
+		}
+		rt := svc.StateFor(acc.ID)
+		if !rt.Phase.IsRunning() || rt.ActiveEndpoint != "m-s-late-g4" || rt.PendingProvisionCheck {
+			t.Fatalf("expected late target recovered as running without pending lock, got %+v", rt)
+		}
+		mu.Lock()
+		gotNew := newCalls
+		mu.Unlock()
+		if gotNew != 1 {
+			t.Fatalf("expected exactly 1 colab new call during uncertain reconciliation, got %d", gotNew)
+		}
+	})
+
+	//    Case B: new `[?]` orphan appears during reconcile -> surfaces risk, never fires 2nd `new`, never auto-stops
+	t.Run("uncertain_reconcile_new_orphan", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		svc.NotifySender = func(_, _ string) {}
+		svc.reconcileDelays = []time.Duration{0, 5 * time.Millisecond, 5 * time.Millisecond}
+
+		acc := core.NewDefaultAccountProfile("RecB", "recb@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		acc.DeployRecipe = core.RecipeNone
+		acc.UseGoogleDrive = false
+		acc.GPUStrategy = core.GPUStrategyCustom
+		acc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccL4}
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		svc.Settings.SelectedAccountID = acc.ID
+		svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+		var mu sync.Mutex
+		newCalls := 0
+		stopCalls := 0
+		sessCalls := 0
+		fr := &fakeRunner{}
+		fr.onShell = func(cmd string) runner.Result {
+			switch {
+			case strings.Contains(cmd, " new ") || strings.Contains(cmd, "'new'"):
+				mu.Lock()
+				newCalls++
+				mu.Unlock()
+				return runner.Result{ExitCode: -15, TimedOut: true}
+			case strings.Contains(cmd, "stop"):
+				mu.Lock()
+				stopCalls++
+				mu.Unlock()
+				return runner.Result{ExitCode: 0}
+			case strings.Contains(cmd, "usage"):
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
+			case strings.Contains(cmd, "sessions"):
+				mu.Lock()
+				sessCalls++
+				sc := sessCalls
+				mu.Unlock()
+				if sc >= 2 {
+					return runner.Result{ExitCode: 0, Stdout: "[?] m-s-orphan-g4 | Hardware: G4 | Shape: High-RAM | Variant: GPU\n"}
+				}
+				return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+			default:
+				return runner.Result{ExitCode: 0}
+			}
+		}
+		svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+		svc.StartAccountSession(acc.ID)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && svc.StateFor(acc.ID).LastErrorAction != "reconcile" {
+			time.Sleep(10 * time.Millisecond)
+		}
+		rt := svc.StateFor(acc.ID)
+		if rt.LastErrorAction != "reconcile" || !rt.PendingProvisionCheck || len(rt.Sessions) != 1 || !rt.Sessions[0].IsOrphan {
+			t.Fatalf("expected visible orphan keeping PendingProvisionCheck=true and reconcile action, got %+v", rt)
+		}
+		// RemoveAccount MUST refuse to wipe credentials while PendingProvisionCheck is active
+		svc.RemoveAccount(acc.ID)
+		if _, exists := svc.accountByID(acc.ID); !exists {
+			t.Fatalf("RemoveAccount must NOT remove account while pending provision check is active")
+		}
+		mu.Lock()
+		gotNew, gotStop := newCalls, stopCalls
+		mu.Unlock()
+		if gotNew != 1 || gotStop != 0 {
+			t.Fatalf("expected 1 new call and 0 auto-stops on orphan detection, got new=%d stop=%d", gotNew, gotStop)
+		}
+	})
+
+	//    Case C: stays unknown after 3 reconciles -> keeps PendingProvisionCheck=true, blocks duplicate StartAccountSession until manual reconcile clears
+	t.Run("uncertain_stays_pending_blocks_duplicate", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		svc.NotifySender = func(_, _ string) {}
+		svc.reconcileDelays = []time.Duration{0, 5 * time.Millisecond, 5 * time.Millisecond}
+
+		acc := core.NewDefaultAccountProfile("RecC", "recc@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		acc.DeployRecipe = core.RecipeNone
+		acc.UseGoogleDrive = false
+		acc.GPUStrategy = core.GPUStrategyCustom
+		acc.QueueTargets = []core.AcceleratorOption{core.AccG4}
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		svc.Settings.SelectedAccountID = acc.ID
+		svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+		var mu sync.Mutex
+		newCalls := 0
+		fr := &fakeRunner{}
+		fr.onShell = func(cmd string) runner.Result {
+			switch {
+			case strings.Contains(cmd, " new ") || strings.Contains(cmd, "'new'"):
+				mu.Lock()
+				newCalls++
+				mu.Unlock()
+				return runner.Result{ExitCode: 1, Stderr: "HTTP 504 Gateway Timeout"}
+			case strings.Contains(cmd, "usage"):
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
+			case strings.Contains(cmd, "sessions"):
+				return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+			default:
+				return runner.Result{ExitCode: 0}
+			}
+		}
+		svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+		svc.StartAccountSession(acc.ID)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && !svc.StateFor(acc.ID).PendingProvisionCheck {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !svc.StateFor(acc.ID).PendingProvisionCheck || svc.StateFor(acc.ID).LastErrorAction != "reconcile" {
+			t.Fatalf("expected PendingProvisionCheck=true after 3 inconclusive checks, got %+v", svc.StateFor(acc.ID))
+		}
+		// Attempting to start again MUST NOT fire a second `colab new`
+		svc.StartAccountSession(acc.ID)
+		time.Sleep(60 * time.Millisecond)
+		mu.Lock()
+		gotNew := newCalls
+		mu.Unlock()
+		if gotNew != 1 {
+			t.Fatalf("pending check must block duplicate colab new, got %d calls", gotNew)
+		}
+		// Manual reconcile clears pending check when server confirms empty
+		svc.ReconcilePendingProvision(acc.ID)
+		if svc.StateFor(acc.ID).PendingProvisionCheck {
+			t.Fatalf("expected ReconcilePendingProvision to clear pending check on confirmed empty server")
+		}
+	})
+
+	// 2. Proxy URL with credentials stored in Vault and redacted in Settings
+	t.Run("proxy_credentials_stored_in_vault", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		if err := svc.SetProvisionProxyURL("http://bob:p4ssw0rd@127.0.0.1:7890"); err != nil {
+			t.Fatalf("SetProvisionProxyURL failed: %v", err)
+		}
+		vs := svc.ViewState()
+		if !vs.ProvisionProxyHasAuth || strings.Contains(vs.ProvisionProxyURL, "p4ssw0rd") {
+			t.Fatalf("settings must store only redacted proxy, got hasAuth=%v url=%q", vs.ProvisionProxyHasAuth, vs.ProvisionProxyURL)
+		}
+		resolved, err := svc.resolveProvisionProxyURL()
+		if err != nil || resolved != "http://bob:p4ssw0rd@127.0.0.1:7890" {
+			t.Fatalf("expected full proxy restored from vault, got %q err=%v", resolved, err)
+		}
+		if err := svc.SetProvisionProxyURL(""); err != nil {
+			t.Fatalf("clearing proxy failed: %v", err)
+		}
+		if got, err := svc.resolveProvisionProxyURL(); err != nil || got != "" {
+			t.Fatalf("expected empty proxy after clear, got %q err=%v", got, err)
+		}
+	})
+
+	// 3. A100 40GB blocks incompatible 31B H3 Original auto-deploy instead of OOMing
+	t.Run("a100_40gb_blocks_31b_original_deploy", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		svc.NotifySender = func(_, _ string) {}
+		acc := core.NewDefaultAccountProfile("H3Orig", "orig@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		acc.DeployRecipe = core.RecipeH3Video
+		acc.H3Variant = core.H3VariantOriginal
+		acc.UseGoogleDrive = false
+		acc.AllowCrossModelFallback = false
+		acc.EnableGPUOverrides = false
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		svc.Settings.SelectedAccountID = acc.ID
+		svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+		deployCalled := false
+		fr := &fakeRunner{}
+		fr.onShell = func(cmd string) runner.Result {
+			switch {
+			case strings.Contains(cmd, "usage"):
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 300.0 compute units\nUsage rate: 12.00/hr\nActive assignments: 1\n"}
+			case strings.Contains(cmd, "sessions"):
+				return runner.Result{ExitCode: 0, Stdout: "[" + acc.SessionName + "] m-s-a100-40g | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"}
+			case strings.Contains(cmd, "exec") && !strings.Contains(cmd, "DEPLOY_LAUNCHED"):
+				return runner.Result{ExitCode: 0, Stdout: "NV=NVIDIA A100-SXM4-40GB, 512, 40960, 0\nRAM=4096, 85500\nCPU=3\nCUDA_PROCS=0\nUPTIME=30\nHEALTH=ok\n"}
+			default:
+				deployCalled = true
+				return runner.Result{ExitCode: 0, Stdout: "DEPLOY_LAUNCHED=1\n"}
+			}
+		}
+		svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+		svc.handlePostAllocation(acc, "A100 高配", false, false, core.AccA100High)
+		rt := svc.StateFor(acc.ID)
+		if !rt.DeployFailed || !strings.Contains(rt.DeployError, "40GB") || deployCalled {
+			t.Fatalf("expected 40GB A100 to block 31B Original deploy safely, got deployFailed=%v err=%q deployCalled=%v", rt.DeployFailed, rt.DeployError, deployCalled)
+		}
+		// Manual DeployNow on the same 40GB A100 must ALSO stay blocked
+		svc.DeployNow(acc.ID)
+		time.Sleep(30 * time.Millisecond)
+		if deployCalled {
+			t.Fatalf("DeployNow must NOT bypass 40GB A100 VRAM guard for 31B H3 Original")
+		}
+	})
+
+	// 4. In-flight CancelQueue keeps ActiveQueueAccountID locked until worker finishes reconciliation, preventing duplicate StartAccountSession
+	t.Run("in_flight_cancel_holds_lock_until_reconciled", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		svc.NotifySender = func(_, _ string) {}
+		svc.reconcileDelays = []time.Duration{0, 5 * time.Millisecond, 5 * time.Millisecond}
+
+		acc := core.NewDefaultAccountProfile("CancelLock", "cl@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		acc.DeployRecipe = core.RecipeNone
+		acc.UseGoogleDrive = false
+		acc.GPUStrategy = core.GPUStrategyCustom
+		acc.QueueTargets = []core.AcceleratorOption{core.AccG4}
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		svc.Settings.SelectedAccountID = acc.ID
+		svc.Runtime[acc.ID] = core.NewAccountRuntimeState()
+
+		enteredNew := make(chan struct{})
+		releaseNew := make(chan struct{})
+		var mu sync.Mutex
+		newCalls := 0
+		fr := &fakeRunner{}
+		fr.onShell = func(cmd string) runner.Result {
+			switch {
+			case strings.Contains(cmd, " new ") || strings.Contains(cmd, "'new'"):
+				mu.Lock()
+				newCalls++
+				mu.Unlock()
+				select {
+				case <-enteredNew:
+				default:
+					close(enteredNew)
+				}
+				<-releaseNew
+				return runner.Result{ExitCode: -2, Canceled: true}
+			case strings.Contains(cmd, "usage"):
+				return runner.Result{ExitCode: 0, Stdout: "Current balance: 100.0 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
+			case strings.Contains(cmd, "sessions"):
+				return runner.Result{ExitCode: 0, Stdout: "No active sessions.\n"}
+			default:
+				return runner.Result{ExitCode: 0}
+			}
+		}
+		svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+		svc.StartAccountSession(acc.ID)
+		<-enteredNew
+		svc.CancelQueue(acc.ID)
+		// Immediately attempting to start again while in-flight cancel is still finishing MUST NOT spawn a 2nd `colab new`
+		svc.StartAccountSession(acc.ID)
+		close(releaseNew)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			svc.mu.RLock()
+			active := svc.ActiveQueueAccountID
+			svc.mu.RUnlock()
+			if active == "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		gotNew := newCalls
+		mu.Unlock()
+		if gotNew != 1 {
+			t.Fatalf("expected exactly 1 colab new while in-flight cancel held lock, got %d", gotNew)
+		}
+		if !svc.StateFor(acc.ID).PendingProvisionCheck {
+			t.Fatalf("expected PendingProvisionCheck=true after in-flight cancel with inconclusive reconcile")
+		}
+	})
+
+	// 5. Known active endpoint turning into unnamed `[?]` orphan must NOT be settled as shut down
+	t.Run("known_endpoint_turning_orphan_never_settled", func(t *testing.T) {
+		svc := NewService(true)
+		defer svc.Shutdown()
+		acc := core.NewDefaultAccountProfile("OrphKeep", "ok@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+		svc.Settings.Accounts = []core.AccountProfile{acc}
+		rt := core.NewAccountRuntimeState()
+		rt.Phase = core.InstancePhase{Kind: core.PhaseRunning}
+		rt.ActiveEndpoint = "ep-still-billing"
+		rt.ActiveHardware = "G4"
+		rt.SessionStartedAt = time.Now().Add(-10 * time.Minute)
+		svc.Runtime[acc.ID] = rt
+
+		svc.mu.Lock()
+		ep, canTelemetry, closedRec, nextIF := svc.applyServerSnapshotLocked(
+			acc.ID, acc,
+			&colab.UsageSnapshot{Balance: 198.0, RatePerHour: 7.0, ActiveAssignments: 1},
+			[]core.ColabSessionItem{{Name: "?", Endpoint: "ep-still-billing", Hardware: "G4", Shape: "High-RAM", Variant: "GPU", IsOrphan: true}},
+			nil, time.Now(), false, "",
+		)
+		svc.mu.Unlock()
+		afterRT := svc.StateFor(acc.ID)
+		if !afterRT.Phase.IsRunning() || ep != "ep-still-billing" || canTelemetry || closedRec != nil || nextIF == nil {
+			t.Fatalf("known endpoint still alive as [?] must remain running and unsettled without named telemetry, got phase=%v ep=%q tel=%v closed=%v nextIF=%v", afterRT.Phase.Kind, ep, canTelemetry, closedRec, nextIF)
+		}
+	})
 }

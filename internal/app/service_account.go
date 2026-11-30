@@ -189,6 +189,8 @@ func seedInitialRuntimeFromUsage(usage *colab.UsageSnapshot, sessions []core.Col
 		rt.Sessions = slices.Clone(sessions)
 		ts := now
 		rt.LastUsageFetchAt = &ts
+		tsSess := now
+		rt.LastSessionFetchAt = &tsSess
 	}
 	return rt
 }

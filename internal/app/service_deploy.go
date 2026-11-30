@@ -13,6 +13,24 @@ import (
 
 // Post-Allocation Dispatch, Interactive Drive Mount, Video/LLM Deploy & Logs
 
+// checkIncompatibleA100ForH3Original guards against launching 31B H3 Original on an A100 whose VRAM is measured <64GB or unknown,
+// regardless of whether the deployment came from default settings, a GPU override rule, or manual DeployNow.
+func checkIncompatibleA100ForH3Original(deployAcc core.AccountProfile, hwProbe string, vramTotalMB int, actualOpt core.AcceleratorOption) (bool, string) {
+	if deployAcc.DeployRecipe != core.RecipeH3Video || deployAcc.H3Variant != core.H3VariantOriginal || deployAcc.EnableLLMModule {
+		return false, ""
+	}
+	if !strings.Contains(strings.ToUpper(hwProbe), "A100") {
+		return false, ""
+	}
+	if vramTotalMB > 0 && vramTotalMB < 64000 {
+		return true, fmt.Sprintf("当前分到的是 A100 %.0fGB（不足以运行 31B H3 原版所需的 80GB 显存），已暂停自动部署；可点下方改用轻量 GGUF，或立即关机止损。", float64(vramTotalMB)/1024.0)
+	}
+	if actualOpt == core.AccA100Std || vramTotalMB == 0 {
+		return true, "当前分到的是 A100，但未能确认是否为 80GB 显存；为防止 31B 原版爆显存已暂停自动部署，可点下方改用轻量 GGUF，或立即关机止损。"
+	}
+	return false, ""
+}
+
 func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string, usedFallback, usedStandardRAM bool, requestedOpt core.AcceleratorOption) {
 	estRate := core.EstimatedHourlyCU(hardware)
 	hwTitle := strings.TrimSpace(hardware)
@@ -102,17 +120,30 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 		matchedRuleID = matchedRule.ID
 	}
 
-	willAutoDeploy := deployAcc.DeployRecipe.IsVideoComfy() ||
+	// Guard against launching 31B H3 Original on a 40GB (or unverified) A100 across both default config and GPU override rules.
+	incompatibleA100VRAM, incompatibleA100Reason := false, ""
+	if !downgraded {
+		incompatibleA100VRAM, incompatibleA100Reason = checkIncompatibleA100ForH3Original(deployAcc, hwProbe, rtAfter.VRAMTotalMB, actualOpt)
+	}
+
+	willAutoDeploy := !incompatibleA100VRAM && (deployAcc.DeployRecipe.IsVideoComfy() ||
 		deployAcc.EnableLLMModule ||
 		(deployAcc.WorkloadKind != core.WorkloadGeneral && strings.TrimSpace(deployAcc.DriveScriptPath) != "") ||
-		(matchedRule != nil && deployAcc.DeployRecipe == core.RecipeNone && strings.TrimSpace(deployAcc.DriveScriptPath) != "")
+		(matchedRule != nil && deployAcc.DeployRecipe == core.RecipeNone && strings.TrimSpace(deployAcc.DriveScriptPath) != ""))
 
 	notifyTitle := fmt.Sprintf("抢到 %s 了！", hwTitle)
 	notifyBody := fmt.Sprintf("%s 已开机就绪（约 %.2f CU/h），可以开始使用", acc.DisplayName, estRate)
 	if willAutoDeploy {
 		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正在自动装好环境，完成后会自动打开", acc.DisplayName, estRate)
 	}
-	if a100Actual40G {
+	if incompatibleA100VRAM {
+		if rtAfter.VRAMTotalMB > 0 {
+			notifyTitle = fmt.Sprintf("已抢到 A100（实测 %.0fG，低于 31B 所需显存）", float64(rtAfter.VRAMTotalMB)/1024.0)
+		} else {
+			notifyTitle = "已抢到 A100（未能确认 80G 显存）"
+		}
+		notifyBody = fmt.Sprintf("%s 已暂停自动部署 H3 原版以防爆显存；可在主控制台一键切轻量 GGUF，或立即关机止损", acc.DisplayName)
+	} else if a100Actual40G {
 		if vramProbeFallback40G {
 			notifyTitle = "已抢到 A100（未测得显存，按 40G 保守分流）"
 		} else {
@@ -166,6 +197,10 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 			if cur.SessionIdleTimeoutMin < 5 {
 				cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(deployAcc)
 			}
+			if incompatibleA100VRAM {
+				cur.DeployFailed = true
+				cur.DeployError = incompatibleA100Reason
+			}
 			inFlightSnap = buildInFlightRecordLocked(acc, cur, time.Now())
 		}
 		s.Runtime[acc.ID] = cur
@@ -175,6 +210,10 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 		s.upsertInFlight(*inFlightSnap)
 	}
 	s.notifyUI()
+
+	if incompatibleA100VRAM {
+		return
+	}
 
 	runtimeEnv := map[string]string{
 		"COLAB_ALLOCATED_GPU": hwProbe,
@@ -475,6 +514,22 @@ func (s *Service) DeployNow(accountID string) {
 		return
 	}
 	eff := core.SessionEffectiveProfile(acc, rt)
+	hwProbe := strings.TrimSpace(rt.GPUName)
+	if hwProbe == "" {
+		hwProbe = strings.TrimSpace(rt.ActiveHardware)
+	}
+	if blocked, reason := checkIncompatibleA100ForH3Original(eff, hwProbe, rt.VRAMTotalMB, rt.SessionAllocatedOpt); blocked {
+		s.mu.Lock()
+		if cur, ok := s.Runtime[accountID]; ok {
+			cur.DeployFailed = true
+			cur.DeployError = reason
+			s.Runtime[accountID] = cur
+		}
+		s.mu.Unlock()
+		s.notifyUI()
+		s.ShowToast(reason)
+		return
+	}
 	if eff.DeployRecipe == core.RecipeH3Video {
 		if _, err := core.BuildDeployEnv(eff); err != nil {
 			s.ShowToast(err.Error())

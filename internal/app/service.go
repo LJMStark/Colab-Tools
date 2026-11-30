@@ -24,7 +24,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.31"
+const AppVersion = "0.3.32"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -54,6 +54,8 @@ type ViewStateSnapshot struct {
 	StatusBarMode          core.StatusBarDisplayMode
 	EnableNotifications    bool
 	AutoCheckUpdates       bool
+	ProvisionProxyURL      string
+	ProvisionProxyHasAuth  bool
 	SkippedUpdateVersion   string
 	AvailableUpdate        *updater.ReleaseInfo
 	UpdateChecking         bool
@@ -84,6 +86,7 @@ type queueHandle struct {
 	targetsSummary string
 	rounds         int
 	allocLogged    bool
+	cancelling     bool
 }
 
 type Service struct {
@@ -141,6 +144,15 @@ type Service struct {
 	ActiveQueueAccountID string
 	activeQueueToken     string
 	queueCancels         map[string]queueHandle
+	pendingMu            sync.Mutex
+	pendingProvisionPath string
+	pendingProvisions    map[string]core.PendingProvision
+	pendingCorrupt       bool
+	reconciling          map[string]bool
+	reconcileDelays      []time.Duration
+	provisionStepTimeout time.Duration
+	provisionMinBudget   time.Duration
+	preSubmitRetryDelays []time.Duration
 
 	cliInstallCancel context.CancelFunc
 	cliInstallToken  string
@@ -205,6 +217,8 @@ func NewService(skipBootstrap bool) *Service {
 		CLIInstalled:           true,
 		OnboardingStep:         1,
 		queueCancels:           map[string]queueHandle{},
+		pendingProvisions:      map[string]core.PendingProvision{},
+		reconciling:            map[string]bool{},
 		refreshing:             map[string]bool{},
 		stoppingSessions:       map[string]bool{},
 		sshStarting:            map[string]bool{},
@@ -275,13 +289,35 @@ func NewService(skipBootstrap bool) *Service {
 	}
 
 	if !skipBootstrap {
+		s.pendingProvisionPath = core.DefaultPendingProvisionPath()
 		s.Settings = core.LoadAppSettings(s.configPath)
 		s.ClientDetection = integrations.DetectInstalledTools()
+		loadedPending, pErr := core.LoadPendingProvisions(s.pendingProvisionPath)
+		if pErr != nil {
+			log.Printf("[colab-tools] load pending_provision.json failed: %v", pErr)
+			s.pendingCorrupt = true
+			loadedPending = map[string]core.PendingProvision{}
+		}
+		s.pendingProvisions = loadedPending
 		for _, acc := range s.Settings.Accounts {
 			rt := core.NewAccountRuntimeState()
 			if until, ok := s.Settings.QueueCooldownsByAccount[acc.ID]; ok && until.After(time.Now()) {
 				u := until
 				rt.QueueCircuitBreakTill = &u
+				rt.LastRateLimitCode = "429"
+			}
+			if s.pendingCorrupt {
+				rt.PendingProvisionCheck = true
+				rt.PendingProvisionNote = "上次开机防重记录文件损坏，为防止重复开卡请先点「立即核对状态」确认云端状态。"
+				rt.LastErrorTitle = "开机防重记录异常，需先核对云端状态"
+				rt.LastError = rt.PendingProvisionNote
+				rt.LastErrorAction = "reconcile"
+			} else if pending, ok := s.pendingProvisions[acc.ID]; ok {
+				rt.PendingProvisionCheck = true
+				rt.PendingProvisionNote = fmt.Sprintf("检测到上次退出前有未确认结果的 %s 开机申请，正在只读核实是否已开机…", nonEmptyOrDefault(pending.TargetDisplay, "云端显卡"))
+				rt.LastErrorTitle = "上次开机申请结果待核实"
+				rt.LastError = rt.PendingProvisionNote
+				rt.LastErrorAction = "reconcile"
 			}
 			s.Runtime[acc.ID] = rt
 		}
@@ -290,6 +326,13 @@ func NewService(skipBootstrap bool) *Service {
 		}
 	}
 	return s
+}
+
+func nonEmptyOrDefault(v, fallback string) string {
+	if strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return fallback
 }
 
 func (s *Service) notifyUI() {
@@ -319,9 +362,9 @@ func (s *Service) cloneSettingsLocked() core.AppSettings {
 	return cp
 }
 
-func (s *Service) saveSettingsSnapshot(_ core.AppSettings) {
+func (s *Service) saveSettingsSnapshotE() error {
 	if !s.persistChanges {
-		return
+		return nil
 	}
 	// Serialize disk writes and always persist the latest in-memory snapshot under saveMu
 	// so slower background goroutines can never overwrite newer user edits with stale state.
@@ -333,6 +376,12 @@ func (s *Service) saveSettingsSnapshot(_ core.AppSettings) {
 	s.saveMu.Unlock()
 	if err != nil {
 		log.Printf("[colab-tools] save config failed: %v", err)
+	}
+	return err
+}
+
+func (s *Service) saveSettingsSnapshot(_ core.AppSettings) {
+	if err := s.saveSettingsSnapshotE(); err != nil {
 		s.ShowToast("保存配置文件失败：" + err.Error())
 	}
 }
@@ -386,6 +435,7 @@ func (s *Service) StartBackgroundServices() {
 			}
 		} else {
 			s.RefreshAllAccounts(true, true)
+			s.reconcileStartupPendingProvisions()
 		}
 	}()
 
@@ -671,6 +721,8 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		StatusBarMode:          s.Settings.StatusBarMode,
 		EnableNotifications:    s.Settings.EnableNotifications,
 		AutoCheckUpdates:       s.Settings.AutoCheckUpdates,
+		ProvisionProxyURL:      s.Settings.ProvisionProxyURL,
+		ProvisionProxyHasAuth:  s.Settings.ProvisionProxyHasAuth,
 		SkippedUpdateVersion:   s.Settings.SkippedUpdateVersion,
 		AvailableUpdate:        availCopy,
 		UpdateChecking:         s.UpdateChecking,
@@ -846,6 +898,16 @@ func (s *Service) UpdateSettings(fn func(*core.AppSettings)) {
 }
 
 func (s *Service) RemoveAccount(accountID string) {
+	_, hasPendingDisk := s.getPendingProvision(accountID)
+	s.mu.RLock()
+	rtCheck := s.Runtime[accountID]
+	inFlightQueue := rtCheck.QueueInFlight || s.ActiveQueueAccountID == accountID
+	pendingCheck := rtCheck.PendingProvisionCheck || hasPendingDisk
+	s.mu.RUnlock()
+	if pendingCheck || inFlightQueue {
+		s.ShowToast("该账号仍有在途或待核实的开机申请，请先核实云端是否已开机后再移除，以免丢失凭据无法关机")
+		return
+	}
 	s.CancelQueue(accountID)
 	s.cancelDeployFlow(accountID)
 	s.cancelDeployWatcher(accountID)

@@ -389,7 +389,10 @@ func (s *Service) applyServerSnapshotLocked(
 		rt.ActiveAssignments = usage.ActiveAssignments
 	}
 	rt.Sessions = sessions
-	rt.LastUsageFetchAt = &now
+	tsNow := now
+	rt.LastUsageFetchAt = &tsNow
+	tsSess := now
+	rt.LastSessionFetchAt = &tsSess
 
 	var primary *core.ColabSessionItem
 	for i := range sessions {
@@ -420,8 +423,17 @@ func (s *Service) applyServerSnapshotLocked(
 			}
 		} else {
 			if prevEndpoint != "" {
-				rec := buildClosedSessionRecordLocked(acc, &rt, prevEndpoint, prevHardware, prevGPUName, prevUptime, usage, core.ShutdownExternalOrLost, now)
-				closedRec = &rec
+				prevStillAlive := false
+				for i := range sessions {
+					if sessions[i].Endpoint == prevEndpoint {
+						prevStillAlive = true
+						break
+					}
+				}
+				if !prevStillAlive {
+					rec := buildClosedSessionRecordLocked(acc, &rt, prevEndpoint, prevHardware, prevGPUName, prevUptime, usage, core.ShutdownExternalOrLost, now)
+					closedRec = &rec
+				}
 			}
 			if inFlight != nil && inFlight.Endpoint == primary.Endpoint {
 				// Seamlessly resume billing & uptime after app restart/crash from HistoryStore InFlight record
@@ -615,6 +627,43 @@ func (s *Service) applyServerSnapshotLocked(
 		return primary.Endpoint, true, closedRec, nextInFlight
 	}
 
+	trackEndpoint := prevEndpoint
+	if trackEndpoint == "" && inFlight != nil {
+		trackEndpoint = strings.TrimSpace(inFlight.Endpoint)
+	}
+	if trackEndpoint != "" {
+		// If the original endpoint (from memory or crash-recovered InFlight ledger) is still alive on server
+		// as an unnamed `[?]` orphan, NEVER prematurely settle it as shut down; keep billing visible and warn the user.
+		for i := range sessions {
+			if sessions[i].Endpoint == trackEndpoint {
+				if settleBusy || !rt.Phase.IsBusy() {
+					rt.Phase = core.InstancePhase{Kind: core.PhaseRunning}
+				}
+				rt.ActiveEndpoint = trackEndpoint
+				if strings.TrimSpace(sessions[i].Hardware) != "" {
+					rt.ActiveHardware = sessions[i].Hardware
+				} else if rt.ActiveHardware == "" && inFlight != nil {
+					rt.ActiveHardware = inFlight.Hardware
+				}
+				if rt.SessionStartedAt.IsZero() && inFlight != nil && !inFlight.StartedAt.IsZero() {
+					rt.SessionStartedAt = inFlight.StartedAt
+					rt.SessionUptimeSec = max(inFlight.LastUptimeSec, int(now.Sub(inFlight.StartedAt).Seconds()))
+					rt.SessionStartBalance = inFlight.StartBalance
+					rt.SessionStartBalanceValid = inFlight.StartBalanceValid
+					rt.SessionEstimatedCU = inFlight.ConsumedCU
+					rt.SessionMeasuredSingleRate = inFlight.MeasuredSingleRate
+					rt.SessionLastSampleAt = now
+				}
+				rt.LastErrorTitle = "当前机器仍在云端计费（名称记录已脱离）"
+				rt.LastError = "检测到原机器仍在云端运行并计费，请核对或在 Colab 网页端及时关机止损。"
+				rt.LastErrorAction = "open_colab_web"
+				s.Runtime[accountID] = rt
+				nextInFlight = buildInFlightRecordLocked(acc, rt, now)
+				// Return false for telemetry launch since an unnamed [?] orphan cannot be queried via `colab exec -s <name>`.
+				return trackEndpoint, false, nil, nextInFlight
+			}
+		}
+	}
 	if prevEndpoint != "" {
 		rec := buildClosedSessionRecordLocked(acc, &rt, prevEndpoint, prevHardware, prevGPUName, prevUptime, usage, shutdownHint, now)
 		closedRec = &rec
@@ -1967,8 +2016,14 @@ func (s *Service) RequestConfirmRemoveAccount(accountID string) {
 	}
 	rt := s.Runtime[accountID]
 	managedCount := len(managedSessionsForAccountLocked(acc, rt))
+	inFlightOrActive := rt.PendingProvisionCheck || rt.QueueInFlight || s.ActiveQueueAccountID == accountID
 	s.mu.RUnlock()
 
+	_, hasPendingProvisionDisk := s.getPendingProvision(accountID)
+	if inFlightOrActive || hasPendingProvisionDisk {
+		s.ShowToast(fmt.Sprintf("账号「%s」仍有在途或待核实的开机申请，请先核对云端是否已开机后再移除，以免丢失凭据无法关机", acc.DisplayName))
+		return
+	}
 	if managedCount == 0 && !rt.Phase.IsQueuing() && !rt.Phase.IsBusy() && !hasPendingInFlight {
 		s.RemoveAccount(accountID)
 		return

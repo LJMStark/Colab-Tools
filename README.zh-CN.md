@@ -87,10 +87,10 @@
 
 点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
 
-| 「关于本机」显示的内容 | v0.3.31 安装包 |
+| 「关于本机」显示的内容 | v0.3.32 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-x86_64.zip) |
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点左上角 **云端电源发光圆钮（点击开机）** 就行。
@@ -116,7 +116,7 @@ chmod +x scripts/package.sh
 
 - **全部走 Google 官方 `google-colab-cli`**：开机、停机、查点数、SSH 加密通道（`colab ssh --proxy-mode`）和打开网页都调用官方命令，不碰任何私密接口。
 - **凭证绝不明文落盘**：多账号授权与密钥都加密存在 macOS 钥匙串，用完的临时文件随机覆写清零删除。
-- **克制排队不触发风控**：缺货排队自带低频随机间隔（最多 5 轮 / 40 分钟），遇到限流（429）或超额（412）立刻停手冷却 15 分钟。请遵守 [Google Colab 官方服务条款](https://research.google.com/colaboratory/faq.html)，切勿用多账号绕过免费配额。详情见 [SECURITY.md](SECURITY.md)。
+- **前两轮自动冲刺与防重复计费护栏**：标准排队最多 **8 轮 / 30 分钟**（前两轮 `30–60s` / `60–90s` 自动冲刺，随后 `90–180s`；持续守候 `4–6 分钟/轮`），给足 `180s/240s` 慢分配超时保护，遇超时或断连自动三次只读核账防止开出双机，支持「开机请求代理」与「去网页试试」；遇真实 `429` 限流立即冷静保护（至少 15 分钟，遵从更长 `Retry-After`）。请遵守 [Google Colab 官方服务条款](https://research.google.com/colaboratory/faq.html)，切勿用多账号绕过免费配额。详情见 [SECURITY.md](SECURITY.md)。
 
 ---
 

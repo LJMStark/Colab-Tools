@@ -87,10 +87,10 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 Open **Apple menu → About This Mac** to choose your download.
 
-| What you see | v0.3.31 download |
+| What you see | v0.3.32 download |
 | --- | --- |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.31/Colab-Tools-v0.3.31-macOS-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-x86_64.zip) |
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it (future updates download and verify silently in the background; click **Restart to update** in the top-right corner when ready without stopping running cloud GPUs).
 2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-left **Cloud Power orb** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
@@ -112,7 +112,7 @@ chmod +x scripts/package.sh
 
 - **Strictly Official CLI Execution**: Runtime start/stop, quota checks, SSH tunnels (`colab ssh --proxy-mode`), and browser links all call official `google-colab-cli` commands.
 - **System Credential Vault**: Multi-account OAuth2 credentials and keys stay encrypted in macOS Keychain, using `0600` shredded ephemeral files during execution.
-- **Polite Queue Guardrails**: Low-frequency Equal Jitter retries (max 5 rounds / 40 min) with immediate 15-minute cooldown on `429` rate limits or `412` assignment caps. Please follow the [Google Colab FAQ & Terms of Service](https://research.google.com/colaboratory/faq.html). See [SECURITY.md](SECURITY.md) for full details.
+- **Smart Sprint Queue & Anti-Duplicate Guardrails**: Auto-sprints the first 2 rounds (`30–60s` → `60–90s`, then `90–180s`; up to 8 rounds / 30 min, or `4–6 min` in persistent wait mode) with full `180s/240s` slow-allocation budgets, bounded reconciliation on uncertain timeouts to prevent duplicate paid runtimes, optional provision-only proxy routing, and strict `429` cooldown enforcement (honoring longer `Retry-After`). Please follow the [Google Colab FAQ & Terms of Service](https://research.google.com/colaboratory/faq.html). See [SECURITY.md](SECURITY.md) for full details.
 
 ---
 

@@ -111,20 +111,37 @@ func TestSubscriptionTierAndOfflineHoursEstimation(t *testing.T) {
 func TestPoliteQueueEqualJitterFallbackAndScheduleGrace(t *testing.T) {
 	now := time.Date(2026, 11, 25, 7, 0, 0, 0, time.Local)
 
-	// Equal Jitter bounds for round 1 (cap 180s -> [90, 180])
-	dMin, ok := core.NextQueueDelay(1, now, now, 0.0)
-	if !ok || dMin != 90*time.Second {
-		t.Fatalf("expected 90s min delay, got %v %v", dMin, ok)
+	// Sprint round 1 [30, 60], round 2 [60, 90], round 3+ [90, 180]
+	if dMin, ok := core.NextQueueDelay(1, now, now, 0.0); !ok || dMin != 30*time.Second {
+		t.Fatalf("expected 30s min delay for round 1, got %v %v", dMin, ok)
 	}
-	dMax, ok := core.NextQueueDelay(1, now, now, 1.0)
-	if !ok || dMax != 180*time.Second {
-		t.Fatalf("expected 180s max delay, got %v %v", dMax, ok)
+	if dMax, ok := core.NextQueueDelay(1, now, now, 1.0); !ok || dMax != 60*time.Second {
+		t.Fatalf("expected 60s max delay for round 1, got %v %v", dMax, ok)
+	}
+	if dMin2, ok := core.NextQueueDelay(2, now, now, 0.0); !ok || dMin2 != 60*time.Second {
+		t.Fatalf("expected 60s min delay for round 2, got %v %v", dMin2, ok)
+	}
+	if dMax2, ok := core.NextQueueDelay(2, now, now, 1.0); !ok || dMax2 != 90*time.Second {
+		t.Fatalf("expected 90s max delay for round 2, got %v %v", dMax2, ok)
+	}
+	if dMin3, ok := core.NextQueueDelay(3, now, now, 0.0); !ok || dMin3 != 90*time.Second {
+		t.Fatalf("expected 90s min delay for round 3, got %v %v", dMin3, ok)
+	}
+	if dMax3, ok := core.NextQueueDelay(3, now, now, 1.0); !ok || dMax3 != 180*time.Second {
+		t.Fatalf("expected 180s max delay for round 3, got %v %v", dMax3, ok)
 	}
 	if _, ok := core.NextQueueDelay(core.QueueMaxAttempts, now, now, 0.5); ok {
 		t.Fatal("expected nil after max attempts")
 	}
-	if _, ok := core.NextQueueDelay(1, now.Add(-39*time.Minute), now, 1.0); ok {
-		t.Fatal("expected nil when exceeding 40m total wait")
+	// Remaining budget must cover one full 240s provision attempt
+	if _, ok := core.NextQueueDelay(1, now.Add(-26*time.Minute), now, 1.0); ok {
+		t.Fatal("expected nil when elapsed + delay + 240s budget exceeds 30m total wait")
+	}
+	if d := core.InterTargetDelay(0.0); d != 5*time.Second {
+		t.Fatalf("expected 5s min InterTargetDelay, got %v", d)
+	}
+	if d := core.InterTargetDelay(1.0); d != 10*time.Second {
+		t.Fatalf("expected 10s max InterTargetDelay, got %v", d)
 	}
 
 	// Two-stage fallback
@@ -141,12 +158,28 @@ func TestPoliteQueueEqualJitterFallbackAndScheduleGrace(t *testing.T) {
 		t.Fatalf("round 6+ in persistent mode must keep L4 fallback active: %v", r6)
 	}
 
-	// Real google-colab-cli 0.8.x error classification (never misclassify single-card rejection or timeout as 15m rate-limit)
+	// Real google-colab-cli 0.8.x error classification
 	if core.ClassifyProvisionFailure(1, false, "", "HTTP 503 Service Unavailable", "G4").Kind != core.OutcomeCapacity503 {
 		t.Fatal("503 should allow queue/fallback")
 	}
-	if core.ClassifyProvisionFailure(1, false, "", "requests.exceptions.ReadTimeout: Read timed out", "G4").Kind != core.OutcomeCapacity503 {
-		t.Fatal("ReadTimeout should be treated as retryable capacity/network issue")
+	for _, uncertainMsg := range []string{
+		"requests.exceptions.ReadTimeout: Read timed out",
+		"HTTP 502 Bad Gateway",
+		"HTTP 504 Gateway Timeout",
+		"RemoteDisconnected: Remote end closed connection without response",
+	} {
+		if got := core.ClassifyProvisionFailure(1, false, "", uncertainMsg, "G4").Kind; got != core.OutcomeUncertain {
+			t.Fatalf("%q must classify as OutcomeUncertain to force reconciliation, got %v", uncertainMsg, got)
+		}
+	}
+	if core.ClassifyProvisionFailure(1, true, "", "", "G4").Kind != core.OutcomeUncertain {
+		t.Fatal("command timeout must classify as OutcomeUncertain without 15m lock")
+	}
+	if got := core.ClassifyProvisionFailure(1, false, "", "ProxyError: Cannot connect to proxy", "G4"); got.Kind != core.OutcomePreSubmitError || got.Code != "PROXY_ERROR" {
+		t.Fatalf("proxy failure must classify as OutcomePreSubmitError(PROXY_ERROR), got %+v", got)
+	}
+	if got := core.ClassifyProvisionFailure(1, false, "", "Failed to resolve 'colab.research.google.com'", "G4"); got.Kind != core.OutcomePreSubmitError || got.Code != "PRE_SUBMIT" {
+		t.Fatalf("DNS failure must classify as OutcomePreSubmitError(PRE_SUBMIT), got %+v", got)
 	}
 	if core.ClassifyProvisionFailure(1, false, "", "[colab] Backend rejected accelerator 'G4'. You may not have quota or entitlement for this accelerator on your account.", "G4").Kind != core.OutcomeUnsupportedTier400 {
 		t.Fatal("google-colab-cli 0.8.0 Backend rejected accelerator must classify as single-card unsupported 400")
@@ -157,14 +190,49 @@ func TestPoliteQueueEqualJitterFallbackAndScheduleGrace(t *testing.T) {
 	if core.ClassifyProvisionFailure(1, false, "", "HTTP 401 Unauthorized", "G4").Kind != core.OutcomeAuthError {
 		t.Fatal("401 must classify as OutcomeAuthError without 15m lock")
 	}
-	if core.ClassifyProvisionFailure(1, true, "", "", "G4").Kind != core.OutcomeTransientError {
-		t.Fatal("command timeout must classify as transient error without 15m lock")
+	rl := core.ClassifyProvisionFailure(1, false, "", "HTTP 429 Too Many Requests\nRetry-After: 1800", "G4")
+	if rl.Kind != core.OutcomeRateLimited || rl.RetryAfter != 30*time.Minute {
+		t.Fatalf("429 with Retry-After must preserve 30m cooldown hint, got %+v", rl)
 	}
-	if core.ClassifyProvisionFailure(1, false, "", "HTTP 429 Too Many Requests", "G4").Kind != core.OutcomeRateLimited {
-		t.Fatal("429 must trigger rate-limit cooldown")
+	rlDict := core.ClassifyProvisionFailure(1, false, "", "Response: 429 Too Many Requests\nResponse Headers: {'Retry-After': '1800'}", "G4")
+	if rlDict.Kind != core.OutcomeRateLimited || rlDict.RetryAfter != 30*time.Minute {
+		t.Fatalf("429 with dict-formatted Retry-After must preserve 30m cooldown hint, got %+v", rlDict)
+	}
+	if got := core.ClassifyProvisionFailure(1, false, "[colab] Creating session 'colab-400abc'...\n", "requests.exceptions.ReadTimeout: Read timed out", "G4"); got.Kind != core.OutcomeUncertain {
+		t.Fatalf("session name containing '400' must NOT misclassify ReadTimeout as 400, got %+v", got)
 	}
 	if core.ClassifyProvisionFailure(1, false, "", "Your account is blocked from accessing Colab due to abusive usage", "G4").Kind != core.OutcomeRateLimited {
 		t.Fatal("abuse warning must trigger rate-limit cooldown")
+	}
+
+	// Proxy URL validation & redaction + pending provision atomic persistence
+	if norm, hasAuth, red, err := core.ValidateProvisionProxyURL("http://alice:topsecret@127.0.0.1:7890"); err != nil || !hasAuth || norm == red || strings.Contains(red, "topsecret") {
+		t.Fatalf("expected valid redacted auth proxy, got norm=%q hasAuth=%v red=%q err=%v", norm, hasAuth, red, err)
+	}
+	if _, _, _, err := core.ValidateProvisionProxyURL("https://proxy.example/?token=secret123"); err == nil {
+		t.Fatal("expected proxy URL with query params to be rejected")
+	}
+	if _, _, _, err := core.ValidateProvisionProxyURL("ftp://127.0.0.1:21"); err == nil {
+		t.Fatal("expected unsupported proxy scheme to be rejected")
+	}
+	if scrubbed := core.RedactProxyInText("dial http://alice:topsecret@127.0.0.1:7890 failed", "http://alice:topsecret@127.0.0.1:7890"); strings.Contains(scrubbed, "topsecret") {
+		t.Fatalf("expected proxy password redacted from log snippet, got %q", scrubbed)
+	}
+	pendingPath := filepath.Join(t.TempDir(), "pending_provision.json")
+	if err := core.SavePendingProvisions(pendingPath, map[string]core.PendingProvision{
+		"acc-1": {AccountID: "acc-1", SessionName: "colab-tools", TargetDisplay: "G4", StartedAt: now, BaselineEndpoints: []string{"ep-old"}},
+	}); err != nil {
+		t.Fatalf("SavePendingProvisions failed: %v", err)
+	}
+	loaded, err := core.LoadPendingProvisions(pendingPath)
+	if err != nil || len(loaded) != 1 || loaded["acc-1"].TargetDisplay != "G4" {
+		t.Fatalf("LoadPendingProvisions mismatch: %+v err=%v", loaded, err)
+	}
+	if err := core.SavePendingProvisions(pendingPath, nil); err != nil {
+		t.Fatalf("clearing pending provisions failed: %v", err)
+	}
+	if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+		t.Fatalf("expected pending_provision.json removed when empty, err=%v", err)
 	}
 }
 
@@ -524,48 +592,48 @@ func TestNextQueueDelayForModeAndPersistentHours(t *testing.T) {
 		t.Fatalf("expected 12 persistent hours, got %d", got)
 	}
 
-	// Standard mode (!persistent) stays capped at 5 rounds / 40 minutes
+	// Standard mode (!persistent): 8 rounds / 30m cap with sprint rounds 1 (30-60s) & 2 (60-90s), then 90-180s
 	dStd, ok := core.NextQueueDelayForMode(1, now, now, 0.5, false, 8)
-	if !ok || dStd != 135*time.Second {
-		t.Fatalf("standard mode round 1 expected 135s, got (%v, %v)", dStd, ok)
+	if !ok || dStd != 45*time.Second {
+		t.Fatalf("standard mode round 1 expected 45s, got (%v, %v)", dStd, ok)
 	}
 	if _, ok := core.NextQueueDelayForMode(core.QueueMaxAttempts, now, now, 0.5, false, 8); ok {
 		t.Fatal("standard mode must stop at QueueMaxAttempts")
 	}
-	if _, ok := core.NextQueueDelayForMode(1, now.Add(-39*time.Minute), now, 1.0, false, 8); ok {
-		t.Fatal("standard mode must stop past 40m")
+	if _, ok := core.NextQueueDelayForMode(1, now.Add(-26*time.Minute), now, 1.0, false, 8); ok {
+		t.Fatal("standard mode must stop when elapsed + delay + 240s budget exceeds 30m")
 	}
 
-	// Persistent mode: rounds 1..3 keep 3m/6m/9m Equal Jitter, rounds 4+ strictly stay in 8~12m (480s..720s)
+	// Persistent mode: rounds 1..3 match standard (30-60s / 60-90s / 90-180s), rounds 4+ stay in 4-6m (240s..360s)
 	d1Min, ok := core.NextQueueDelayForMode(1, now, now, 0.0, true, 8)
-	if !ok || d1Min != 90*time.Second {
-		t.Fatalf("persistent round 1 min expected 90s, got (%v, %v)", d1Min, ok)
+	if !ok || d1Min != 30*time.Second {
+		t.Fatalf("persistent round 1 min expected 30s, got (%v, %v)", d1Min, ok)
 	}
 	d3Max, ok := core.NextQueueDelayForMode(3, now, now, 1.0, true, 8)
-	if !ok || d3Max != 540*time.Second {
-		t.Fatalf("persistent round 3 max expected 540s, got (%v, %v)", d3Max, ok)
+	if !ok || d3Max != 180*time.Second {
+		t.Fatalf("persistent round 3 max expected 180s, got (%v, %v)", d3Max, ok)
 	}
 	for _, attempt := range []int{4, 5, 6, 15} {
 		dMin, okMin := core.NextQueueDelayForMode(attempt, now, now, 0.0, true, 8)
 		dMax, okMax := core.NextQueueDelayForMode(attempt, now, now, 1.0, true, 8)
 		dMid, okMid := core.NextQueueDelayForMode(attempt, now, now, 0.5, true, 8)
-		if !okMin || dMin != 480*time.Second {
-			t.Fatalf("attempt %d min expected 480s (8m), got (%v, %v)", attempt, dMin, okMin)
+		if !okMin || dMin != 240*time.Second {
+			t.Fatalf("attempt %d min expected 240s (4m), got (%v, %v)", attempt, dMin, okMin)
 		}
-		if !okMax || dMax != 720*time.Second {
-			t.Fatalf("attempt %d max expected 720s (12m), got (%v, %v)", attempt, dMax, okMax)
+		if !okMax || dMax != 360*time.Second {
+			t.Fatalf("attempt %d max expected 360s (6m), got (%v, %v)", attempt, dMax, okMax)
 		}
-		if !okMid || dMid != 600*time.Second {
-			t.Fatalf("attempt %d mid expected 600s (10m), got (%v, %v)", attempt, dMid, okMid)
+		if !okMid || dMid != 300*time.Second {
+			t.Fatalf("attempt %d mid expected 300s (5m), got (%v, %v)", attempt, dMid, okMid)
 		}
 	}
 
-	// Persistent 8h cap & wake-from-sleep resilience (checks total elapsed, stops cleanly past cap)
-	if _, ok := core.NextQueueDelayForMode(10, now.Add(-7*time.Hour-55*time.Minute), now, 1.0, true, 8); ok {
-		t.Fatal("persistent mode must stop when elapsed + delay exceeds 8h")
+	// Persistent 8h cap & wake-from-sleep resilience (checks total elapsed + 240s budget, stops cleanly past cap)
+	if _, ok := core.NextQueueDelayForMode(10, now.Add(-7*time.Hour-53*time.Minute), now, 1.0, true, 8); ok {
+		t.Fatal("persistent mode must stop when elapsed + delay + 240s budget exceeds 8h")
 	}
-	if d, ok := core.NextQueueDelayForMode(10, now.Add(-7*time.Hour-40*time.Minute), now, 0.0, true, 8); !ok || d != 480*time.Second {
-		t.Fatalf("persistent mode within 8h expected 480s, got (%v, %v)", d, ok)
+	if d, ok := core.NextQueueDelayForMode(10, now.Add(-7*time.Hour-45*time.Minute), now, 0.0, true, 8); !ok || d != 240*time.Second {
+		t.Fatalf("persistent mode within 8h expected 240s, got (%v, %v)", d, ok)
 	}
 }
 

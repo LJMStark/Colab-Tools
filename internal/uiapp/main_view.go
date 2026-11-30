@@ -53,21 +53,24 @@ type MainUI struct {
 	ShowAddAccPanel bool
 
 	// Drafts for editable text fields
-	CCSwitchNameDraft  string
-	DriveScriptDraft   string
-	RemotePortDraft    string
-	LocalPortDraft     string
-	H3CustomRepoDraft  string
-	H3CustomFilesDraft string
-	LLMRepoDraft       string
-	LLMAliasDraft      string
-	LLMFileDraft       string
-	LLMCtxDraft        string
-	DriveModelsDraft   string
-	DriveOutputDraft   string
-	DraftAccountID     string
-	PortValidationErr  string
-	RuleDrafts         map[string]*gpuRuleDraft
+	CCSwitchNameDraft         string
+	DriveScriptDraft          string
+	RemotePortDraft           string
+	LocalPortDraft            string
+	H3CustomRepoDraft         string
+	H3CustomFilesDraft        string
+	LLMRepoDraft              string
+	LLMAliasDraft             string
+	LLMFileDraft              string
+	LLMCtxDraft               string
+	DriveModelsDraft          string
+	DriveOutputDraft          string
+	ProvisionProxyDraft       string
+	ProvisionProxyDraftSynced bool
+	ProvisionProxyErr         string
+	DraftAccountID            string
+	PortValidationErr         string
+	RuleDrafts                map[string]*gpuRuleDraft
 
 	// History tab filter & pagination state
 	HistoryKindFilter core.HistoryEntryKind
@@ -829,7 +832,7 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 				}
 			}
 			headline = fmt.Sprintf("持续守候抢卡中 · 守候 第 %d 轮（上限 %dh）· %s · %s", rt.Phase.QueueAttempt, maxH, rt.Phase.TargetsSummary, countdown)
-			subline = "已进入低频防风控守候（约 8–12 分钟/轮），遇限流立刻保护停机，抢到后自动开启闲置关机并响铃通知你。"
+			subline = "前 2 轮自动冲刺（30–90 秒），第 3 轮后 90–180 秒，第 4 轮起每 4–6 分钟低频守候；遇限流立刻保护停机，抢到后自动开启闲置关机并响铃通知你。"
 		}
 		ui.Row(c).FillWidth().Padding(11, 14, 11, 18).Radius(14).
 			Background(WithAlpha(pal.Amber, 0.11)).
@@ -846,6 +849,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 				ui.Text(c, subline).
 					FontSize(11.5).TextColor(pal.TextMuted)
 			})
+			if !rt.QueueInFlight {
+				SmallActionButton(c, pal, "去网页试试", nil, false, func() {
+					m.Svc.OpenColabWebForAccount(acc.ID)
+				})
+			}
 			if !rt.Phase.QueuePersistent && !acc.QueuePersistentMode {
 				SmallActionButton(c, pal, "切持续守候", &pal.Amber, false, func() {
 					cp := acc
@@ -863,13 +871,14 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		})
 	} else if rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now()) {
 		remMin := max(1, int(math.Ceil(time.Until(*rt.QueueCircuitBreakTill).Minutes())))
+		isRealRateLimit := rt.LastRateLimitCode == "429" || rt.LastRateLimitCode == "ABUSE_BLOCK"
 		title := rt.LastErrorTitle
 		if title == "" {
 			title = "Google 提示请求偏频繁，先歇一会儿保护账号"
 		}
 		detail := rt.LastError
 		if detail == "" {
-			detail = fmt.Sprintf("建议等待约 %d 分钟后再申请；如果刚换了显卡或确认无误，也可以点右侧直接解除等待。", remMin)
+			detail = fmt.Sprintf("为保护账号安全，将在约 %d 分钟后自动恢复可申请状态。", remMin)
 		} else {
 			detail = fmt.Sprintf("%s（还剩约 %d 分钟）", detail, remMin)
 		}
@@ -895,9 +904,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 						m.ShowErrorRaw = !m.ShowErrorRaw
 					})
 				}
-				SmallActionButton(c, pal, "解除等待", &pal.Amber, false, func() {
-					m.Svc.ClearCooldown(acc.ID)
-				})
+				if !isRealRateLimit {
+					SmallActionButton(c, pal, "解除等待", &pal.Amber, false, func() {
+						m.Svc.ClearCooldown(acc.ID)
+					})
+				}
 			})
 			if m.ShowErrorRaw && rt.LastErrorRaw != "" {
 				ui.Text(c, "原始反馈："+rt.LastErrorRaw).FontSize(11.5).Font("monospace").TextColor(pal.TextMuted)
@@ -939,12 +950,36 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 					SmallActionButton(c, pal, "去重新授权", &pal.Amber, false, func() {
 						m.Svc.SetSection(app.SectionAccounts)
 					})
+				case "reconcile":
+					SmallActionButton(c, pal, "立即核对状态", &pal.Amber, !vs.CLIInstalled, func() {
+						go m.Svc.ReconcilePendingProvision(acc.ID)
+					})
+					SmallActionButton(c, pal, "打开 Colab 网页", nil, false, func() {
+						m.Svc.OpenColabWebForAccount(acc.ID)
+					})
+				case "open_colab_web":
+					SmallActionButton(c, pal, "打开 Colab 网页", &pal.Amber, false, func() {
+						m.Svc.OpenColabWebForAccount(acc.ID)
+					})
+					SmallActionButton(c, pal, "立即刷新", nil, !vs.CLIInstalled, func() {
+						m.Svc.RefreshAccount(acc.ID, true, true)
+					})
+				case "open_settings":
+					SmallActionButton(c, pal, "去设置检查代理", &pal.Amber, false, func() {
+						m.ShowAdvancedSettings = true
+						m.Svc.SetSection(app.SectionSettings)
+					})
 				default:
 					isH3Orig := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal
 					isShortage := rt.LastAllocHadShortage || strings.Contains(rt.LastError, "无货") || strings.Contains(rt.LastError, "没货") || strings.Contains(rt.LastError, "503")
 					if isH3Orig {
 						SmallActionButton(c, pal, "改用 L4 轻量版", &pal.Emerald, !vs.CLIInstalled, func() {
 							m.Svc.SwitchToLightGGUFAndStart(acc.ID)
+						})
+					}
+					if isShortage {
+						SmallActionButton(c, pal, "去网页试试", nil, false, func() {
+							m.Svc.OpenColabWebForAccount(acc.ID)
 						})
 					}
 					if (isShortage || isH3Orig) && !acc.QueuePersistentMode {
@@ -959,9 +994,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 						m.Svc.DeployNow(acc.ID)
 					})
 				}
-				SmallActionButton(c, pal, "✕", nil, false, func() {
-					m.Svc.ClearAccountError(acc.ID)
-				})
+				if !rt.PendingProvisionCheck {
+					SmallActionButton(c, pal, "✕", nil, false, func() {
+						m.Svc.ClearAccountError(acc.ID)
+					})
+				}
 			})
 			if m.ShowErrorRaw && rt.LastErrorRaw != "" {
 				ui.Text(c, "原始反馈："+rt.LastErrorRaw).FontSize(11.5).Font("monospace").TextColor(pal.TextMuted)
@@ -972,6 +1009,8 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		if errDetail == "" {
 			errDetail = "请查看云端日志定位具体失败原因后重试。"
 		}
+		isVRAMBlocked := strings.Contains(errDetail, "爆显存") || strings.Contains(errDetail, "不足以运行")
+		isVRAMUnknown := strings.Contains(errDetail, "未能确认")
 		ui.Row(c).FillWidth().Padding(11, 14, 11, 18).Radius(14).
 			Background(WithAlpha(pal.Coral, 0.11)).
 			Border(1, WithAlpha(pal.Coral, 0.32)).
@@ -982,15 +1021,32 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			AlignItems(ui.Center).Gap(10).Children(func() {
 			DrawPrecisionLED(c, pal.Coral, 12)
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "云端自动部署中断").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				bannerTitle := "云端自动部署中断"
+				if isVRAMBlocked {
+					if isVRAMUnknown {
+						bannerTitle = "未能确认 A100 显存大小，已暂停部署 31B 原版"
+					} else {
+						bannerTitle = "当前 A100 显存不足以运行 31B 原版，已暂停部署"
+					}
+				}
+				ui.Text(c, bannerTitle).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 				ui.Text(c, errDetail).FontSize(12).TextColor(pal.TextMuted).MaxLines(2).Ellipsis("…")
 			})
-			SmallActionButton(c, pal, "查看日志", nil, false, func() {
-				m.openDeployLogOverlay(acc.ID)
-			})
-			SmallActionButton(c, pal, "重新部署", &pal.Amber, false, func() {
-				m.Svc.DeployNow(acc.ID)
-			})
+			if isVRAMBlocked {
+				SmallActionButton(c, pal, "改用轻量 GGUF", &pal.Emerald, false, func() {
+					m.Svc.SwitchToLightGGUFAndStart(acc.ID)
+				})
+				SmallActionButton(c, pal, "立即关机", &pal.Coral, false, func() {
+					m.Svc.RequestConfirmStopSession(acc.ID, acc.SessionName)
+				})
+			} else {
+				SmallActionButton(c, pal, "查看日志", nil, false, func() {
+					m.openDeployLogOverlay(acc.ID)
+				})
+				SmallActionButton(c, pal, "重新部署", &pal.Amber, false, func() {
+					m.Svc.DeployNow(acc.ID)
+				})
+			}
 		})
 	} else if rt.Phase.IsRunning() && !rt.ServerHealthy && !rt.DeployRunning {
 		if hasWarn, warnMsg := rt.HasVRAMWarningForRecipe(acc); hasWarn {

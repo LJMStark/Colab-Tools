@@ -77,6 +77,19 @@ type ProvisionRoundResult struct {
 	AllocatedOption   core.AcceleratorOption
 }
 
+type ProvisionOptions struct {
+	OverrideTargets      []core.ProbeTarget
+	Deadline             *time.Time
+	InterTargetDelay     func() time.Duration
+	OnProgress           func(string)
+	ProxyURL             string
+	StepTimeout          time.Duration
+	MinBudget            time.Duration
+	PreSubmitRetryDelays []time.Duration
+	BeforeAttempt        func(target core.ProbeTarget, highMem bool) error
+	OnDefiniteNoAlloc    func()
+}
+
 type OAuthSessionTicket struct {
 	AuthURL         string
 	CodeVerifier    string
@@ -115,14 +128,18 @@ func (e *Engine) colabPrefixArgs(profile core.AccountProfile) ([]string, error) 
 }
 
 func (e *Engine) RunColab(ctx context.Context, profile core.AccountProfile, subArgs []string, stdin string, timeout time.Duration) runner.Result {
+	return e.RunColabWithEnv(ctx, profile, subArgs, stdin, timeout, nil)
+}
+
+func (e *Engine) RunColabWithEnv(ctx context.Context, profile core.AccountProfile, subArgs []string, stdin string, timeout time.Duration, extraEnv map[string]string) runner.Result {
 	prefix, err := e.colabPrefixArgs(profile)
 	if err != nil {
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
 	cliArgs := append(prefix, subArgs...)
 
-	execWithEnv := func(extraEnv map[string]string) runner.Result {
-		opts := runner.RunOptions{Stdin: stdin, ExtraEnv: extraEnv, Timeout: timeout}
+	execWithEnv := func(env map[string]string) runner.Result {
+		opts := runner.RunOptions{Stdin: stdin, ExtraEnv: env, Timeout: timeout}
 		allArgs := append([]string{"colab"}, cliArgs...)
 		escaped := make([]string, len(allArgs))
 		for i, a := range allArgs {
@@ -131,18 +148,59 @@ func (e *Engine) RunColab(ctx context.Context, profile core.AccountProfile, subA
 		return e.Runner.RunShell(ctx, strings.Join(escaped, " "), opts)
 	}
 
+	mergeEnv := func(adcPath string) map[string]string {
+		if len(extraEnv) == 0 && adcPath == "" {
+			return nil
+		}
+		merged := make(map[string]string, len(extraEnv)+1)
+		for k, v := range extraEnv {
+			merged[k] = v
+		}
+		if adcPath != "" {
+			merged["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
+		}
+		return merged
+	}
+
 	if profile.AuthMode != core.AuthIsolatedVaultADC {
-		return execWithEnv(nil)
+		return execWithEnv(mergeEnv(""))
 	}
 	var res runner.Result
 	err = e.Vault.WithEphemeralADCFile(profile.ID, func(adcPath string) error {
-		res = execWithEnv(map[string]string{"GOOGLE_APPLICATION_CREDENTIALS": adcPath})
+		res = execWithEnv(mergeEnv(adcPath))
 		return nil
 	})
 	if err != nil {
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
 	return res
+}
+
+// BuildProvisionEnv returns process-scoped environment variables injected exclusively into `colab new`.
+// Always disables CLI internal multi-retry and aligns request timeout; optionally routes provision requests
+// through a fixed user-configured proxy while keeping loopback addresses bypassed.
+func BuildProvisionEnv(proxyURL string) map[string]string {
+	env := map[string]string{
+		"COLAB_CLI_ASSIGN_RETRIES":  "0",
+		"COLAB_CLI_REQUEST_TIMEOUT": strconv.Itoa(core.QueueProvisionHTTPTimeoutSec),
+	}
+	p := strings.TrimSpace(proxyURL)
+	if p == "" {
+		return env
+	}
+	env["HTTP_PROXY"] = p
+	env["HTTPS_PROXY"] = p
+	env["http_proxy"] = p
+	env["https_proxy"] = p
+	env["ALL_PROXY"] = p
+	env["all_proxy"] = p
+
+	// Strictly bypass only loopback so host NO_PROXY wildcards (e.g. `.google.com` or `*`)
+	// cannot silently override the user's explicit provision proxy.
+	const loopbackOnly = "localhost,127.0.0.1,::1"
+	env["NO_PROXY"] = loopbackOnly
+	env["no_proxy"] = loopbackOnly
+	return env
 }
 
 // Strict official CLI output parsers
@@ -398,6 +456,84 @@ func SanitizeCLIErrorOutput(raw string) string {
 	return strings.TrimSpace(strings.Join(clean, "\n"))
 }
 
+func hasExplicitEmptySessionsOutput(stdout string) bool {
+	for _, raw := range strings.Split(runner.StripCR(stdout), "\n") {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if lower != "" && isExplicitEmptySessionsLine(lower) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSessionAuthOrFatalHint(stdout, stderr string) bool {
+	combined := strings.ToLower(stderr + "\n" + stdout)
+	for _, kw := range []string{
+		"to authorize colab-cli",
+		"could not read the oauth token",
+		"no valid default credentials",
+		"could not automatically determine credentials",
+		"default credentials were not found",
+		"failed to refresh",
+		"refresherror",
+		"token has been expired",
+		"authentication failed",
+		"unable to authenticate",
+		"invalid_grant",
+		"reauthenticate",
+		"unauthorized",
+		"401 ",
+		"403 ",
+		"forbidden",
+		"traceback (most recent call last)",
+	} {
+		if strings.Contains(combined, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// FetchSessions strictly queries `colab sessions` independently from `colab usage`.
+// Guards against empty stdout, header-only output, or CLI 0.8.0 swallowing auth errors as an empty list.
+func (e *Engine) FetchSessions(ctx context.Context, profile core.AccountProfile) ([]core.ColabSessionItem, error) {
+	s := e.RunColab(ctx, profile, []string{"sessions"}, "", 25*time.Second)
+	if s.Canceled || ctx.Err() != nil {
+		return nil, errors.New("会话查询已取消")
+	}
+	if s.TimedOut {
+		return nil, errors.New("查询云端运行中机器超时")
+	}
+	if s.ExitCode != 0 {
+		errTxt := SanitizeCLIErrorOutput(s.Stderr)
+		if errTxt == "" {
+			errTxt = SanitizeCLIErrorOutput(s.Stdout)
+		}
+		if errTxt == "" {
+			errTxt = "colab sessions 查询失败"
+		}
+		return nil, errors.New(errTxt)
+	}
+	if hasSessionAuthOrFatalHint(s.Stdout, s.Stderr) {
+		errTxt := SanitizeCLIErrorOutput(s.Stderr)
+		if errTxt == "" {
+			errTxt = SanitizeCLIErrorOutput(s.Stdout)
+		}
+		if errTxt == "" {
+			errTxt = "账号授权异常，无法确认云端会话列表"
+		}
+		return nil, errors.New(errTxt)
+	}
+	sessions, parseErr := ParseSessionsStrict(s.Stdout)
+	if parseErr != nil {
+		return nil, parseErr
+	}
+	if len(sessions) == 0 && !hasExplicitEmptySessionsOutput(s.Stdout) {
+		return nil, fmt.Errorf("%w（返回为空或仅有表头，未确认当前无运行中机器）", ErrSessionParseFailed)
+	}
+	return sessions, nil
+}
+
 func (e *Engine) FetchUsageAndSessions(ctx context.Context, profile core.AccountProfile) (*UsageSnapshot, []core.ColabSessionItem, error) {
 	u := e.RunColab(ctx, profile, []string{"--logtostderr", "usage"}, "", 25*time.Second)
 	usage, ok := ParseUsage(u.Stdout)
@@ -419,20 +555,9 @@ func (e *Engine) FetchUsageAndSessions(ctx context.Context, profile core.Account
 		usage.EligibleAccelerators = elig
 		usage.EligibleKnown = true
 	}
-	s := e.RunColab(ctx, profile, []string{"sessions"}, "", 25*time.Second)
-	if s.ExitCode != 0 {
-		errTxt := SanitizeCLIErrorOutput(s.Stderr)
-		if errTxt == "" {
-			errTxt = SanitizeCLIErrorOutput(s.Stdout)
-		}
-		if errTxt == "" {
-			errTxt = "colab sessions 查询失败"
-		}
-		return usage, nil, errors.New(errTxt)
-	}
-	sessions, parseErr := ParseSessionsStrict(s.Stdout)
-	if parseErr != nil {
-		return usage, nil, parseErr
+	sessions, err := e.FetchSessions(ctx, profile)
+	if err != nil {
+		return usage, nil, err
 	}
 	return usage, sessions, nil
 }
@@ -1137,12 +1262,25 @@ func (e *Engine) ProvisionSession(
 	interTargetDelay func() time.Duration,
 	onProgress func(string),
 ) ProvisionRoundResult {
+	return e.ProvisionSessionWithOptions(ctx, profile, ProvisionOptions{
+		OverrideTargets:  overrideTargets,
+		Deadline:         deadline,
+		InterTargetDelay: interTargetDelay,
+		OnProgress:       onProgress,
+	})
+}
+
+func (e *Engine) ProvisionSessionWithOptions(
+	ctx context.Context,
+	profile core.AccountProfile,
+	opts ProvisionOptions,
+) ProvisionRoundResult {
 	res := ProvisionRoundResult{UnsupportedValues: map[string]bool{}}
 	if !core.IsValidSessionName(profile.SessionName) {
 		res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "INVALID_SESSION", Message: "会话名不合法（仅允许字母、数字、._-）"}
 		return res
 	}
-	targets := overrideTargets
+	targets := opts.OverrideTargets
 	if len(targets) == 0 {
 		for _, opt := range core.EffectiveQueueTargets(profile) {
 			targets = append(targets, opt.ProbeTargets()...)
@@ -1153,53 +1291,251 @@ func (e *Engine) ProvisionSession(
 		return res
 	}
 
+	stepTimeout := opts.StepTimeout
+	if stepTimeout <= 0 {
+		stepTimeout = core.QueueProvisionStepTimeout
+	}
+	minBudget := opts.MinBudget
+	if minBudget <= 0 {
+		minBudget = core.QueueMinProvisionBudget
+	}
+	preSubmitDelays := opts.PreSubmitRetryDelays
+	if preSubmitDelays == nil {
+		preSubmitDelays = core.QueuePreSubmitRetryDelays
+	}
+	provEnv := BuildProvisionEnv(opts.ProxyURL)
+
 	lastOutcome := core.ProvisionOutcome{Kind: core.OutcomeCapacity503, Message: "当前目标算力暂时没货"}
 	sawCapacity := false
 	useHighMem := core.EffectiveUseHighMem(profile)
+	attempted := map[string]bool{}
+	attemptsExecuted := 0
 
-	for idx, target := range targets {
+	sleepWithBudget := func(d time.Duration, progressMsg string) (bool, core.ProvisionOutcome) {
+		if d <= 0 {
+			return true, core.ProvisionOutcome{}
+		}
+		if opts.Deadline != nil && time.Until(*opts.Deadline)-d < minBudget {
+			return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
+		}
+		if opts.OnProgress != nil && progressMsg != "" {
+			opts.OnProgress(progressMsg)
+		}
+		select {
+		case <-time.After(d):
+			return true, core.ProvisionOutcome{}
+		case <-ctx.Done():
+			return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
+		}
+	}
+
+	clearDefinite := func() {
+		if opts.OnDefiniteNoAlloc != nil {
+			opts.OnDefiniteNoAlloc()
+		}
+	}
+
+	// runSingleAttempt executes one deduplicated (accelerator, system RAM shape) provision attempt,
+	// applying full budget guard, pending persistence, proxy-scoped env, and bounded pre-submit retries.
+	runSingleAttempt := func(target core.ProbeTarget, targetUseHighMem bool, isStdFallback bool) (skipped bool, out core.ProvisionOutcome) {
+		dedupKey := fmt.Sprintf("%s|%s|%t", target.Flag, strings.ToUpper(target.Value), targetUseHighMem)
+		if attempted[dedupKey] {
+			return true, core.ProvisionOutcome{}
+		}
 		if ctx.Err() != nil {
-			res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
-			return res
+			return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
 		}
-		if deadline != nil && time.Until(*deadline) < core.QueueMinProvisionBudget {
-			res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "已达排队总时长上限"}
-			return res
+		if opts.Deadline != nil && time.Until(*opts.Deadline) < minBudget {
+			return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
 		}
-		if idx > 0 && interTargetDelay != nil {
-			pause := interTargetDelay()
-			if deadline != nil && time.Until(*deadline)-pause < core.QueueMinProvisionBudget {
-				res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "已达排队总时长上限"}
-				return res
+		if attemptsExecuted > 0 && opts.InterTargetDelay != nil {
+			pause := opts.InterTargetDelay()
+			label := fmt.Sprintf("自动改试 %s（间隔 %ds）…", target.Display, max(1, int(math.Round(pause.Seconds()))))
+			if isStdFallback {
+				label = fmt.Sprintf("%s 高内存暂缺，%ds 后改试标准系统内存…", target.Display, max(1, int(math.Round(pause.Seconds()))))
 			}
-			if pause > 0 {
-				if onProgress != nil {
-					onProgress(fmt.Sprintf("自动改试 %s（间隔 %ds）…", target.Display, int(pause.Seconds())))
-				}
-				select {
-				case <-time.After(pause):
-				case <-ctx.Done():
-					res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
-					return res
-				}
+			if ok, stopOut := sleepWithBudget(pause, label); !ok {
+				return false, stopOut
 			}
 		}
 
-		stepTimeout := 50 * time.Second
-		if deadline != nil {
-			rem := time.Until(*deadline)
-			if rem < core.QueueMinProvisionBudget {
-				res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "已达排队总时长上限"}
-				return res
-			}
-			if rem < stepTimeout {
-				stepTimeout = time.Duration(math.Floor(rem.Seconds())) * time.Second
-			}
+		attempted[dedupKey] = true
+		args := []string{"new", "-s", profile.SessionName}
+		if target.Flag != "" && target.Value != "" {
+			args = append(args, target.Flag, target.Value)
+		}
+		if targetUseHighMem {
+			args = append(args, "--high-mem")
 		}
 
-		if onProgress != nil {
-			onProgress(fmt.Sprintf("正在申请 %s…", target.Display))
+		for preRetry := 0; ; preRetry++ {
+			if ctx.Err() != nil {
+				return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
+			}
+			if opts.Deadline != nil && time.Until(*opts.Deadline) < minBudget {
+				return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
+			}
+			if opts.OnProgress != nil {
+				if isStdFallback {
+					opts.OnProgress(fmt.Sprintf("正在申请 %s（标准系统内存）…", target.Display))
+				} else {
+					opts.OnProgress(fmt.Sprintf("正在申请 %s…", target.Display))
+				}
+			}
+			if opts.BeforeAttempt != nil {
+				if err := opts.BeforeAttempt(target, targetUseHighMem); err != nil {
+					return false, core.ProvisionOutcome{
+						Kind:      core.OutcomeTransientError,
+						Hardware:  target.Display,
+						Code:      "PENDING_WRITE_FAILED",
+						Message:   "写入开机防重记录失败，已取消本次申请以防重复计费",
+						RawDetail: err.Error(),
+					}
+				}
+			}
+			attemptsExecuted++
+			r := e.RunColabWithEnv(ctx, profile, args, "", stepTimeout, provEnv)
+			if r.ExitCode == 0 {
+				if isStdFallback || target.Option == core.AccA100Std || !targetUseHighMem {
+					res.UsedStandardRAM = isStdFallback || target.Option == core.AccA100Std
+				}
+				res.AllocatedOption = target.Option
+				return false, core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
+			}
+			if r.Canceled {
+				// Subprocess was killed mid-flight by cancellation: leave pending marker intact so upper layer reconciles safely.
+				return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
+			}
+			classified := core.ClassifyProvisionFailure(r.ExitCode, r.TimedOut, r.Stdout, r.Stderr, target.Display)
+			classified.RawDetail = core.RedactProxyInText(classified.RawDetail, opts.ProxyURL)
+			// Only provably non-allocating outcomes may clear the pending marker;
+			// unknown generic failures (e.g., CLI saved-state write error after server assigned VM) MUST be treated as uncertain.
+			switch classified.Kind {
+			case core.OutcomeCapacity503, core.OutcomeUnsupportedTier400, core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomePrecondition412, core.OutcomePreSubmitError:
+				clearDefinite()
+			default:
+				classified.Kind = core.OutcomeUncertain
+				return false, classified
+			}
+			if ctx.Err() != nil {
+				// Server already gave a definite non-allocation response before cancellation took effect.
+				return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
+			}
+			if classified.Kind == core.OutcomePreSubmitError && classified.Code == "PRE_SUBMIT" && preRetry < len(preSubmitDelays) {
+				delay := preSubmitDelays[preRetry]
+				msg := fmt.Sprintf("申请 %s 前网络连接抖动，%ds 后重试（第 %d/%d 次）…", target.Display, max(1, int(delay.Seconds())), preRetry+1, len(preSubmitDelays))
+				if ok, stopOut := sleepWithBudget(delay, msg); !ok {
+					return false, stopOut
+				}
+				continue
+			}
+			return false, classified
 		}
+	}
+
+	handle412 := func(target core.ProbeTarget, preOutcome core.ProvisionOutcome) (done bool, shouldContinue bool) {
+		// Official google-colab-cli 0.8.x uses HTTP 412 for BOTH "too many active sessions"
+		// AND "temporary usage/capacity limit for the requested accelerator".
+		// Only proceed to the next card when FetchSessions succeeds AND confirms 0 active sessions.
+		activeSessions, checkErr := e.FetchSessions(ctx, profile)
+		if checkErr != nil {
+			res.Outcome = core.ProvisionOutcome{
+				Kind:      core.OutcomeUncertain,
+				Hardware:  target.Display,
+				Code:      "412_VERIFY_FAILED",
+				Message:   fmt.Sprintf("申请 %s 被暂时拒绝，且核对云端机器列表失败；已暂停继续切换以防重复开卡，请先刷新核实", target.Display),
+				RawDetail: checkErr.Error(),
+			}
+			return true, false
+		}
+		if len(activeSessions) == 0 {
+			sawCapacity = true
+			lastOutcome = core.ProvisionOutcome{
+				Kind:      core.OutcomeCapacity503,
+				Hardware:  target.Display,
+				Code:      "412_CAPACITY",
+				Message:   fmt.Sprintf("%s 暂时受限或满载，将自动改试下一张卡", target.Display),
+				RawDetail: preOutcome.RawDetail,
+			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf("%s 暂时受限，自动切换下一张卡…", target.Display))
+			}
+			return false, true
+		}
+		preOutcome.Message = fmt.Sprintf("账号里已有 %d 个运行中的机器，达到同时开机上限，请先关掉旧机器", len(activeSessions))
+		res.Outcome = preOutcome
+		return true, false
+	}
+
+	handleOutcome := func(target core.ProbeTarget, outcome core.ProvisionOutcome, allowStdFallback bool) (stopRound bool) {
+		switch outcome.Kind {
+		case core.OutcomeAllocated:
+			res.AllocatedOption = target.Option
+			res.Outcome = outcome
+			return true
+		case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted, core.OutcomeUncertain, core.OutcomePreSubmitError:
+			res.Outcome = outcome
+			return true
+		case core.OutcomePrecondition412:
+			done, _ := handle412(target, outcome)
+			return done
+		case core.OutcomeUnsupportedTier400:
+			if target.Value != "" {
+				res.UnsupportedValues[strings.ToUpper(target.Value)] = true
+			}
+			if !sawCapacity {
+				lastOutcome = outcome
+			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf("当前账号无 %s 配额，自动跳过…", target.Display))
+			}
+			return false
+		case core.OutcomeCapacity503:
+			sawCapacity = true
+			lastOutcome = outcome
+			if allowStdFallback {
+				skipped, stdOut := runSingleAttempt(target, false, true)
+				if !skipped {
+					switch stdOut.Kind {
+					case core.OutcomeAllocated:
+						res.UsedStandardRAM = true
+						res.AllocatedOption = target.Option
+						res.Outcome = stdOut
+						return true
+					case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted, core.OutcomeUncertain, core.OutcomePreSubmitError:
+						res.Outcome = stdOut
+						return true
+					case core.OutcomePrecondition412:
+						done, _ := handle412(target, stdOut)
+						return done
+					case core.OutcomeUnsupportedTier400:
+						if target.Value != "" {
+							res.UnsupportedValues[strings.ToUpper(target.Value)] = true
+						}
+						if opts.OnProgress != nil {
+							opts.OnProgress(fmt.Sprintf("当前账号无 %s 配额，自动跳过…", target.Display))
+						}
+						return false
+					case core.OutcomeCapacity503:
+						lastOutcome = stdOut
+					default:
+						res.Outcome = stdOut
+						return true
+					}
+				}
+			}
+			if opts.OnProgress != nil {
+				opts.OnProgress(fmt.Sprintf("%s 暂时没货，自动切换下一张卡…", target.Display))
+			}
+			return false
+		default:
+			// Includes CANCELLED and unknown non-capacity transient errors: stop cleanly instead of firing blind retries.
+			res.Outcome = outcome
+			return true
+		}
+	}
+
+	for _, target := range targets {
 		targetUseHighMem := useHighMem
 		allowStdFallback := useHighMem
 		switch target.HighMemMode {
@@ -1210,217 +1546,12 @@ func (e *Engine) ProvisionSession(
 			targetUseHighMem = false
 			allowStdFallback = false
 		}
-		args := []string{"new", "-s", profile.SessionName}
-		if target.Flag != "" && target.Value != "" {
-			args = append(args, target.Flag, target.Value)
+		skipped, outcome := runSingleAttempt(target, targetUseHighMem, false)
+		if skipped {
+			continue
 		}
-		if targetUseHighMem {
-			args = append(args, "--high-mem")
-		}
-		r := e.RunColab(ctx, profile, args, "", stepTimeout)
-		if r.ExitCode == 0 {
-			if target.Option == core.AccA100Std {
-				res.UsedStandardRAM = true
-			}
-			res.AllocatedOption = target.Option
-			res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
+		if handleOutcome(target, outcome, allowStdFallback) {
 			return res
-		}
-		outcome := core.ClassifyProvisionFailure(r.ExitCode, r.TimedOut, r.Stdout, r.Stderr, target.Display)
-		handleTimeout := func(toOutcome core.ProvisionOutcome, standardRAM bool) (done bool, shouldContinue bool) {
-			_, activeSessions, checkErr := e.FetchUsageAndSessions(ctx, profile)
-			if checkErr == nil {
-				for _, sess := range activeSessions {
-					if !sess.IsOrphan && sess.Name == profile.SessionName {
-						hw := strings.TrimSpace(sess.Hardware)
-						if hw == "" {
-							hw = target.Display
-						}
-						if standardRAM || target.Option == core.AccA100Std {
-							res.UsedStandardRAM = true
-						}
-						res.AllocatedOption = target.Option
-						res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: hw}
-						return true, false
-					}
-				}
-				if !sawCapacity {
-					lastOutcome = toOutcome
-				}
-				if onProgress != nil {
-					onProgress(fmt.Sprintf("%s 申请超时且确认未开机，自动切换下一张卡…", target.Display))
-				}
-				return false, true
-			}
-			// Do not blindly retry when verification failed to avoid duplicate billing.
-			res.Outcome = toOutcome
-			return true, false
-		}
-		handle412 := func(preOutcome core.ProvisionOutcome) (done bool, shouldContinue bool) {
-			// Official google-colab-cli 0.8.x uses HTTP 412 for BOTH "too many active sessions"
-			// AND "temporary usage/capacity limit for the requested accelerator".
-			// Check active sessions on server: if check fails or 0 active sessions, treat this card as unavailable and try the next card!
-			_, activeSessions, checkErr := e.FetchUsageAndSessions(ctx, profile)
-			if checkErr != nil {
-				sawCapacity = true
-				lastOutcome = core.ProvisionOutcome{
-					Kind:      core.OutcomeCapacity503,
-					Hardware:  target.Display,
-					Code:      "412_CHECK_ERR",
-					Message:   fmt.Sprintf("%s 暂时受限或查询波动，将自动改试下一张卡", target.Display),
-					RawDetail: preOutcome.RawDetail,
-				}
-				if onProgress != nil {
-					onProgress(fmt.Sprintf("%s 暂时受限，自动切换下一张卡…", target.Display))
-				}
-				return false, true
-			}
-			if len(activeSessions) == 0 {
-				sawCapacity = true
-				lastOutcome = core.ProvisionOutcome{
-					Kind:      core.OutcomeCapacity503,
-					Hardware:  target.Display,
-					Code:      "412_CAPACITY",
-					Message:   fmt.Sprintf("%s 暂时受限或满载，将自动改试下一张卡", target.Display),
-					RawDetail: preOutcome.RawDetail,
-				}
-				if onProgress != nil {
-					onProgress(fmt.Sprintf("%s 暂时受限，自动切换下一张卡…", target.Display))
-				}
-				return false, true
-			}
-			preOutcome.Message = fmt.Sprintf("账号里已有 %d 个运行中的机器，达到同时开机上限，请先关掉旧机器", len(activeSessions))
-			res.Outcome = preOutcome
-			return true, false
-		}
-		switch outcome.Kind {
-		case core.OutcomeAllocated:
-			if target.HighMemMode == core.ProbeHighMemDisable {
-				res.UsedStandardRAM = true
-			}
-			res.AllocatedOption = target.Option
-			res.Outcome = outcome
-			return res
-		case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted:
-			res.Outcome = outcome
-			return res
-		case core.OutcomePrecondition412:
-			done, cont := handle412(outcome)
-			if done {
-				return res
-			}
-			if cont {
-				continue
-			}
-		case core.OutcomeCapacity503:
-			if allowStdFallback {
-				waitDur := 2 * time.Second
-				canRetryStd := deadline == nil || time.Until(*deadline)-waitDur >= core.QueueMinProvisionBudget
-				if canRetryStd {
-					if onProgress != nil {
-						onProgress(fmt.Sprintf("%s 高内存暂缺，2 秒后尝试标准内存…", target.Display))
-					}
-					select {
-					case <-time.After(waitDur):
-					case <-ctx.Done():
-						res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
-						return res
-					}
-					stdTimeout := 50 * time.Second
-					if deadline != nil {
-						rem := time.Until(*deadline)
-						if rem < core.QueueMinProvisionBudget {
-							res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "已达排队总时长上限"}
-							return res
-						}
-						if rem < stdTimeout {
-							stdTimeout = time.Duration(math.Floor(rem.Seconds())) * time.Second
-						}
-					}
-					stdArgs := []string{"new", "-s", profile.SessionName}
-					if target.Flag != "" && target.Value != "" {
-						stdArgs = append(stdArgs, target.Flag, target.Value)
-					}
-					stdR := e.RunColab(ctx, profile, stdArgs, "", stdTimeout)
-					if stdR.ExitCode == 0 {
-						res.UsedStandardRAM = true
-						res.AllocatedOption = target.Option
-						res.Outcome = core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
-						return res
-					}
-					stdOutcome := core.ClassifyProvisionFailure(stdR.ExitCode, stdR.TimedOut, stdR.Stdout, stdR.Stderr, target.Display)
-					switch stdOutcome.Kind {
-					case core.OutcomeAllocated:
-						res.UsedStandardRAM = true
-						res.AllocatedOption = target.Option
-						res.Outcome = stdOutcome
-						return res
-					case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted:
-						res.Outcome = stdOutcome
-						return res
-					case core.OutcomePrecondition412:
-						done, cont := handle412(stdOutcome)
-						if done {
-							return res
-						}
-						if cont {
-							continue
-						}
-					case core.OutcomeUnsupportedTier400:
-						if target.Value != "" {
-							res.UnsupportedValues[strings.ToUpper(target.Value)] = true
-						}
-						if !sawCapacity {
-							lastOutcome = stdOutcome
-						}
-						if onProgress != nil {
-							onProgress(fmt.Sprintf("当前账号无 %s 配额，自动跳过…", target.Display))
-						}
-						continue
-					case core.OutcomeTransientError:
-						if stdOutcome.Code == "TIMEOUT" {
-							done, cont := handleTimeout(stdOutcome, true)
-							if done {
-								return res
-							}
-							if cont {
-								continue
-							}
-						}
-						outcome = stdOutcome
-					default:
-						outcome = stdOutcome
-					}
-				}
-			}
-			sawCapacity = true
-			lastOutcome = outcome
-			if onProgress != nil {
-				onProgress(fmt.Sprintf("%s 暂时没货，自动切换下一张卡…", target.Display))
-			}
-		case core.OutcomeUnsupportedTier400:
-			if target.Value != "" {
-				res.UnsupportedValues[strings.ToUpper(target.Value)] = true
-			}
-			if !sawCapacity {
-				lastOutcome = outcome
-			}
-			if onProgress != nil {
-				onProgress(fmt.Sprintf("当前账号无 %s 配额，自动跳过…", target.Display))
-			}
-		case core.OutcomeTransientError:
-			if outcome.Code == "TIMEOUT" {
-				done, cont := handleTimeout(outcome, false)
-				if done {
-					return res
-				}
-				if cont {
-					continue
-				}
-			}
-			if !sawCapacity {
-				lastOutcome = outcome
-			}
 		}
 	}
 	res.Outcome = lastOutcome

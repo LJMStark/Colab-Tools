@@ -110,6 +110,27 @@ func New(backend Backend) *Vault {
 
 func adcKey(accountID string) string    { return "adc-v2-" + accountID }
 func llmAPIKey(accountID string) string { return "llm-apikey-v2-" + accountID }
+func provisionProxyKey() string         { return "provision-proxy-v1" }
+
+func (v *Vault) SaveProvisionProxyURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return v.DeleteProvisionProxyURL()
+	}
+	return v.backend.Set(provisionProxyKey(), []byte(trimmed))
+}
+
+func (v *Vault) LoadProvisionProxyURL() (string, error) {
+	b, err := v.backend.Get(provisionProxyKey())
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+func (v *Vault) DeleteProvisionProxyURL() error {
+	return v.backend.Delete(provisionProxyKey())
+}
 
 func legacyADCKeys(accountID string) []string {
 	keys := []string{"account:" + accountID}
