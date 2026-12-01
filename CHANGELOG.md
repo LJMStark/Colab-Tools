@@ -3,6 +3,13 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.35] - 2026-12-02
+
+### Bug Fixes
+- **修复 Windows 安装后误报“未安装 Ubuntu”与 WSL 冷启动超时误判**：改用 `wsl.exe --list --verbose` 精确识别 `Ubuntu-24.04` 的注册状态与真实 WSL 1/2 运行模式，将冷启动探测预算提升至 35 秒，并将冷启动超时、跨系统文件互通异常与发行版缺失清晰拆分为独立「重新体检」诊断态（同时提示本机已安装的其他 Ubuntu 发行版），不再误导用户重复安装。
+- **修复 WSL 内非默认安装目录的 CLI 路径识别与 OAuth Python 解析**：统一通过目标环境发现机制识别 `~/.local/bin`、`~/.cargo/bin` 及 `uv` / `pipx` 自定义工具目录下的 `colab`、`uv`、`pipx` 等可执行文件，安装脚本显式固定到 `~/.local/bin`，并对 `colab` 路径做并发安全缓存与失效自愈；修复 OAuth 流程遇到 `#!/usr/bin/env` 或 shell wrapper 启动脚本时无法定位 `colab_cli` 对应 Python 解释器的问题。
+- **修复 Windows 8.3 短路径、自定义 `WSLENV` 覆盖及原生工具路径问题**：跨系统桥接前展开 Windows 8.3 短路径为完整长路径，合并保留用户原有 `WSLENV` 与非托管变量大小写；统一 `claude`、`codex`、`opencode` 等 Windows 原生工具在 `.exe/.cmd` 及 `%APPDATA%\npm`、`%LOCALAPPDATA%\Programs` 下的检测与终端启动路径，并防止 `%VAR%` / `!VAR!` 路径展开风险；支持 `CODEX_HOME`、`XDG_CONFIG_HOME`、特殊字符 SQLite 数据库路径以及 Windows 标准「下载」目录导出 CSV。
+
 ## [0.3.34] - 2026-12-01
 
 - 新增 Windows 11 x64 便携版。解压后打开 `Colab Tools.exe`，向导会检查 WSL 2 和 Ubuntu 24.04，并引导安装 Google 官方 Colab CLI。

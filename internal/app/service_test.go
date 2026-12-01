@@ -760,16 +760,55 @@ func TestHistoryLedgerLifecycle_SessionAndAllocationAndHybridCU(t *testing.T) {
 	}
 	t.Setenv("HOME", tmpHome)
 	t.Setenv("USERPROFILE", tmpHome)
+	originalLookup := lookupLocalDownloadsDir
+	lookupLocalDownloadsDir = func() (string, error) { return downloads, nil }
+	t.Cleanup(func() { lookupLocalDownloadsDir = originalLookup })
 	outPath, err := svc.ExportHistoryCSV(core.HistoryFilter{})
 	if err != nil {
 		t.Fatalf("ExportHistoryCSV failed: %v", err)
 	}
-	if !strings.HasPrefix(outPath, downloads) {
+	t.Cleanup(func() { os.Remove(outPath) })
+	if filepath.Dir(outPath) != downloads {
 		t.Fatalf("expected CSV in Downloads, got %q", outPath)
 	}
 	rawCSV, err := os.ReadFile(outPath)
 	if err != nil || !strings.HasPrefix(string(rawCSV), "\uFEFF") {
 		t.Fatalf("expected UTF-8 BOM CSV file, err=%v", err)
+	}
+}
+
+func TestExportHistoryCSVUsesDownloadsAndHomeFallback(t *testing.T) {
+	for _, downloadsExists := range []bool{true, false} {
+		t.Run(fmt.Sprintf("downloads-exists-%v", downloadsExists), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			if downloadsExists {
+				if err := os.Mkdir(filepath.Join(home, "Downloads"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			originalLookup := lookupLocalDownloadsDir
+			lookupLocalDownloadsDir = func() (string, error) { return filepath.Join(home, "Downloads"), nil }
+			t.Cleanup(func() { lookupLocalDownloadsDir = originalLookup })
+			expectedDir := home
+			if downloadsExists {
+				expectedDir = filepath.Join(home, "Downloads")
+			}
+			svc := &Service{History: core.NewMemoryHistoryStore()}
+			path, err := svc.ExportHistoryCSV(core.HistoryFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Remove(path) })
+			if filepath.Dir(path) != expectedDir {
+				t.Fatalf("CSV directory = %q, want %q", filepath.Dir(path), expectedDir)
+			}
+			content, err := os.ReadFile(path)
+			if err != nil || !strings.HasPrefix(string(content), "\uFEFF") {
+				t.Fatalf("CSV must retain UTF-8 BOM: err=%v content=%q", err, content)
+			}
+		})
 	}
 }
 

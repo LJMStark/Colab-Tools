@@ -4,6 +4,7 @@ package runner
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,7 +70,7 @@ func CommandContext(ctx context.Context, name string, args []string, extra map[s
 
 func userToolDirs() []string {
 	home, _ := os.UserHomeDir()
-	dirs := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
+	dirs := []string{filepath.Join(home, ".local", "bin"), filepath.Join(home, ".cargo", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
 	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
 		return append([]string{IntelCLIBinDir()}, dirs...)
 	}
@@ -113,15 +114,6 @@ func BaseEnvironment(extra map[string]string) []string {
 	return out
 }
 
-func (r *OSRunner) LookPath(name string) string {
-	for _, d := range userToolDirs() {
-		cand := filepath.Join(d, name)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
-			return cand
-		}
-	}
-	if p, err := exec.LookPath(name); err == nil {
-		return p
-	}
-	return ""
+func InspectWSLDistro(context.Context) (WSLDistroStatus, error) {
+	return WSLDistroStatus{}, fmt.Errorf("WSL 发行版探测仅支持 Windows")
 }

@@ -32,9 +32,11 @@ func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile,
 
 	colabPath := "colab"
 	if r != nil {
-		if p := r.LookPath("colab"); p != "" {
-			colabPath = p
+		p, err := runner.LookPathContext(context.Background(), r, "colab")
+		if err != nil {
+			return "", false, err
 		}
+		colabPath = p
 	}
 	args := append([]string{colabPath}, auth...)
 	args = append(args, "ssh", "-s", profile.SessionName)
@@ -81,9 +83,11 @@ func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, loca
 	}
 	colabPath := "colab"
 	if r != nil {
-		if p := r.LookPath("colab"); p != "" {
-			colabPath = p
+		p, err := runner.LookPathContext(context.Background(), r, "colab")
+		if err != nil {
+			return nil, nil, err
 		}
+		colabPath = p
 	}
 	keyPath, keyErr := ensureLocalSSHKey()
 	if runtime.GOOS == "windows" && keyErr != nil {

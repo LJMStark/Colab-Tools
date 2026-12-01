@@ -105,7 +105,17 @@ jobs:
         env:
           COLAB_TOOLS_TEST_WSL_INSTALL: '1'
         run: go test -count=1 -v -run '^TestWindowsWSL$' ./internal/colab
+      - name: Enable real NTFS short-path regression coverage
+        shell: pwsh
+        run: |
+          $drive = [System.IO.Path]::GetPathRoot($env:TEMP).TrimEnd('\')
+          fsutil 8dot3name set 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          fsutil 8dot3name set $drive 0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Windows desktop services and workflows
+        env:
+          COLAB_TOOLS_REQUIRE_SHORT_PATH: '1'
         run: |
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -2,8 +2,10 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -16,6 +18,7 @@ import (
 type InstallMethod string
 
 const (
+	MethodWSLRetry         InstallMethod = "wsl_retry"
 	MethodWSLRequired      InstallMethod = "wsl_required"
 	MethodWSLVersion       InstallMethod = "wsl_version"
 	MethodWSLPackages      InstallMethod = "wsl_packages"
@@ -28,6 +31,8 @@ const (
 
 func (m InstallMethod) DisplayTitle() string {
 	switch m {
+	case MethodWSLRetry:
+		return "Ubuntu 暂时无法运行，请点「重新体检」重试；仍失败时先打开 Ubuntu 检查提示"
 	case MethodWSLRequired:
 		return "在管理员 PowerShell 中安装 Ubuntu 24.04，按提示重启并首次打开 Ubuntu 创建用户，然后点「重新体检」"
 	case MethodWSLVersion:
@@ -51,6 +56,8 @@ func (m InstallMethod) DisplayTitle() string {
 
 func (m InstallMethod) ShortButtonTitle() string {
 	switch m {
+	case MethodWSLRetry:
+		return "重新体检"
 	case MethodWSLRequired, MethodWSLVersion, MethodWSLPackages:
 		return "复制 PowerShell 命令"
 	case MethodIntelMac:
@@ -78,6 +85,8 @@ func (m InstallMethod) ManualOnly() bool {
 
 func (m InstallMethod) ManualShellCommand() string {
 	switch m {
+	case MethodWSLRetry:
+		return ""
 	case MethodWSLRequired:
 		return "wsl --install -d Ubuntu-24.04"
 	case MethodWSLVersion:
@@ -104,7 +113,7 @@ func (m InstallMethod) shellCommand(fallback string) string {
 	case MethodHomebrewThenUV:
 		return "brew install uv && uv tool install --upgrade google-colab-cli"
 	case MethodOfficialUVScript:
-		return `curl -LsSf https://astral.sh/uv/install.sh | sh && "$HOME/.local/bin/uv" tool install --upgrade google-colab-cli`
+		return `export UV_INSTALL_DIR="$HOME/.local/bin" UV_TOOL_BIN_DIR="$HOME/.local/bin"; curl -LsSf https://astral.sh/uv/install.sh | sh && "$HOME/.local/bin/uv" tool install --upgrade google-colab-cli`
 	default:
 		return fallback
 	}
@@ -115,6 +124,8 @@ type Report struct {
 	ColabPath         string
 	ColabVersion      string
 	ColabBrokenReason string
+	WSLFailureReason  string
+	DiagnosticDetail  string
 	UVPath            string
 	PipxPath          string
 	BrewPath          string
@@ -124,17 +135,13 @@ type Report struct {
 }
 
 func (r Report) PackageManagerSummary() string {
+	if r.WSLFailureReason != "" {
+		return r.WSLFailureReason
+	}
 	if runtime.GOOS == "windows" {
-		switch r.RecommendedMethod {
-		case MethodWSLRequired:
-			return "尚未找到可运行的 Ubuntu 24.04"
-		case MethodWSLVersion:
-			return "Ubuntu 24.04 正在使用 WSL 1"
-		case MethodWSLPackages:
-			return "Ubuntu 中缺少 SSH 或下载工具"
-		}
 		return "Ubuntu 24.04 已就绪，Colab 工具在 WSL 2 中运行"
 	}
+
 	if r.RecommendedMethod == MethodIntelMac {
 		return "Intel Mac 使用随应用提供的安装程序"
 	}
@@ -193,50 +200,131 @@ func Inspect(ctx context.Context, r *runner.OSRunner) Report {
 	if r == nil {
 		r = runner.NewOSRunner()
 	}
-	if runtime.GOOS == "windows" {
-		rep := Report{CheckedAt: time.Now(), RecommendedMethod: MethodWSLRequired}
-		kernel := r.Run(ctx, "uname", []string{"-r"}, runner.RunOptions{Timeout: 15 * time.Second})
-		if kernel.ExitCode != 0 {
-			return rep
-		}
-		if !strings.Contains(strings.ToLower(kernel.Stdout), "microsoft-standard") && !strings.Contains(strings.ToLower(kernel.Stdout), "wsl2") {
-			rep.RecommendedMethod = MethodWSLVersion
-			return rep
-		}
-		deps := r.RunShell(ctx, "command -v ssh && command -v ssh-keygen && command -v curl && command -v flock", runner.RunOptions{Timeout: 8 * time.Second})
-		if deps.ExitCode != 0 {
-			rep.RecommendedMethod = MethodWSLPackages
-			return rep
-		}
-	}
-	colabPath := r.LookPath("colab")
-	uvPath := r.LookPath("uv")
-	pipxPath := r.LookPath("pipx")
-	brewPath := r.LookPath("brew")
-	py3Path := r.LookPath("python3")
-
-	healthy, version, broken := probeColabHealth(ctx, r, colabPath)
-	method := ChooseInstallMethod(uvPath, pipxPath, brewPath)
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
-		method = MethodIntelMac
-	}
-	return Report{
-		ColabInstalled:    healthy,
-		ColabPath:         colabPath,
-		ColabVersion:      version,
-		ColabBrokenReason: broken,
-		UVPath:            uvPath,
-		PipxPath:          pipxPath,
-		BrewPath:          brewPath,
-		Python3Path:       py3Path,
-		RecommendedMethod: method,
-		CheckedAt:         time.Now(),
-	}
+	return inspect(ctx, r, runtime.GOOS, runtime.GOARCH, runner.InspectWSLDistro)
 }
 
-func probeColabHealth(ctx context.Context, r runner.Runner, colabPath string) (healthy bool, version string, brokenReason string) {
+func inspect(ctx context.Context, r runner.Runner, goos, goarch string, distroStatus func(context.Context) (runner.WSLDistroStatus, error)) Report {
+	rep := Report{CheckedAt: time.Now()}
+	if goos == "windows" {
+		status, err := distroStatus(ctx)
+		if err != nil {
+			rep.RecommendedMethod = MethodWSLRetry
+			rep.WSLFailureReason = "暂时无法检查 Ubuntu 状态，请重新体检"
+			rep.DiagnosticDetail = err.Error()
+			return rep
+		}
+		if !status.Registered {
+			rep.RecommendedMethod = MethodWSLRequired
+			rep.WSLFailureReason = "尚未安装 Ubuntu 24.04"
+			if len(status.OtherUbuntu) > 0 {
+				rep.WSLFailureReason += "；检测到其他发行版如 " + strings.Join(status.OtherUbuntu, "、") + "，本应用固定使用 Ubuntu-24.04"
+			}
+			return rep
+		}
+		if status.Version == 1 {
+			rep.RecommendedMethod = MethodWSLVersion
+			rep.WSLFailureReason = "Ubuntu 24.04 正在使用 WSL 1，请转换为 WSL 2"
+			return rep
+		}
+		if status.Version != 2 {
+			rep.RecommendedMethod = MethodWSLRetry
+			rep.WSLFailureReason = "无法确认 Ubuntu 的运行版本，请重新体检"
+			rep.DiagnosticDetail = fmt.Sprintf("wsl.exe --list --verbose 未返回可识别的 WSL 运行版本（%d）", status.Version)
+			return rep
+		}
+		boot := r.Run(ctx, "/bin/true", nil, runner.RunOptions{Timeout: 35 * time.Second})
+		if boot.ExitCode != 0 {
+			return wslRetryReport(rep, boot)
+		}
+		deps := r.RunShell(ctx, "(command -v ssh && command -v ssh-keygen && command -v curl && command -v flock) || exit 1", runner.RunOptions{Timeout: 8 * time.Second})
+		if deps.ExitCode != 0 {
+			if deps.TimedOut || deps.Canceled || deps.ExitCode != 1 {
+				return wslRetryReport(rep, deps)
+			}
+			rep.RecommendedMethod = MethodWSLPackages
+			rep.WSLFailureReason = "Ubuntu 中缺少 SSH 或下载工具"
+			return rep
+		}
+	}
+	paths := make(map[string]string)
+	for _, name := range []string{"colab", "uv", "pipx", "brew", "python3"} {
+		path, err := runner.LookPathContext(ctx, r, name)
+		if err != nil && !errors.Is(err, exec.ErrNotFound) {
+			rep.ColabBrokenReason = "运行环境检查未完成，请重新体检"
+			rep.DiagnosticDetail = name + " 路径检测失败：" + err.Error()
+			if goos == "windows" {
+				rep.RecommendedMethod = MethodWSLRetry
+				rep.WSLFailureReason = "Ubuntu 命令检查失败，请重新体检"
+			}
+			return rep
+		}
+		paths[name] = path
+	}
+	rep.ColabPath = paths["colab"]
+	rep.UVPath = paths["uv"]
+	rep.PipxPath = paths["pipx"]
+	rep.BrewPath = paths["brew"]
+	rep.Python3Path = paths["python3"]
+	var healthResult runner.Result
+	rep.ColabInstalled, rep.ColabVersion, rep.ColabBrokenReason, healthResult = probeColabHealth(ctx, r, rep.ColabPath)
+	if goos == "windows" && (healthResult.TimedOut || healthResult.Canceled || healthResult.ExitCode == 130) {
+		rep.ColabBrokenReason = ""
+		return wslRetryReport(rep, healthResult)
+	}
+	rep.RecommendedMethod = ChooseInstallMethod(rep.UVPath, rep.PipxPath, rep.BrewPath)
+	if goos == "darwin" && goarch == "amd64" {
+		rep.RecommendedMethod = MethodIntelMac
+	}
+	return rep
+}
+
+func wslRetryReport(rep Report, result runner.Result) Report {
+	rep.RecommendedMethod = MethodWSLRetry
+	rep.WSLFailureReason = "Ubuntu 启动失败，请先打开 Ubuntu 检查提示，再重新体检"
+	if result.TimedOut {
+		rep.WSLFailureReason = "Ubuntu 启动超时，请稍候再点「重新体检」"
+	} else if result.Canceled {
+		rep.WSLFailureReason = "Ubuntu 检查已取消，请重新体检"
+	} else if result.ExitCode == 130 {
+		rep.WSLFailureReason = "Ubuntu 与本机的文件互通异常，请打开 Ubuntu 后重新体检"
+	}
+	detail := strings.Join(strings.Fields(result.Stderr), " ")
+	if len([]rune(detail)) > 500 {
+		detail = string([]rune(detail)[:500]) + "…"
+	}
+	rep.DiagnosticDetail = fmt.Sprintf("退出码 %d", result.ExitCode)
+	if result.TimedOut {
+		rep.DiagnosticDetail += "；执行超时"
+	}
+	if detail != "" {
+		rep.DiagnosticDetail += "；" + detail
+	}
+	return rep
+}
+
+func installShellCommand(ctx context.Context, r runner.Runner, method InstallMethod) (string, error) {
+	name, arguments := "", ""
+	switch method {
+	case MethodUVTool:
+		name, arguments = "uv", " tool install --upgrade google-colab-cli"
+	case MethodPipx:
+		name, arguments = "pipx", " install --force google-colab-cli"
+	default:
+		return method.shellCommand("uv tool install --upgrade google-colab-cli"), nil
+	}
+	path, err := runner.LookPathContext(ctx, r, name)
+	if err != nil {
+		return "", fmt.Errorf("无法定位 %s，请重新体检：%w", name, err)
+	}
+	if path == "" {
+		return "", fmt.Errorf("无法定位 %s，请重新体检", name)
+	}
+	return runner.ShellEscapePOSIX(path) + arguments, nil
+}
+
+func probeColabHealth(ctx context.Context, r runner.Runner, colabPath string) (healthy bool, version string, brokenReason string, result runner.Result) {
 	if colabPath == "" {
-		return false, "", ""
+		return false, "", "", runner.Result{}
 	}
 	primary := r.Run(ctx, colabPath, []string{"version"}, runner.RunOptions{Timeout: 8 * time.Second})
 	primaryOut := primary.Stdout
@@ -245,8 +333,11 @@ func probeColabHealth(ctx context.Context, r runner.Runner, colabPath string) (h
 	}
 	if primary.ExitCode == 0 {
 		if v := ParseVersionString(primaryOut); v != "" {
-			return true, v, ""
+			return true, v, "", primary
 		}
+	}
+	if primary.TimedOut || primary.Canceled || primary.ExitCode == 130 {
+		return false, "", "命令检查未完成，请重新体检", primary
 	}
 	fallback := r.Run(ctx, colabPath, []string{"--version"}, runner.RunOptions{Timeout: 8 * time.Second})
 	fallbackOut := fallback.Stdout
@@ -255,8 +346,11 @@ func probeColabHealth(ctx context.Context, r runner.Runner, colabPath string) (h
 	}
 	if fallback.ExitCode == 0 {
 		if v := ParseVersionString(fallbackOut); v != "" {
-			return true, v, ""
+			return true, v, "", fallback
 		}
+	}
+	if fallback.TimedOut || fallback.Canceled || fallback.ExitCode == 130 {
+		return false, "", "命令检查未完成，请重新体检", fallback
 	}
 	code := primary.ExitCode
 	if code == 0 {
@@ -266,7 +360,7 @@ func probeColabHealth(ctx context.Context, r runner.Runner, colabPath string) (h
 	if primary.TimedOut {
 		detail = "执行超时"
 	}
-	return false, "", fmt.Sprintf("检测到 %s 但无法正常运行 colab version（%s），请一键重装修复", colabPath, detail)
+	return false, "", fmt.Sprintf("检测到 %s 但无法正常运行 colab version（%s），请一键重装修复", colabPath, detail), primary
 }
 
 func InstallColabCLI(
@@ -286,10 +380,13 @@ func InstallColabCLI(
 		}
 	}
 
-	if method.ManualOnly() {
+	if method.ManualOnly() || method == MethodWSLRetry {
 		return InstallResult{Report: Inspect(ctx, r), Message: method.DisplayTitle()}
 	}
-	shellCmd := method.shellCommand("uv tool install --upgrade google-colab-cli")
+	shellCmd, err := installShellCommand(ctx, r, method)
+	if err != nil {
+		return InstallResult{Report: Inspect(ctx, r), Message: err.Error()}
+	}
 
 	if onLine != nil {
 		onLine("$ " + shellCmd)

@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,10 +40,12 @@ func TestInstalledIntelCLI(t *testing.T) {
 }
 
 type mockRunner struct {
-	mu          sync.Mutex
-	onShell     func(cmd string) runner.Result
-	onShellOpts func(cmd string, opts runner.RunOptions) runner.Result
-	commands    []string
+	mu                sync.Mutex
+	onShell           func(cmd string) runner.Result
+	onShellOpts       func(cmd string, opts runner.RunOptions) runner.Result
+	onLookPath        func(name string) string
+	onLookPathContext func(context.Context, string) (string, error)
+	commands          []string
 }
 
 func (m *mockRunner) Run(_ context.Context, name string, args []string, opts runner.RunOptions) runner.Result {
@@ -80,7 +83,293 @@ func (m *mockRunner) RunStreamingShell(_ context.Context, _ string, _ time.Durat
 	return runner.Result{}
 }
 
-func (m *mockRunner) LookPath(_ string) string { return "/usr/local/bin/colab" }
+func (m *mockRunner) LookPath(name string) string {
+	if m.onLookPath != nil {
+		return m.onLookPath(name)
+	}
+	return "/usr/local/bin/colab"
+}
+
+func (m *mockRunner) LookPathContext(ctx context.Context, name string) (string, error) {
+	if m.onLookPathContext != nil {
+		return m.onLookPathContext(ctx, name)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if found := m.LookPath(name); found != "" {
+		return found, nil
+	}
+	return "", exec.ErrNotFound
+}
+
+func TestRunColabCachesPathAndTracksRunner(t *testing.T) {
+	var lookups atomic.Int32
+	newRunner := func(cliPath string) *mockRunner {
+		return &mockRunner{onLookPathContext: func(context.Context, string) (string, error) {
+			lookups.Add(1)
+			return cliPath, nil
+		}}
+	}
+	first := newRunner("/first/colab")
+	e := colab.NewEngine(first, nil)
+	profile := core.AccountProfile{}
+	for range 2 {
+		if res := e.RunColab(t.Context(), profile, []string{"sessions"}, "", time.Second); res.ExitCode != 0 {
+			t.Fatal(res)
+		}
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("two calls performed %d lookups, want 1", lookups.Load())
+	}
+	e.InvalidateColabPathCache()
+	e.RunColab(t.Context(), profile, nil, "", time.Second)
+	if lookups.Load() != 2 {
+		t.Fatal("explicit invalidation did not refresh path")
+	}
+	second := newRunner("/second/colab")
+	e.Runner = second
+	e.RunColab(t.Context(), profile, nil, "", time.Second)
+	if lookups.Load() != 3 || !strings.HasPrefix(second.recordedCommands()[0], "'/second/colab' ") {
+		t.Fatal("runner replacement reused a stale path")
+	}
+}
+
+func TestRunColabRefreshesInvalidPathOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		failure     runner.Result
+		newPath     string
+		wantLookups int32
+		wantRuns    int
+	}{
+		{"missing", runner.Result{ExitCode: 127}, "/new/colab", 2, 2},
+		{"not_executable", runner.Result{ExitCode: 126}, "/new/colab", 2, 2},
+		{"same_path", runner.Result{ExitCode: 127}, "/old/colab", 2, 1},
+		{"timeout", runner.Result{ExitCode: 127, TimedOut: true}, "/new/colab", 1, 1},
+		{"canceled", runner.Result{ExitCode: 126, Canceled: true}, "/new/colab", 1, 1},
+		{"ordinary_failure", runner.Result{ExitCode: 1}, "/new/colab", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lookups atomic.Int32
+			mr := &mockRunner{onLookPathContext: func(context.Context, string) (string, error) {
+				if lookups.Add(1) == 1 {
+					return "/old/colab", nil
+				}
+				return tc.newPath, nil
+			}, onShellOpts: func(cmd string, opts runner.RunOptions) runner.Result {
+				if opts.Stdin != "input" || opts.ExtraEnv["FIXTURE"] != "kept" {
+					t.Fatalf("retry lost stdin/environment: %+v", opts)
+				}
+				if strings.HasPrefix(cmd, "'/new/colab' ") {
+					return runner.Result{Stdout: "retried"}
+				}
+				return tc.failure
+			}}
+			e := colab.NewEngine(mr, nil)
+			res := e.RunColabWithEnv(t.Context(), core.AccountProfile{}, []string{"sessions"}, "input", time.Second, map[string]string{"FIXTURE": "kept"})
+			if lookups.Load() != tc.wantLookups || len(mr.recordedCommands()) != tc.wantRuns {
+				t.Fatalf("lookups=%d commands=%v", lookups.Load(), mr.recordedCommands())
+			}
+			if tc.wantRuns == 2 {
+				if res.ExitCode != 0 || res.Stdout != "retried" {
+					t.Fatalf("retry failed: %+v", res)
+				}
+			} else if res != tc.failure {
+				t.Fatalf("original failure changed: %+v", res)
+			}
+		})
+	}
+}
+
+func TestRunColabDoesNotRetryTwice(t *testing.T) {
+	var lookups atomic.Int32
+	mr := &mockRunner{
+		onLookPathContext: func(context.Context, string) (string, error) {
+			return fmt.Sprintf("/path%d/colab", lookups.Add(1)), nil
+		},
+		onShell: func(string) runner.Result { return runner.Result{ExitCode: 127} },
+	}
+	res := colab.NewEngine(mr, nil).RunColab(t.Context(), core.AccountProfile{}, nil, "", time.Second)
+	if res.ExitCode != 127 || lookups.Load() != 2 || len(mr.recordedCommands()) != 2 {
+		t.Fatalf("retry was not bounded: %+v, lookups=%d", res, lookups.Load())
+	}
+}
+
+func TestRunColabConcurrentPathCache(t *testing.T) {
+	var lookups atomic.Int32
+	mr := &mockRunner{onLookPathContext: func(context.Context, string) (string, error) {
+		lookups.Add(1)
+		return "/cached/colab", nil
+	}}
+	e := colab.NewEngine(mr, nil)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 32 {
+		wg.Go(func() {
+			<-start
+			if res := e.RunColab(t.Context(), core.AccountProfile{}, nil, "", time.Second); res.ExitCode != 0 {
+				t.Errorf("concurrent call failed: %+v", res)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if lookups.Load() != 1 {
+		t.Fatalf("concurrent calls performed %d lookups", lookups.Load())
+	}
+	for range 16 {
+		wg.Go(func() { e.InvalidateColabPathCache() })
+		wg.Go(func() { e.RunColab(t.Context(), core.AccountProfile{}, nil, "", time.Second) })
+	}
+	wg.Wait()
+}
+
+func TestRunColabUsesDiscoveredAbsolutePath(t *testing.T) {
+	mr := &mockRunner{onLookPath: func(string) string { return "/custom tool bin/colab" }}
+	profile := core.NewDefaultAccountProfile("Test", "test@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	res := colab.NewEngine(mr, nil).RunColab(t.Context(), profile, []string{"sessions"}, "", time.Second)
+	commands := mr.recordedCommands()
+	if res.ExitCode != 0 || len(commands) != 1 || !strings.HasPrefix(commands[0], "'/custom tool bin/colab' ") {
+		t.Fatalf("absolute CLI path was not executed: result=%+v commands=%v", res, commands)
+	}
+}
+
+func TestRunColabPropagatesDiscoveryFailure(t *testing.T) {
+	mr := &mockRunner{onLookPath: func(string) string { return "" }}
+	profile := core.NewDefaultAccountProfile("Test", "test@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	res := colab.NewEngine(mr, nil).RunColab(t.Context(), profile, []string{"sessions"}, "", time.Second)
+	if res.ExitCode == 0 || res.Stderr == "" || len(mr.recordedCommands()) != 0 {
+		t.Fatalf("missing CLI should fail before execution: %+v", res)
+	}
+}
+
+func TestResolveColabPythonPath(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		launcher string
+		python   string
+		valid    bool
+	}{
+		{"absolute_shebang", "#!/venv/bin/python3\n", "/venv/bin/python3", true},
+		{"env_python3", "#!/usr/bin/env python3\n", "/usr/bin/python3", true},
+		{"env_split_string", "#!/usr/bin/env -S python3 -I\n", "/usr/bin/python3", true},
+		{"env_quoted_split_string", "#!/usr/bin/env -S 'python3 -I'\n", "/usr/bin/python3", true},
+		{"shell_sibling", "#!/bin/sh\n'''exec' \"/venv/bin/python\" \"$0\" \"$@\"\n", "/venv/bin/python", true},
+		{"shell_wrapper_spaces", "#!/bin/sh\n'''exec' \"/other venv/bin/python3\" \"$0\" \"$@\"\n", "/other venv/bin/python3", true},
+		{"module_missing", "#!/venv/bin/python3\n", "/venv/bin/python3", false},
+		{"no_shebang", "print('colab')\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verified := false
+			mr := &mockRunner{
+				onLookPath: func(name string) string {
+					if name == "colab" {
+						return "/custom/bin/colab"
+					}
+					if name == "python3" {
+						return "/usr/bin/python3"
+					}
+					return ""
+				},
+				onShell: func(cmd string) runner.Result {
+					if strings.Contains(cmd, "head -n 20") {
+						if !strings.Contains(cmd, "'/custom/bin/colab'") {
+							t.Fatal("launcher must use discovered absolute path")
+						}
+						return runner.Result{Stdout: "/venv/bin/colab\n" + tc.launcher}
+					}
+					if cmd == tc.python+" -c import colab_cli" {
+						verified = true
+						if tc.valid {
+							return runner.Result{}
+						}
+					}
+					return runner.Result{ExitCode: 1, Stderr: "No module named colab_cli"}
+				},
+			}
+			got := colab.NewEngine(mr, nil).ResolveColabPythonPath(t.Context())
+			want := ""
+			if tc.valid {
+				want = tc.python
+			}
+			if got != want {
+				t.Fatalf("Python path = %q, want %q", got, want)
+			}
+			if tc.python != "" && !verified {
+				t.Fatal("candidate must be checked with import colab_cli")
+			}
+		})
+	}
+}
+
+func TestResolveColabPythonPathFollowsRelativeSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable fixture; Windows OAuth is exercised by TestWindowsWSL")
+	}
+	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	venv := filepath.Join(dir, "real environment", "bin")
+	bin := filepath.Join(dir, "links")
+	for _, d := range []string{venv, bin} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	python := filepath.Join(venv, "python")
+	if err := os.WriteFile(python, []byte("#!/bin/sh\n[ \"$1\" = -c ] && [ \"$2\" = 'import colab_cli' ]\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	launcher := filepath.Join(venv, "colab")
+	if err := os.WriteFile(launcher, []byte("#!/bin/sh\n'''exec' \""+python+"\" \"$0\" \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../real environment/bin/colab", filepath.Join(bin, "colab")); err != nil {
+		t.Fatal(err)
+	}
+	r := &pythonFixtureRunner{OSRunner: runner.NewOSRunner(), colabPath: filepath.Join(bin, "colab")}
+	if got := colab.NewEngine(r, nil).ResolveColabPythonPath(t.Context()); got != python {
+		t.Fatalf("resolved interpreter = %q, want %q", got, python)
+	}
+}
+
+func TestResolveColabPythonPathPrefersExplicitWrapperInterpreter(t *testing.T) {
+	mr := &mockRunner{onShell: func(cmd string) runner.Result {
+		if strings.Contains(cmd, "head -n 20") {
+			return runner.Result{Stdout: "/venv/bin/colab\n#!/bin/sh\nexec \"/explicit python/bin/python\" \"$0\" \"$@\"\n"}
+		}
+		// Both the sibling and explicit interpreter can import colab_cli.
+		if cmd == "/venv/bin/python -c import colab_cli" || cmd == "/explicit python/bin/python -c import colab_cli" {
+			return runner.Result{}
+		}
+		return runner.Result{ExitCode: 1}
+	}}
+	if got := colab.NewEngine(mr, nil).ResolveColabPythonPath(t.Context()); got != "/explicit python/bin/python" {
+		t.Fatalf("selected %q instead of wrapper interpreter", got)
+	}
+}
+
+type pythonFixtureRunner struct {
+	*runner.OSRunner
+	colabPath string
+}
+
+func (r *pythonFixtureRunner) LookPath(name string) string {
+	if name == "colab" {
+		return r.colabPath
+	}
+	return r.OSRunner.LookPath(name)
+}
+
+func (r *pythonFixtureRunner) LookPathContext(ctx context.Context, name string) (string, error) {
+	if name == "colab" {
+		return r.colabPath, nil
+	}
+	return r.OSRunner.LookPathContext(ctx, name)
+}
 
 func (m *mockRunner) recordedCommands() []string {
 	m.mu.Lock()

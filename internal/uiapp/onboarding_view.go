@@ -110,7 +110,9 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 		cliDetail := "未检测到 colab 命令，可点击下方按钮自动为你安装"
-		if env.RecommendedMethod.ManualOnly() {
+		if env.RecommendedMethod == doctor.MethodWSLRetry {
+			cliDetail = "Ubuntu 恢复正常后，重新体检即可继续检查 Google Colab 工具"
+		} else if env.RecommendedMethod.ManualOnly() {
 			cliDetail = "完成下方 Ubuntu 设置后即可安装 Google Colab 工具"
 		} else if vs.CLIInstalled {
 			ver := ""
@@ -128,7 +130,7 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 			title := "包管理环境（uv / pipx / Homebrew）"
 			if runtime.GOOS == "windows" {
 				title = "WSL 2 · Ubuntu 24.04"
-				pkgOK = !env.RecommendedMethod.ManualOnly() && !env.CheckedAt.IsZero()
+				pkgOK = !env.RecommendedMethod.ManualOnly() && env.RecommendedMethod != doctor.MethodWSLRetry && !env.CheckedAt.IsZero()
 			}
 			m.doctorRow(c, pal, title, pkgOK, env.PackageManagerSummary())
 		}
@@ -144,13 +146,21 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 			ui.Column(c).FillWidth().Gap(12).Children(func() {
 				ui.Text(c, env.RecommendedMethod.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 
-				ui.Column(c).FillWidth().Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
-					ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
-				})
-
-				if runtime.GOOS == "windows" && !env.RecommendedMethod.ManualOnly() {
-					ui.Text(c, "手动安装时，请在 Ubuntu 24.04 终端中执行上面的命令。").FontSize(12).TextColor(pal.TextMuted)
+				if env.RecommendedMethod != doctor.MethodWSLRetry {
+					ui.Column(c).FillWidth().Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
+						ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
+					})
+					if runtime.GOOS == "windows" && !env.RecommendedMethod.ManualOnly() {
+						ui.Text(c, "手动安装时，请在 Ubuntu 24.04 终端中执行上面的命令。").FontSize(12).TextColor(pal.TextMuted)
+					}
 				}
+				if env.DiagnosticDetail != "" {
+					ui.Column(c).FillWidth().Gap(4).Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
+						ui.Text(c, "诊断详情").FontSize(12.5).FontWeight(600).TextColor(pal.TextMuted)
+						ui.Text(c, env.DiagnosticDetail).FontSize(12).TextColor(pal.TextMuted)
+					})
+				}
+
 				if env.RecommendedMethod.RequiresRemoteScriptConsent() {
 					ui.Checkbox(c, &m.AgreedRemoteScript, "我知晓并将从 Astral 官方地址（astral.sh/uv/install.sh）安装 uv 及 google-colab-cli")
 				}
@@ -166,6 +176,10 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 						ui.Text(c, status).FontSize(13).FontWeight(500).TextColor(pal.Amber)
 						SmallActionButton(c, pal, cancelLabel, &pal.Coral, vs.IsCancellingCLIInstall, func() {
 							m.Svc.CancelCLIInstall()
+						})
+					} else if env.RecommendedMethod == doctor.MethodWSLRetry {
+						PillButton(c, pal, "重新体检", true, vs.IsCheckingEnv, func() {
+							go m.Svc.RefreshEnvironmentCheck()
 						})
 					} else if env.RecommendedMethod.ManualOnly() {
 						PillButton(c, pal, env.RecommendedMethod.ShortButtonTitle(), true, false, func() { m.Svc.CopyToClipboard(env.RecommendedMethod.ManualShellCommand(), "WSL 安装命令") })

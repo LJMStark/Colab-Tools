@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -98,6 +100,47 @@ type OAuthSessionTicket struct {
 type Engine struct {
 	Runner runner.Runner
 	Vault  *vault.Vault
+
+	colabPathMu     sync.RWMutex
+	colabPath       string
+	colabPathRunner runner.Runner
+}
+
+func (e *Engine) InvalidateColabPathCache() {
+	e.colabPathMu.Lock()
+	defer e.colabPathMu.Unlock()
+	e.colabPath = ""
+	e.colabPathRunner = nil
+}
+
+func (e *Engine) cachedColabPath(ctx context.Context, r runner.Runner) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Runner implementations normally use pointers. Non-comparable value
+	// implementations remain usable, but cannot safely share cached paths.
+	cacheable := reflect.ValueOf(r).Comparable()
+	e.colabPathMu.RLock()
+	if cacheable && e.colabPathRunner == r && e.colabPath != "" {
+		cached := e.colabPath
+		e.colabPathMu.RUnlock()
+		return cached, nil
+	}
+	e.colabPathMu.RUnlock()
+	e.colabPathMu.Lock()
+	defer e.colabPathMu.Unlock()
+	if cacheable && e.colabPathRunner == r && e.colabPath != "" {
+		return e.colabPath, nil
+	}
+	found, err := runner.LookPathContext(ctx, r, "colab")
+	if err != nil {
+		return "", err
+	}
+	if !path.IsAbs(found) || strings.ContainsAny(found, "\r\n") {
+		return "", errors.New("工具定位未返回单个绝对路径")
+	}
+	e.colabPath, e.colabPathRunner = found, r
+	return found, nil
 }
 
 func NewEngine(r runner.Runner, v *vault.Vault) *Engine {
@@ -143,15 +186,40 @@ func (e *Engine) RunColabWithEnv(ctx context.Context, profile core.AccountProfil
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
 	cliArgs := append(prefix, subArgs...)
+	r := e.Runner
+	colabPath, err := e.cachedColabPath(ctx, r)
+	if err != nil {
+		return runner.Result{ExitCode: -1, Stderr: fmt.Sprintf("定位官方 Colab 工具失败：%v", err), TimedOut: errors.Is(err, context.DeadlineExceeded), Canceled: errors.Is(err, context.Canceled)}
+	}
 
 	execWithEnv := func(env map[string]string) runner.Result {
 		opts := runner.RunOptions{Stdin: stdin, ExtraEnv: env, Timeout: timeout}
-		allArgs := append([]string{"colab"}, cliArgs...)
-		escaped := make([]string, len(allArgs))
-		for i, a := range allArgs {
-			escaped[i] = runner.ShellEscapePOSIX(a)
+		run := func(cliPath string) runner.Result {
+			allArgs := append([]string{cliPath}, cliArgs...)
+			escaped := make([]string, len(allArgs))
+			for i, a := range allArgs {
+				escaped[i] = runner.ShellEscapePOSIX(a)
+			}
+			return r.RunShell(ctx, strings.Join(escaped, " "), opts)
 		}
-		return e.Runner.RunShell(ctx, strings.Join(escaped, " "), opts)
+		res := run(colabPath)
+		if (res.ExitCode != 127 && res.ExitCode != 126) || res.TimedOut || res.Canceled || ctx.Err() != nil {
+			return res
+		}
+		e.colabPathMu.Lock()
+		if reflect.ValueOf(r).Comparable() && e.colabPathRunner == r && e.colabPath == colabPath {
+			e.colabPath = ""
+			e.colabPathRunner = nil
+		}
+		e.colabPathMu.Unlock()
+		newPath, err := e.cachedColabPath(ctx, r)
+		if err != nil {
+			return runner.Result{ExitCode: -1, Stderr: fmt.Sprintf("重新定位官方 Colab 工具失败：%v", err), TimedOut: errors.Is(err, context.DeadlineExceeded), Canceled: errors.Is(err, context.Canceled)}
+		}
+		if newPath != colabPath {
+			return run(newPath)
+		}
+		return res
 	}
 
 	mergeEnv := func(adcPath string) map[string]string {
@@ -1666,11 +1734,9 @@ func (e *Engine) runInteractiveDriveMount(
 	}
 	cliArgs := append(prefix, "drivemount", "-s", profile.SessionName, "/content/drive")
 
-	colabExe := "colab"
-	if e.Runner != nil {
-		if p := e.Runner.LookPath("colab"); p != "" {
-			colabExe = p
-		}
+	colabExe, err := runner.LookPathContext(ctx, e.Runner, "colab")
+	if err != nil {
+		return false, "定位官方 Colab 工具失败，先直接云端运行（成片请记得保存）"
 	}
 
 	mountCtx, cancel := context.WithCancel(ctx)
@@ -2168,20 +2234,76 @@ func (e *Engine) ResolveColabURL(ctx context.Context, profile core.AccountProfil
 }
 
 func (e *Engine) ResolveColabPythonPath(ctx context.Context) string {
-	// pip can use a shell launcher for long paths or home directories with spaces.
-	// The managed Intel CLI and its Python interpreter share one environment.
-	if cli := e.Runner.LookPath("colab"); cli == filepath.Join(runner.IntelCLIBinDir(), "colab") {
-		if realCLI, err := filepath.EvalSymlinks(cli); err == nil {
-			return filepath.Join(filepath.Dir(realCLI), "python")
-		}
-	}
-	r := e.Runner.RunShell(ctx, `head -n 1 "$(command -v colab)" | sed 's/^#!//'`, runner.RunOptions{Timeout: 6 * time.Second})
-	p := strings.TrimSpace(r.Stdout)
-	if r.ExitCode != 0 || p == "" {
+	cli, err := runner.LookPathContext(ctx, e.Runner, "colab")
+	if err != nil || !path.IsAbs(cli) {
 		return ""
 	}
-	return p
+	// Resolve the launcher inside the CLI's own OS (Ubuntu on Windows). A pip
+	// shell launcher is used when its interpreter path contains spaces.
+	script := `cli=` + runner.ShellEscapePOSIX(cli) + `
+count=0
+while [ -L "$cli" ]; do
+    count=$((count + 1))
+    [ "$count" -le 40 ] || exit 1
+    target=$(readlink "$cli") || exit 1
+    case "$target" in /*) cli=$target ;; *) cli=$(dirname "$cli")/$target ;; esac
+done
+dir=$(CDPATH= cd -P "$(dirname "$cli")" && pwd) || exit 1
+cli=$dir/$(basename "$cli")
+printf '%s\n' "$cli"
+head -n 20 "$cli"`
+	res := e.Runner.RunShell(ctx, script, runner.RunOptions{Timeout: 15 * time.Second})
+	lines := strings.SplitN(runner.StripCR(res.Stdout), "\n", 3)
+	if res.ExitCode != 0 || res.TimedOut || res.Canceled || len(lines) < 2 || !path.IsAbs(lines[0]) || !strings.HasPrefix(lines[1], "#!") {
+		return ""
+	}
+	words := strings.Fields(strings.TrimPrefix(lines[1], "#!"))
+	if len(words) == 0 {
+		return ""
+	}
+	var candidates []string
+	switch path.Base(words[0]) {
+	case "env":
+		// env -S permits arguments and quotes in the shebang. Extract only the
+		// Python executable; flags must never become part of its program name.
+		if match := envPythonPattern.FindStringSubmatch(strings.TrimPrefix(lines[1], "#!")); len(match) == 2 {
+			if candidate, err := runner.LookPathContext(ctx, e.Runner, match[1]); err == nil {
+				candidates = append(candidates, candidate)
+			}
+		}
+	case "sh", "bash":
+		binDir := path.Dir(lines[0])
+		if len(lines) == 3 {
+			for _, match := range wrapperPythonPattern.FindAllStringSubmatch(lines[2], -1) {
+				for _, candidate := range match[1:] {
+					if candidate != "" {
+						candidates = append(candidates, candidate)
+					}
+				}
+			}
+		}
+		candidates = append(candidates, path.Join(binDir, "python"), path.Join(binDir, "python3"))
+	default:
+		if path.IsAbs(words[0]) {
+			candidates = append(candidates, words[0])
+		}
+	}
+	seen := make(map[string]bool)
+	for _, candidate := range candidates {
+		if !path.IsAbs(candidate) || seen[candidate] {
+			continue
+		}
+		seen[candidate] = true
+		check := e.Runner.Run(ctx, candidate, []string{"-c", "import colab_cli"}, runner.RunOptions{Timeout: 15 * time.Second})
+		if check.ExitCode == 0 && !check.TimedOut && !check.Canceled {
+			return candidate
+		}
+	}
+	return ""
 }
+
+var envPythonPattern = regexp.MustCompile(`(?:^|[\s'"])([^\s'"]*python(?:[0-9.]*))(?:$|[\s'"])`)
+var wrapperPythonPattern = regexp.MustCompile(`\bexec['"]?\s+(?:"(/[^"\n]+)"|'(/[^'\n]+)'|(/[^\s'"\n]+))`)
 
 func (e *Engine) BeginOfficialOAuthFlow(ctx context.Context) (*OAuthSessionTicket, error) {
 	pyPath := e.ResolveColabPythonPath(ctx)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -87,10 +88,16 @@ func DefaultCCSwitchBackupDir() string {
 }
 
 func DefaultOpenCodeConfigPath() string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "opencode", "opencode.json")
+	}
 	return filepath.Join(userHome(), ".config", "opencode", "opencode.json")
 }
 
 func DefaultCodexConfigPath() string {
+	if codexHome := os.Getenv("CODEX_HOME"); codexHome != "" {
+		return filepath.Join(codexHome, "config.toml")
+	}
 	return filepath.Join(userHome(), ".codex", "config.toml")
 }
 
@@ -98,19 +105,49 @@ func DefaultBackupDir() string {
 	return filepath.Join(core.ConfigDir(), "backups")
 }
 
-func DetectInstalledTools() DetectionSnapshot {
-	home := userHome()
-	hasBin := func(name string) bool {
-		if _, err := exec.LookPath(name); err == nil {
-			return true
+// ResolveNativeToolPath finds host tools without relying on a GUI application's PATH.
+func ResolveNativeToolPath(name string) string {
+	if path, err := exec.LookPath(name); err == nil {
+		if absolute, err := filepath.Abs(path); err == nil {
+			return absolute
 		}
-		for _, d := range []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"} {
-			if st, err := os.Stat(filepath.Join(d, name)); err == nil && !st.IsDir() {
-				return true
+	}
+	home := userHome()
+	dirs := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}
+	extensions := []string{""}
+	if runtime.GOOS == "windows" {
+		dirs = []string{filepath.Join(home, ".local", "bin")}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			dirs = append(dirs, filepath.Join(appData, "npm"))
+		}
+		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+			dirs = append(dirs, filepath.Join(localAppData, "Programs", "claude"), filepath.Join(localAppData, "Programs", name))
+		}
+		if filepath.Ext(name) == "" {
+			extensions = strings.Split(os.Getenv("PATHEXT"), ";")
+			extensions = append(extensions, ".exe", ".cmd", ".bat")
+		}
+	}
+	for _, dir := range dirs {
+		for _, extension := range extensions {
+			if runtime.GOOS == "windows" && !strings.HasPrefix(extension, ".") && extension != "" {
+				continue
+			}
+			candidate := filepath.Join(dir, name+extension)
+			info, err := os.Stat(candidate)
+			if err != nil || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0) {
+				continue
+			}
+			if absolute, err := filepath.Abs(candidate); err == nil {
+				return absolute
 			}
 		}
-		return false
 	}
+	return ""
+}
+
+func DetectInstalledTools() DetectionSnapshot {
+	home := userHome()
 	exists := func(p string) bool {
 		_, err := os.Stat(p)
 		return err == nil
@@ -118,9 +155,9 @@ func DetectInstalledTools() DetectionSnapshot {
 
 	return DetectionSnapshot{
 		CCSwitchInstalled:   exists(DefaultCCSwitchDBPath()),
-		OpenCodeInstalled:   exists(DefaultOpenCodeConfigPath()) || exists(filepath.Join(home, ".config", "opencode")) || hasBin("opencode"),
-		CodexInstalled:      exists(DefaultCodexConfigPath()) || exists(filepath.Join(home, ".codex")) || hasBin("codex"),
-		ClaudeCodeInstalled: hasBin("claude") || exists(filepath.Join(home, ".claude")),
+		OpenCodeInstalled:   exists(DefaultOpenCodeConfigPath()) || exists(filepath.Dir(DefaultOpenCodeConfigPath())) || ResolveNativeToolPath("opencode") != "",
+		CodexInstalled:      exists(DefaultCodexConfigPath()) || exists(filepath.Dir(DefaultCodexConfigPath())) || ResolveNativeToolPath("codex") != "",
+		ClaudeCodeInstalled: ResolveNativeToolPath("claude") != "" || exists(filepath.Join(home, ".claude")),
 	}
 }
 
@@ -392,14 +429,11 @@ func SyncCCSwitch(
 		return "", err
 	}
 
-	// Open pure-Go modernc.org/sqlite with busy_timeout
-	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)", filepath.ToSlash(dbPath))
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openCCSwitchDB(dbPath)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrIO, err)
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
 
 	// Verify expected CC Switch providers schema before writing so upstream schema changes never corrupt user data.
 	if err := verifyCCSwitchSchema(db); err != nil {
@@ -519,6 +553,30 @@ func SyncCCSwitch(
 	}
 	committed = true
 	return "已新增 CC Switch 待机渠道（官方订阅保持激活）", nil
+}
+
+func openCCSwitchDB(path string) (*sql.DB, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	uriPath := filepath.ToSlash(absolute)
+	if runtime.GOOS == "windows" && !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	uri := url.URL{Scheme: "file", Path: uriPath}
+	query := url.Values{"mode": {"rw"}, "_pragma": {"busy_timeout(5000)"}}
+	uri.RawQuery = query.Encode()
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 func verifyCCSwitchSchema(db *sql.DB) error {

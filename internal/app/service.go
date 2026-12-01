@@ -24,7 +24,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.34"
+const AppVersion = "0.3.35"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -814,13 +814,15 @@ func (s *Service) HistorySnapshot(filter core.HistoryFilter) ([]core.HistoryReco
 	return s.History.Query(filter, time.Now())
 }
 
+var lookupLocalDownloadsDir = localDownloadsDir
+
 func (s *Service) ExportHistoryCSV(filter core.HistoryFilter) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return "", fmt.Errorf("无法定位用户主目录")
 	}
-	targetDir := filepath.Join(home, "Downloads")
-	if info, statErr := os.Stat(targetDir); statErr != nil || !info.IsDir() {
+	targetDir, downloadErr := lookupLocalDownloadsDir()
+	if info, statErr := os.Stat(targetDir); downloadErr != nil || statErr != nil || !info.IsDir() {
 		targetDir = home
 	}
 	store := s.History

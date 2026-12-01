@@ -11,6 +11,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/LJMStark/Colab-Tools/internal/integrations"
 	"github.com/LJMStark/Colab-Tools/internal/runner"
 	"github.com/LJMStark/Colab-Tools/internal/vault"
 	"golang.org/x/sys/windows"
@@ -19,11 +20,15 @@ import (
 // An independent console needs the input and output handles Windows creates for
 // it. os/exec assigns NUL to unspecified streams when the parent is a GUI app.
 func startConsoleProcess(exe string, args, env []string) (windows.Handle, error) {
+	return startConsoleProcessLine(exe, windows.ComposeCommandLine(append([]string{exe}, args...)), env)
+}
+
+func startConsoleProcessLine(exe, commandLine string, env []string) (windows.Handle, error) {
 	app, err := windows.UTF16PtrFromString(exe)
 	if err != nil {
 		return 0, err
 	}
-	line, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(append([]string{exe}, args...)))
+	line, err := windows.UTF16PtrFromString(commandLine)
 	if err != nil {
 		return 0, err
 	}
@@ -78,17 +83,45 @@ func openClaudeTerminal(baseURL, model, key, envKey string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := exec.LookPath("claude"); err != nil {
+	claude := integrations.ResolveNativeToolPath("claude")
+	if claude == "" {
+		return exec.ErrNotFound
+	}
+	claudeEnv, err := claudeConsoleEnvironment(os.Environ(), claude)
+	if err != nil {
 		return err
 	}
 	exe := filepath.Join(system, "cmd.exe")
 	cmd := exec.Command(exe)
-	cmd.Env = append(os.Environ(), "ANTHROPIC_BASE_URL="+baseURL, "ANTHROPIC_MODEL="+model, "ANTHROPIC_AUTH_TOKEN="+key, envKey+"="+key)
-	process, err := startConsoleProcess(exe, []string{"/d", "/k", "claude"}, cmd.Environ())
+	cmd.Env = append(claudeEnv, "ANTHROPIC_BASE_URL="+baseURL, "ANTHROPIC_MODEL="+model, "ANTHROPIC_AUTH_TOKEN="+key, envKey+"="+key)
+	process, err := startConsoleProcessLine(exe, claudeConsoleCommandLine(exe), cmd.Environ())
 	if err != nil {
 		return err
 	}
 	return windows.CloseHandle(process)
+}
+
+func claudeConsoleEnvironment(env []string, claudePath string) ([]string, error) {
+	if strings.ContainsAny(claudePath, "\"\r\n") {
+		return nil, errors.New("Claude 程序路径包含无效字符，请重新安装 Claude 后再试")
+	}
+	filtered := make([]string, 0, len(env)+1)
+	for _, item := range env {
+		key, _, _ := strings.Cut(item, "=")
+		if !strings.EqualFold(key, "COLAB_TOOLS_CLAUDE_EXE") {
+			filtered = append(filtered, item)
+		}
+	}
+	return append(filtered, "COLAB_TOOLS_CLAUDE_EXE="+claudePath), nil
+}
+
+func claudeConsoleCommandLine(cmdExe string) string {
+	// cmd /s strips the outer pair; the inner pair keeps spaces intact for both
+	// executables and npm's .cmd/.bat launchers. ComposeCommandLine would add
+	// backslashes to these quotes, which cmd does not interpret as escaping.
+	// Expanding the dedicated variable once keeps literal %VAR% in the path;
+	// /v:off also preserves !VAR! even when delayed expansion is enabled globally.
+	return windows.EscapeArg(cmdExe) + ` /d /v:off /s /k ""%COLAB_TOOLS_CLAUDE_EXE%""`
 }
 
 func ensureLocalSSHKey() (string, error) {
