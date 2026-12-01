@@ -87,10 +87,10 @@
 
 点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
 
-| 「关于本机」显示的内容 | v0.3.32 安装包 |
+| 「关于本机」显示的内容 | v0.3.33 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.32/Colab-Tools-v0.3.32-macOS-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-x86_64.zip) |
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点左上角 **云端电源发光圆钮（点击开机）** 就行。

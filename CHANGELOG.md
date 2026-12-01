@@ -3,6 +3,12 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.33] - 2026-12-01
+
+### Bug Fixes
+- **修复 H3 Flash 轻量 GGUF 缺少 `ComfyUI-GGUF` 依赖导致无法识别模型的问题**：在 `flash_gguf`（L4 24GB / T4 16GB 轻量模式）与 `custom` 自定义 H3 部署流程中自动安装 `city96/ComfyUI-GGUF` 节点；当自定义模式检测到 `.gguf` 权重而缺少依赖节点时明确报错中止而非误报就绪；按当前变体与大小写不敏感匹配处理 `BUILTIN_NODES` 与节点快照恢复，避免误删手装节点或重复克隆。
+- **修复 H3 GGUF 起步工作流模板路径、双字段同步与子目录路径保留**：同步兼容上游 `ComfyUI-HyperFlow-Flash` 改名后的 `example_workflows/hyperflow_i2v.json`（保留旧路径优先且不回退至 INT8 模板），同步重写 `widgets_values` 与 `widgets_values_named` 中的量化权重名，并在仅用 Drive 模式下保留 `diffusion_models/` 下的相对子目录路径。
+
 ## [0.3.32] - 2026-12-01
 
 ### GPU Queue & Allocation Engine

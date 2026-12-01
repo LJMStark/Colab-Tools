@@ -208,12 +208,19 @@ if [ "$COMFY_RECIPE" = "h3" ]; then
       git clone --depth 1 https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" \
         || fail_deploy "安装必需节点 comfyui_hyperflow_int8_nodes 失败"
     fi
+    if [ "$H3_VARIANT" = "flash_gguf" ] && [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
+      git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" \
+        || fail_deploy "安装必需节点 ComfyUI-GGUF 失败"
+    fi
   elif [ "$H3_VARIANT" = "custom" ]; then
     if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" ]; then
       git clone --depth 1 https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" || true
     fi
     if [ ! -d "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" ]; then
       git clone --depth 1 https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" || true
+    fi
+    if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
+      git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" || true
     fi
   fi
 fi
@@ -267,6 +274,8 @@ except Exception as exc:
     print(f"[snapshot] skip unreadable snapshot: {exc}")
     raise SystemExit(0)
 
+existing_node_dirs = {p.name.lower() for p in nodes_root.iterdir() if p.is_dir()} if nodes_root.is_dir() else set()
+
 for item in doc.get("cnr_nodes", []):
     if not isinstance(item, dict):
         continue
@@ -276,7 +285,7 @@ for item in doc.get("cnr_nodes", []):
         continue
     if not pkg_id or not re.match(r"^[A-Za-z0-9._@-]+$", pkg_id):
         continue
-    if (d and (nodes_root / d).exists()) or (nodes_root / pkg_id).exists():
+    if (d and ((nodes_root / d).exists() or d.lower() in existing_node_dirs)) or (nodes_root / pkg_id).exists() or pkg_id.lower() in existing_node_dirs:
         continue
     if cm_cmd:
         print(f"[snapshot] installing registry node {pkg_id}")
@@ -284,6 +293,9 @@ for item in doc.get("cnr_nodes", []):
     elif shutil.which("comfy"):
         print(f"[snapshot] installing registry node via comfy-cli {pkg_id}")
         subprocess.run(["comfy", "--workspace", str(comfy_dir), "node", "registry-install", pkg_id], env=env, check=False)
+    if d:
+        existing_node_dirs.add(d.lower())
+    existing_node_dirs.add(pkg_id.lower())
 
 for item in doc.get("nodes", []):
     if not isinstance(item, dict):
@@ -295,13 +307,14 @@ for item in doc.get("nodes", []):
     if not u.startswith("https://") or any(ch.isspace() for ch in u):
         continue
     target = nodes_root / d
-    if target.exists():
+    if target.exists() or d.lower() in existing_node_dirs:
         continue
     print(f"[snapshot] cloning {d} from {u}")
     r = subprocess.run(["git", "clone", "--depth", "1", u, str(target)], check=False)
     if r.returncode != 0:
         print(f"[snapshot] warn: failed to clone {d}, skipping")
         continue
+    existing_node_dirs.add(d.lower())
     req = target / "requirements.txt"
     if req.is_file():
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", str(req)], check=False)
@@ -514,11 +527,11 @@ PY
           fail_deploy "Drive 缺少 diffusion_models 目录：${DRIVE_MODELS_DIR}/diffusion_models"
         fi
         rsync -ahW "$DRIVE_MODELS_DIR/diffusion_models/" "$COMFY_DIR/models/diffusion_models/"
-        found_weights="$(find "$COMFY_DIR/models/diffusion_models" -maxdepth 2 -type f \( -name '*.safetensors' -o -name '*.gguf' \) | head -n 1 || true)"
+        found_weights="$(find "$COMFY_DIR/models/diffusion_models" -maxdepth 2 -type f \( -name '*.safetensors' -o -name '*.gguf' \) | sort | head -n 1 || true)"
         if [ -z "$found_weights" ]; then
           fail_deploy "Drive 的 diffusion_models 目录为空，未找到任何 .safetensors 或 .gguf 模型"
         fi
-        ACTUAL_FL2VA_MODEL="$(basename "$found_weights")"
+        ACTUAL_FL2VA_MODEL="${found_weights#"$COMFY_DIR/models/diffusion_models/"}"
       elif [ -n "$H3_CUSTOM_HF_REPO" ] && [ -n "$H3_CUSTOM_HF_FILES" ]; then
         IFS=',' read -ra FILES <<< "$H3_CUSTOM_HF_FILES"
         for raw_f in "${FILES[@]}"; do
@@ -545,6 +558,18 @@ PY
       else
         fail_deploy "自定义模式未配置模型来源"
       fi
+      # Verify required GGUF nodes exist whenever custom weights include .gguf files.
+      found_custom_gguf="$(find "$COMFY_DIR/models/diffusion_models" -maxdepth 2 -type f -iname '*.gguf' | head -n 1 || true)"
+      if [ -n "$found_custom_gguf" ] || echo "${ACTUAL_FL2VA_MODEL:-} ${ACTUAL_REF2VA_MODEL:-}" | grep -qi '\.gguf'; then
+        if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" ]; then
+          git clone --depth 1 https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" \
+            || fail_deploy "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-HyperFlow-Flash 失败"
+        fi
+        if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
+          git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" \
+            || fail_deploy "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-GGUF 失败"
+        fi
+      fi
       ;;
     *)
       ACTUAL_FL2VA_MODEL="minimax_h3_fl2va_hyperflow_flash_int8_convrot.safetensors"
@@ -559,6 +584,8 @@ fi
 #    plus optional custom_nodes snapshot & cloud-side idle unload guard.
 LOCAL_WF_DIR="$COMFY_DIR/user/default/workflows"
 mkdir -p "$LOCAL_WF_DIR" "$LOCAL_WF_DIR/examples"
+
+printf '%s\n' "$H3_VARIANT" > /tmp/colab-tools-h3-variant.txt 2>/dev/null || true
 
 cat > /tmp/colab-tools-flush.py <<'PY'
 import configparser
@@ -580,6 +607,15 @@ except Exception:
 
 COMFY_DIR = pathlib.Path(os.environ.get("COMFY_DIR", "/content/ComfyUI"))
 COMFY_RECIPE = os.environ.get("COMFY_RECIPE", "h3").strip().lower()
+_variant_file = pathlib.Path("/tmp/colab-tools-h3-variant.txt")
+H3_VARIANT = os.environ.get("H3_VARIANT", "").strip().lower()
+if not H3_VARIANT and _variant_file.is_file():
+    try:
+        H3_VARIANT = _variant_file.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        H3_VARIANT = ""
+if not H3_VARIANT:
+    H3_VARIANT = "flash"
 LOCAL_WF_DIR = COMFY_DIR / "user" / "default" / "workflows"
 DRIVE_ROOT = pathlib.Path(os.environ.get("DRIVE_WORKSPACE_ROOT", "/content/drive/MyDrive/ColabTools"))
 DRIVE_WF_DIR = DRIVE_ROOT / "workflows"
@@ -589,7 +625,13 @@ DRIVE_MOUNT_CHECK = pathlib.Path(os.environ.get("DRIVE_MOUNT_CHECK", "/content/d
 
 BUILTIN_NODES = {"ComfyUI-Workflow-Models-Downloader", "ComfyUI-Manager"}
 if COMFY_RECIPE == "h3":
-    BUILTIN_NODES |= {"ComfyUI-HyperFlow-Flash", "comfyui_hyperflow_int8_nodes"}
+    if H3_VARIANT == "flash":
+        BUILTIN_NODES |= {"ComfyUI-HyperFlow-Flash", "comfyui_hyperflow_int8_nodes"}
+    elif H3_VARIANT == "flash_gguf":
+        BUILTIN_NODES |= {"ComfyUI-HyperFlow-Flash", "ComfyUI-GGUF"}
+    elif H3_VARIANT == "custom":
+        BUILTIN_NODES |= {"ComfyUI-HyperFlow-Flash", "comfyui_hyperflow_int8_nodes", "ComfyUI-GGUF"}
+BUILTIN_NODES_LOWER = {n.lower() for n in BUILTIN_NODES}
 
 
 class DriveNotMountedError(RuntimeError):
@@ -736,7 +778,7 @@ def save_custom_nodes_snapshot() -> int:
 
     git_entries, cnr_entries = [], []
     for d in sorted(nodes_root.iterdir(), key=lambda x: x.name):
-        if not d.is_dir() or d.name in BUILTIN_NODES or d.name.startswith("."):
+        if not d.is_dir() or d.name.lower() in BUILTIN_NODES_LOWER or d.name.startswith("."):
             continue
         if not re.match(r"^[A-Za-z0-9._-]+$", d.name):
             continue
@@ -769,7 +811,7 @@ def save_custom_nodes_snapshot() -> int:
                 if isinstance(raw_cnr, dict):
                     for pkg_id, ver in sorted(raw_cnr.items()):
                         pid = str(pkg_id).strip()
-                        if pid and pid not in seen_cnr and pid not in BUILTIN_NODES and re.match(r"^[A-Za-z0-9._@-]+$", pid):
+                        if pid and pid not in seen_cnr and pid.lower() not in BUILTIN_NODES_LOWER and re.match(r"^[A-Za-z0-9._@-]+$", pid):
                             cnr_entries.append({"dir": pid, "id": pid, "version": str(ver or "")})
                             seen_cnr.add(pid)
         except Exception:
@@ -915,7 +957,7 @@ PY
 
 # Boot-time one-way import from Drive -> NVMe (never overwrites existing local edits)
 if [ "$DRIVE_AVAILABLE" = "1" ]; then
-  COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" python3 /tmp/colab-tools-flush.py --bootstrap || true
+  COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" H3_VARIANT="$H3_VARIANT" python3 /tmp/colab-tools-flush.py --bootstrap || true
 fi
 
 # Prepare a single verified starter workflow matching this deployment's exact model filenames
@@ -1001,7 +1043,15 @@ def list_models(sub: str):
     d = comfy_dir / "models" / sub
     if not d.is_dir():
         return []
-    return sorted([p.name for p in d.iterdir() if p.is_file() and not p.name.startswith(".")])
+    out = []
+    for p in d.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(d)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        out.append(rel.as_posix())
+    return sorted(out)
 
 diff_models = list_models("diffusion_models")
 text_encoders = list_models("text_encoders")
@@ -1036,6 +1086,7 @@ elif variant == "flash_gguf":
     # Strictly use GGUF-compatible loader workflows; never fall back to INT8 loader nodes.
     preferred = [
         nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json",
+        nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v.json",
     ]
     starter_name = f"01_H3_GGUF_{gguf_quant}_起步模板.json"
 elif variant == "original":
@@ -1045,7 +1096,10 @@ elif variant == "original":
     starter_name = "01_H3_原版31B_起步模板.json"
 else:
     if fl2va_model.lower().endswith(".gguf"):
-        preferred = [nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json"]
+        preferred = [
+            nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json",
+            nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v.json",
+        ]
     else:
         preferred = [
             nodes_root / "comfyui_hyperflow_int8_nodes" / "example_workflows" / "hyperflow_int8_i2v.json",
@@ -1099,6 +1153,8 @@ def walk(obj):
         for k, val in list(obj.items()):
             if k == "widgets_values" and isinstance(val, list):
                 obj[k] = [rewrite_value(x) for x in val]
+            elif k == "widgets_values_named" and isinstance(val, dict):
+                obj[k] = {nk: rewrite_value(nv) for nk, nv in val.items()}
             else:
                 walk(val)
     elif isinstance(obj, list):
@@ -1120,7 +1176,7 @@ if [ -f /tmp/colab-tools-wf-sync.pid ]; then
   fi
 fi
 if [ "$DRIVE_AVAILABLE" = "1" ] || [ "${IDLE_AUTO_STOP_MINUTES:-0}" -gt 0 ] 2>/dev/null; then
-  COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" SERVICE_PORT="$SERVICE_PORT" \
+  COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" H3_VARIANT="$H3_VARIANT" SERVICE_PORT="$SERVICE_PORT" \
     RESTORE_CUSTOM_NODES_SNAPSHOT="$RESTORE_CUSTOM_NODES_SNAPSHOT" IDLE_AUTO_STOP_MINUTES="$IDLE_AUTO_STOP_MINUTES" \
     nohup python3 /tmp/colab-tools-wf-sync.py > /tmp/colab-tools-wf-sync.log 2>&1 &
   echo "$!" > /tmp/colab-tools-wf-sync.pid
