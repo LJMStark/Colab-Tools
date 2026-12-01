@@ -74,7 +74,7 @@ func TestCheckLatestAndDownloadVerifySHA256(t *testing.T) {
 	cli := &Client{
 		LatestReleaseURL: srv.URL + "/releases/latest",
 		HTTPClient:       srv.Client(),
-		Arch:             "arm64",
+		Platform:         "darwin", Arch: "arm64",
 	}
 	info, hasUpdate, err := cli.CheckLatest(context.Background(), "0.3.29")
 	if err != nil {
@@ -165,7 +165,7 @@ func TestSecurityGuardsURLZipSlipAndTempCleanup(t *testing.T) {
 		_, _ = w.Write([]byte("tampered-zip-bytes"))
 	}))
 	defer srv.Close()
-	cli := &Client{LatestReleaseURL: srv.URL, HTTPClient: srv.Client(), Arch: "arm64"}
+	cli := &Client{LatestReleaseURL: srv.URL, HTTPClient: srv.Client(), Platform: "darwin", Arch: "arm64"}
 	_, _, err := cli.DownloadAndVerifySHA256(context.Background(), ReleaseInfo{
 		Version:     "0.3.30",
 		AssetName:   "Colab-Tools-v0.3.30-macOS-arm64.zip",
@@ -427,7 +427,7 @@ func TestRealMacOSBundleVerifyAndAtomicReplaceScriptE2E(t *testing.T) {
 	defer srv.Close()
 	srvURL = srv.URL
 
-	cli := &Client{LatestReleaseURL: srv.URL + "/latest", HTTPClient: srv.Client(), Arch: runtime.GOARCH}
+	cli := &Client{LatestReleaseURL: srv.URL + "/latest", HTTPClient: srv.Client(), Platform: "darwin", Arch: runtime.GOARCH}
 	info, hasUpdate, err := cli.CheckLatest(context.Background(), "0.0.1")
 	if err != nil || !hasUpdate || info == nil {
 		t.Fatalf("real zip CheckLatest failed: has=%v info=%+v err=%v", hasUpdate, info, err)

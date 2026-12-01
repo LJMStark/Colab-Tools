@@ -61,7 +61,7 @@ func TestAutoUpdateCheckSkipAndManualRecheck(t *testing.T) {
 	svc.UpdateClient = &updater.Client{
 		LatestReleaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
-		Arch:             "arm64",
+		Platform:         "darwin", Arch: "arm64",
 	}
 
 	// 1. Background check discovers newer release
@@ -535,7 +535,7 @@ func TestSeamlessBackgroundStageReadyAndInstantRestart(t *testing.T) {
 	svc.UpdateClient = &updater.Client{
 		LatestReleaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
-		Arch:             "arm64",
+		Platform:         "darwin", Arch: "arm64",
 	}
 
 	var installerCalls atomic.Int32
@@ -681,7 +681,7 @@ func TestUpgradeGuardsStoppingCompositeKeyManualGuideDriveAuthAndSkipCancelsStag
 	svc.mu.Unlock()
 
 	srv := newMockReleaseServer(t, "v9.9.9", strings.Repeat("f", 64))
-	svc.UpdateClient = &updater.Client{LatestReleaseURL: srv.URL, HTTPClient: srv.Client(), Arch: "arm64"}
+	svc.UpdateClient = &updater.Client{LatestReleaseURL: srv.URL, HTTPClient: srv.Client(), Platform: "darwin", Arch: "arm64"}
 	startedCh := make(chan struct{}, 1)
 	cancelledCh := make(chan struct{}, 1)
 	svc.UpdateInstaller = func(ctx context.Context, _ updater.ReleaseInfo, _ func(int64, int64)) error {

@@ -71,3 +71,47 @@ jobs:
         run: |
           /bin/bash "$RUNNER_TEMP/colab-smoke/Colab Tools.app/Contents/Resources/install-intel-cli.sh"
           go test -count=1 -run '^TestInstalledIntelCLI$' ./internal/colab
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      GOTOOLCHAIN: auto
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Package the Windows desktop app
+        run: ./scripts/package-windows.ps1
+      - name: Launch the release archive and capture its main window
+        run: |
+          $archive = (Get-ChildItem build/Colab-Tools-*-Windows-x86_64.zip).FullName
+          ./scripts/smoke-windows.ps1 -Archive $archive -Destination "$env:RUNNER_TEMP/Colab Tools Smoke"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-main-window
+          path: ${{ runner.temp }}/Colab Tools Smoke/windows-main.png
+          if-no-files-found: warn
+      - name: Set up the same Ubuntu distribution as the desktop app
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+          additional-packages: curl openssh-client
+      - name: Install the official CLI and verify Google sign-in and file access
+        env:
+          COLAB_TOOLS_TEST_WSL_INSTALL: '1'
+        run: go test -count=1 -v -run '^TestWindowsWSL$' ./internal/colab
+      - name: Verify Windows desktop services and workflows
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 ./internal/...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-release
+          path: build/Colab-Tools-*-Windows-x86_64.zip
+          if-no-files-found: error

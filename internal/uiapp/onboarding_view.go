@@ -31,7 +31,7 @@ func (m *MainUI) renderOnboarding(c *ui.Context, pal Palette) {
 					}
 					ui.Column(c).Grow(1).Gap(3).Children(func() {
 						ui.Text(c, "欢迎使用 Colab Tools").FontSize(22).Bold().TextColor(pal.TextPrimary)
-						ui.Text(c, "2 步完成环境体检与 Google 账号绑定，即可在 macOS 上一键管控云端 GPU 与 ComfyUI").FontSize(13).TextColor(pal.TextMuted)
+						ui.Text(c, "2 步完成环境体检与 Google 账号绑定，即可管理云端 GPU 与 ComfyUI").FontSize(13).TextColor(pal.TextMuted)
 					})
 					SmallActionButton(c, pal, "先跳过，直接看界面", nil, false, func() {
 						m.Svc.CompleteOnboarding()
@@ -123,7 +123,12 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 
 		if env.RecommendedMethod != doctor.MethodIntelMac {
 			pkgOK := env.UVPath != "" || env.PipxPath != "" || env.BrewPath != ""
-			m.doctorRow(c, pal, "包管理环境（uv / pipx / Homebrew）", pkgOK, env.PackageManagerSummary())
+			title := "包管理环境（uv / pipx / Homebrew）"
+			if runtime.GOOS == "windows" {
+				title = "WSL 2 · Ubuntu 24.04"
+				pkgOK = !env.RecommendedMethod.ManualOnly() && !env.CheckedAt.IsZero()
+			}
+			m.doctorRow(c, pal, title, pkgOK, env.PackageManagerSummary())
 		}
 
 		accDetail := "尚未绑定账号（下一步可一键通过 Google 官方授权登录）"
@@ -141,6 +146,9 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 					ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
 				})
 
+				if runtime.GOOS == "windows" && !env.RecommendedMethod.ManualOnly() {
+					ui.Text(c, "手动安装时，请在 Ubuntu 24.04 终端中执行上面的命令。").FontSize(12).TextColor(pal.TextMuted)
+				}
 				if env.RecommendedMethod.RequiresRemoteScriptConsent() {
 					ui.Checkbox(c, &m.AgreedRemoteScript, "我知晓并将从 Astral 官方地址（astral.sh/uv/install.sh）安装 uv 及 google-colab-cli")
 				}
@@ -157,8 +165,10 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 						SmallActionButton(c, pal, cancelLabel, &pal.Coral, vs.IsCancellingCLIInstall, func() {
 							m.Svc.CancelCLIInstall()
 						})
+					} else if env.RecommendedMethod.ManualOnly() {
+						PillButton(c, pal, env.RecommendedMethod.ShortButtonTitle(), true, false, func() { m.Svc.CopyToClipboard(env.RecommendedMethod.ManualShellCommand(), "WSL 安装命令") })
 					} else {
-						installDisabled := env.RecommendedMethod.RequiresRemoteScriptConsent() && !m.AgreedRemoteScript
+						installDisabled := env.CheckedAt.IsZero() || vs.IsCheckingEnv || (env.RecommendedMethod.RequiresRemoteScriptConsent() && !m.AgreedRemoteScript)
 						PillButton(c, pal, env.RecommendedMethod.ShortButtonTitle(), true, installDisabled, func() {
 							m.Svc.InstallColabCLIAutomatically()
 						})
@@ -239,7 +249,7 @@ func (m *MainUI) onboardingStep2Accounts(c *ui.Context, pal Palette) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
 				ui.Text(c, "绑定你的第一个 Google Colab 账号").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "凭证仅加密存于本机 macOS 钥匙串；绑定后自动识别你的邮箱、余额与实际可用显卡。").FontSize(12.5).TextColor(pal.TextMuted)
+				ui.Text(c, "凭证保存在本机系统凭据库。绑定后即可查看邮箱、余额与可用显卡。").FontSize(12.5).TextColor(pal.TextMuted)
 			})
 			SmallActionButton(c, pal, "自动导入终端已登账号", nil, !vs.CLIInstalled || vs.IsImportingDefault, func() {
 				go func() {

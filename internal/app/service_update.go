@@ -196,7 +196,13 @@ func (s *Service) CheckForUpdates(manual bool) {
 				staleWorkDir = s.stagedUpdate.WorkDir
 				s.stagedUpdate = nil
 			}
-			if alreadyStaged {
+			if cli.ForWindows() {
+				s.UpdateError = ""
+				s.updateManualRequired = true
+				if manual {
+					toast = fmt.Sprintf("发现 Windows 版 v%s，可打开 GitHub 下载新版", cp.Version)
+				}
+			} else if alreadyStaged {
 				s.UpdateError = ""
 				if manual {
 					toast = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」即可完成升级", cp.Version)
@@ -578,6 +584,7 @@ func (s *Service) RequestInstallUpdate() {
 	info := *s.AvailableUpdate
 	manualRequired := s.updateManualRequired
 	manualErr := s.UpdateError
+	windowsDownload := s.updateClientLocked().ForWindows()
 	staging := s.updateStaging
 	driveAuthActive := s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth
 	stoppingActive, stoppingNames := s.hasActiveStoppingLocked()
@@ -595,6 +602,12 @@ func (s *Service) RequestInstallUpdate() {
 	}
 
 	if manualRequired {
+		if windowsDownload {
+			if s.URLOpener != nil {
+				s.URLOpener(updater.SafeReleasePageURL(info.HTMLURL))
+			}
+			return
+		}
 		if manualErr == "" {
 			manualErr = "当前应用所在位置无法自动覆盖替换，请先拖入 /Applications 或前往 GitHub 手动下载新版。"
 		}

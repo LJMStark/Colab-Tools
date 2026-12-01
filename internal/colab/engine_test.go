@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -552,7 +553,7 @@ if (exec </dev/tty) 2>/dev/null; then
   echo "ERR_CONTROLLING_TTY_NOT_DETACHED" >&2
   exit 99
 fi
-if command -v python3 >/dev/null 2>&1; then
+if [ -z "${WSL_DISTRO_NAME:-}" ] && command -v python3 >/dev/null 2>&1; then
   python3 -c 'import os, sys; sys.exit(0 if os.getsid(0) == int(sys.argv[1]) else 98)' "$$" || exit 98
 fi
 IFS= read -r line || exit 97
@@ -562,7 +563,11 @@ exit 0
 	if err := os.WriteFile(fakeColab, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dr := &driveTestRunner{colabExe: fakeColab, mounted: false}
+	cliFixture, err := runner.CLIPath(t.Context(), fakeColab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dr := &driveTestRunner{colabExe: cliFixture, mounted: false}
 	engDrive := colab.NewEngine(dr, vault.New(vault.NewMemoryBackend()))
 
 	var gotURL string
@@ -812,6 +817,9 @@ func TestParseUsageEligibleAcceleratorsSanitizeErrorAndSessionOutputs(t *testing
 }
 
 func TestProvisionSession_RealSubprocessEnvIsolation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix PATH fixture; TestWindowsWSL exercises the Windows environment bridge")
+	}
 	// Real OSRunner + fake `colab` executable to verify actual child process environment
 	// across system OAuth and isolated ADC, plus strict isolation between `new` and `sessions`.
 	tmpHome := t.TempDir()
@@ -842,6 +850,7 @@ esac
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 	t.Setenv("PATH", binDir+":/usr/bin:/bin")
 	t.Setenv("ALL_PROXY", "socks5://stale-global:1080")
 	t.Setenv("NO_PROXY", ".google.com,*")

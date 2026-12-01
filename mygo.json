@@ -1,7 +1,7 @@
 {
   "name": "Colab Tools",
   "identifier": "io.github.ljmstark.colabtools",
-  "version": "0.3.33",
+  "version": "0.3.34",
   "macos": {
     "minimumSystemVersion": "14.0"
   },

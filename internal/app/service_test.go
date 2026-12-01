@@ -747,6 +747,7 @@ func TestHistoryLedgerLifecycle_SessionAndAllocationAndHybridCU(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 	outPath, err := svc.ExportHistoryCSV(core.HistoryFilter{})
 	if err != nil {
 		t.Fatalf("ExportHistoryCSV failed: %v", err)
@@ -915,7 +916,11 @@ exit 0
 	if err := os.WriteFile(fakeColab, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fr := &fakeInteractiveColabRunner{colabExe: fakeColab}
+	cliFixture, err := runner.CLIPath(t.Context(), fakeColab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr := &fakeInteractiveColabRunner{colabExe: cliFixture}
 
 	svc := NewService(true)
 	defer svc.Shutdown()

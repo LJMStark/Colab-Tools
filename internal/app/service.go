@@ -24,7 +24,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.33"
+const AppVersion = "0.3.34"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -234,10 +234,9 @@ func NewService(skipBootstrap bool) *Service {
 		handoverTunnelInFlight: map[string]string{},
 		pendingHandoverLLMKey:  map[string]string{},
 		sshStarter:             startSSHTunnelProcess,
-		terminalOpener:         openTerminalCommand,
 		revealFileFn: func(localPath string) {
-			if !skipBootstrap && runtime.GOOS == "darwin" && strings.TrimSpace(localPath) != "" {
-				_ = exec.Command("open", "-R", localPath).Start()
+			if !skipBootstrap && strings.TrimSpace(localPath) != "" {
+				mygo.Shell.ShowItemInFolder(localPath)
 			}
 		},
 		OSRunner:       r,

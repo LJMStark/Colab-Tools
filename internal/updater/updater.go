@@ -82,6 +82,7 @@ type Client struct {
 	LatestReleaseURL string
 	HTTPClient       *http.Client
 	Arch             string
+	Platform         string
 	UserAgent        string
 }
 
@@ -201,6 +202,10 @@ type githubReleaseAsset struct {
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Digest             string `json:"digest"`
 	Size               int64  `json:"size"`
+}
+
+func (c *Client) ForWindows() bool {
+	return c.Platform == "windows" || (c.Platform == "" && runtime.GOOS == "windows")
 }
 
 func assetSuffixForArch(arch string) (string, error) {
@@ -377,6 +382,12 @@ func isChecksumAsset(assetName, targetZipName string) bool {
 // CheckLatest fetches the latest GitHub Release metadata and matches the current host architecture.
 func (c *Client) CheckLatest(ctx context.Context, currentVersion string) (*ReleaseInfo, bool, error) {
 	wantSuffix, err := assetSuffixForArch(c.arch())
+	if c.ForWindows() {
+		if c.arch() != "amd64" && c.arch() != "x86_64" {
+			return nil, false, fmt.Errorf("暂未提供此架构的 Windows 安装包：%s", c.arch())
+		}
+		wantSuffix = "windows-x86_64.zip"
+	}
 	if err != nil {
 		return nil, false, err
 	}
@@ -426,7 +437,7 @@ func (c *Client) CheckLatest(ctx context.Context, currentVersion string) (*Relea
 		}
 	}
 	if matched == nil || strings.TrimSpace(matched.BrowserDownloadURL) == "" {
-		return nil, false, fmt.Errorf("最新发行版 v%s 尚未提供当前架构（%s）的 macOS 安装包", latestVer, c.arch())
+		return nil, false, fmt.Errorf("最新发行版 v%s 尚未提供当前架构（%s）的安装包", latestVer, c.arch())
 	}
 	if err := validateTransportURL(matched.BrowserDownloadURL, allowLoopback); err != nil {
 		return nil, false, err

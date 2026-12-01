@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -1765,6 +1766,11 @@ func DefaultAppSettings() AppSettings {
 func ConfigDir() string {
 	if custom := strings.TrimSpace(os.Getenv("COLAB_TOOLS_CONFIG_DIR")); custom != "" {
 		return custom
+	}
+	if runtime.GOOS == "windows" {
+		if dir, err := os.UserConfigDir(); err == nil {
+			return filepath.Join(dir, "colab-tools")
+		}
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {

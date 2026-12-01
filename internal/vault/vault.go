@@ -279,7 +279,7 @@ func (v *Vault) CleanupStaleEphemeralFiles() {
 }
 
 func (v *Vault) MkdirEphemeral(prefix string) (string, error) {
-	if err := os.MkdirAll(v.ephemeralDir, 0o700); err != nil {
+	if err := EnsurePrivateDir(v.ephemeralDir); err != nil {
 		return "", err
 	}
 	dir, err := os.MkdirTemp(v.ephemeralDir, prefix+"-*")
@@ -291,7 +291,7 @@ func (v *Vault) MkdirEphemeral(prefix string) (string, error) {
 }
 
 func (v *Vault) WriteEphemeralFile(prefix, ext string, content []byte) (string, error) {
-	if err := os.MkdirAll(v.ephemeralDir, 0o700); err != nil {
+	if err := EnsurePrivateDir(v.ephemeralDir); err != nil {
 		return "", err
 	}
 	name := fmt.Sprintf("%s-%s.%s", prefix, uuid.New().String()[:12], ext)
@@ -328,8 +328,8 @@ func (v *Vault) WithEphemeralADCFile(accountID string, fn func(adcPath string) e
 
 // ShredAndRemove overwrites sensitive temporary files with random bytes before unlinking.
 func ShredAndRemove(path string) {
-	st, err := os.Stat(path)
-	if err == nil && !st.IsDir() && st.Size() > 0 && st.Size() <= 1024*1024 {
+	st, err := os.Lstat(path)
+	if err == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= 1024*1024 {
 		if f, err := os.OpenFile(path, os.O_WRONLY, 0o600); err == nil {
 			noise := make([]byte, st.Size())
 			_, _ = rand.Read(noise)

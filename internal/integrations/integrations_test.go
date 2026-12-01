@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -73,7 +74,7 @@ func TestOpenCodeCodexPerAccountIsolationAndBackups(t *testing.T) {
 	if strings.Count(txt, "[model_providers."+id1.CodexTableKey+"]") != 1 {
 		t.Fatalf("expected exactly one managed table, got:\n%s", txt)
 	}
-	if st, err := os.Stat(bakDir); err == nil && st.Mode().Perm() != 0o700 {
+	if st, err := os.Stat(bakDir); err == nil && runtime.GOOS != "windows" && st.Mode().Perm() != 0o700 {
 		t.Fatalf("backup dir permissions must be 0700, got %o", st.Mode().Perm())
 	}
 }

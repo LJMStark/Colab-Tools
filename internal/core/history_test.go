@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -117,7 +118,7 @@ func TestHistoryStoreAddQueryPruneAndPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected persisted history.json: %v", err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("expected 0600 file perm, got %o", perm)
 	}
 

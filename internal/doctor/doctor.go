@@ -16,6 +16,9 @@ import (
 type InstallMethod string
 
 const (
+	MethodWSLRequired      InstallMethod = "wsl_required"
+	MethodWSLVersion       InstallMethod = "wsl_version"
+	MethodWSLPackages      InstallMethod = "wsl_packages"
 	MethodIntelMac         InstallMethod = "intel_mac"
 	MethodUVTool           InstallMethod = "uv_tool"
 	MethodPipx             InstallMethod = "pipx"
@@ -25,6 +28,12 @@ const (
 
 func (m InstallMethod) DisplayTitle() string {
 	switch m {
+	case MethodWSLRequired:
+		return "在管理员 PowerShell 中安装 Ubuntu 24.04，按提示重启并首次打开 Ubuntu 创建用户，然后点「重新体检」"
+	case MethodWSLVersion:
+		return "在 PowerShell 中将 Ubuntu 24.04 转为 WSL 2，完成后点「重新体检」"
+	case MethodWSLPackages:
+		return "在 PowerShell 中为 Ubuntu 安装 SSH 和下载工具，然后点「重新体检」"
 	case MethodIntelMac:
 		return "为 Intel Mac 安装独立的 Google Colab 运行环境"
 	case MethodUVTool:
@@ -42,6 +51,8 @@ func (m InstallMethod) DisplayTitle() string {
 
 func (m InstallMethod) ShortButtonTitle() string {
 	switch m {
+	case MethodWSLRequired, MethodWSLVersion, MethodWSLPackages:
+		return "复制 PowerShell 命令"
 	case MethodIntelMac:
 		return "安装 Google Colab 工具"
 	case MethodUVTool:
@@ -61,7 +72,19 @@ func (m InstallMethod) RequiresRemoteScriptConsent() bool {
 	return m == MethodOfficialUVScript
 }
 
+func (m InstallMethod) ManualOnly() bool {
+	return m == MethodWSLRequired || m == MethodWSLVersion || m == MethodWSLPackages
+}
+
 func (m InstallMethod) ManualShellCommand() string {
+	switch m {
+	case MethodWSLRequired:
+		return "wsl --install -d Ubuntu-24.04"
+	case MethodWSLVersion:
+		return "wsl --set-version Ubuntu-24.04 2"
+	case MethodWSLPackages:
+		return "wsl -d Ubuntu-24.04 -- sudo apt-get install -y openssh-client curl util-linux"
+	}
 	return m.shellCommand("uv tool install google-colab-cli")
 }
 
@@ -101,6 +124,12 @@ type Report struct {
 }
 
 func (r Report) PackageManagerSummary() string {
+	if runtime.GOOS == "windows" {
+		if r.RecommendedMethod.ManualOnly() {
+			return r.RecommendedMethod.DisplayTitle()
+		}
+		return "Ubuntu 24.04 已就绪，Colab 工具在 WSL 2 中运行"
+	}
 	if r.RecommendedMethod == MethodIntelMac {
 		return "Intel Mac 使用随应用提供的安装程序"
 	}
@@ -158,6 +187,22 @@ func ChooseInstallMethod(uvPath, pipxPath, brewPath string) InstallMethod {
 func Inspect(ctx context.Context, r *runner.OSRunner) Report {
 	if r == nil {
 		r = runner.NewOSRunner()
+	}
+	if runtime.GOOS == "windows" {
+		rep := Report{CheckedAt: time.Now(), RecommendedMethod: MethodWSLRequired}
+		kernel := r.Run(ctx, "uname", []string{"-r"}, runner.RunOptions{Timeout: 15 * time.Second})
+		if kernel.ExitCode != 0 {
+			return rep
+		}
+		if !strings.Contains(strings.ToLower(kernel.Stdout), "microsoft-standard") && !strings.Contains(strings.ToLower(kernel.Stdout), "wsl2") {
+			rep.RecommendedMethod = MethodWSLVersion
+			return rep
+		}
+		deps := r.RunShell(ctx, "command -v ssh && command -v ssh-keygen && command -v curl && command -v flock", runner.RunOptions{Timeout: 8 * time.Second})
+		if deps.ExitCode != 0 {
+			rep.RecommendedMethod = MethodWSLPackages
+			return rep
+		}
 	}
 	colabPath := r.LookPath("colab")
 	uvPath := r.LookPath("uv")
@@ -236,6 +281,9 @@ func InstallColabCLI(
 		}
 	}
 
+	if method.ManualOnly() {
+		return InstallResult{Report: Inspect(ctx, r), Message: method.DisplayTitle()}
+	}
 	shellCmd := method.shellCommand("uv tool install --upgrade google-colab-cli")
 
 	if onLine != nil {

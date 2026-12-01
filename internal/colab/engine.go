@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -111,12 +110,18 @@ func NewEngine(r runner.Runner, v *vault.Vault) *Engine {
 	return &Engine{Runner: r, Vault: v}
 }
 
-func (e *Engine) colabPrefixArgs(profile core.AccountProfile) ([]string, error) {
+func (e *Engine) colabPrefixArgs(ctx context.Context, profile core.AccountProfile) ([]string, error) {
 	switch profile.AuthMode {
 	case core.AuthIsolatedVaultADC:
 		args := []string{"--auth=adc"}
 		if cfg := profile.IsolatedConfigFilePath(); cfg != "" {
-			_ = os.MkdirAll(filepath.Dir(cfg), 0o700)
+			if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+				return nil, err
+			}
+			cfg, err := runner.CLIPath(ctx, cfg)
+			if err != nil {
+				return nil, err
+			}
 			args = append(args, "--config", cfg)
 		}
 		return args, nil
@@ -132,7 +137,7 @@ func (e *Engine) RunColab(ctx context.Context, profile core.AccountProfile, subA
 }
 
 func (e *Engine) RunColabWithEnv(ctx context.Context, profile core.AccountProfile, subArgs []string, stdin string, timeout time.Duration, extraEnv map[string]string) runner.Result {
-	prefix, err := e.colabPrefixArgs(profile)
+	prefix, err := e.colabPrefixArgs(ctx, profile)
 	if err != nil {
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
@@ -1021,7 +1026,11 @@ func (e *Engine) DownloadRemoteFile(ctx context.Context, profile core.AccountPro
 	if strings.TrimSpace(remotePath) == "" || strings.TrimSpace(localPath) == "" {
 		return errors.New("下载路径不能为空")
 	}
-	r := e.RunColab(ctx, profile, []string{"download", "-s", profile.SessionName, remotePath, localPath}, "", 180*time.Second)
+	dest, err := runner.CLIPath(ctx, localPath)
+	if err != nil {
+		return err
+	}
+	r := e.RunColab(ctx, profile, []string{"download", "-s", profile.SessionName, remotePath, dest}, "", 180*time.Second)
 	if r.ExitCode == 0 {
 		return nil
 	}
@@ -1174,8 +1183,12 @@ func (e *Engine) FetchRemoteAPIKeySafely(ctx context.Context, profile core.Accou
 		vault.ShredAndRemove(tmp)
 		_ = os.RemoveAll(tmpDir)
 	}()
+	dest, err := runner.CLIPath(ctx, tmp)
+	if err != nil {
+		return ""
+	}
 	for _, remotePath := range []string{"/tmp/colab-tools-api-key.txt", "/content/drive/MyDrive/colab-llm/api_key.txt"} {
-		r := e.RunColab(ctx, profile, []string{"download", "-s", profile.SessionName, remotePath, tmp}, "", 25*time.Second)
+		r := e.RunColab(ctx, profile, []string{"download", "-s", profile.SessionName, remotePath, dest}, "", 25*time.Second)
 		if r.ExitCode != 0 {
 			continue
 		}
@@ -1646,7 +1659,7 @@ func (e *Engine) runInteractiveDriveMount(
 	checkPy string,
 	onAuthRequired func(authURL string) (proceed bool),
 ) (bool, string) {
-	prefix, err := e.colabPrefixArgs(profile)
+	prefix, err := e.colabPrefixArgs(ctx, profile)
 	if err != nil {
 		return false, err.Error()
 	}
@@ -1673,13 +1686,8 @@ func (e *Engine) runInteractiveDriveMount(
 		extraEnv["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
 	}
 
-	cmd := exec.CommandContext(mountCtx, colabExe, cliArgs...)
-	cmd.Env = runner.BaseEnvironment(extraEnv)
+	cmd := runner.CommandContext(mountCtx, colabExe, cliArgs, extraEnv)
 	runner.DetachControllingTTY(cmd)
-	cmd.Cancel = func() error {
-		runner.KillProcessGroup(cmd)
-		return nil
-	}
 	cmd.WaitDelay = 3 * time.Second
 
 	stdinPipe, err := cmd.StdinPipe()

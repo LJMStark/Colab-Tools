@@ -406,7 +406,7 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Grow(1).Gap(4).Children(func() {
 			ui.Text(c, "账号").FontSize(22).Bold().TextColor(pal.TextPrimary)
-			ui.Text(c, "账号凭证加密存在本机 macOS 系统钥匙串中，多账号点数完全隔离。").FontSize(13).TextColor(pal.TextMuted)
+			ui.Text(c, "账号凭证加密保存在本机系统凭据库中，每个账号独立计费。").FontSize(13).TextColor(pal.TextMuted)
 		})
 		PillButton(c, pal, "+ 绑定新账号", true, !vs.CLIInstalled, func() {
 			m.ShowAddAccPanel = !m.ShowAddAccPanel
@@ -668,31 +668,33 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "顶部菜单栏状态显示").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "控制顶部菜单栏图标旁是否显示运行卡数与点数（macOS）").FontSize(12).TextColor(pal.TextMuted)
+		if runtime.GOOS == "darwin" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "顶部菜单栏状态显示").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, "控制顶部菜单栏图标旁是否显示运行卡数与点数（macOS）").FontSize(12).TextColor(pal.TextMuted)
+				})
+				ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
+					cur := vs.StatusBarMode
+					if cur == "" {
+						cur = core.StatusBarCompact
+					}
+					for _, o := range []struct {
+						mode core.StatusBarDisplayMode
+						lbl  string
+					}{
+						{core.StatusBarIconOnly, "仅图标"},
+						{core.StatusBarCompact, "简洁"},
+						{core.StatusBarDetailed, "详细"},
+					} {
+						k, lbl := o.mode, o.lbl
+						ChipToggle(c, pal, lbl, cur == k, false, func() {
+							m.Svc.UpdateSettings(func(s *core.AppSettings) { s.StatusBarMode = k })
+						})
+					}
+				})
 			})
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
-				cur := vs.StatusBarMode
-				if cur == "" {
-					cur = core.StatusBarCompact
-				}
-				for _, o := range []struct {
-					mode core.StatusBarDisplayMode
-					lbl  string
-				}{
-					{core.StatusBarIconOnly, "仅图标"},
-					{core.StatusBarCompact, "简洁"},
-					{core.StatusBarDetailed, "详细"},
-				} {
-					k, lbl := o.mode, o.lbl
-					ChipToggle(c, pal, lbl, cur == k, false, func() {
-						m.Svc.UpdateSettings(func(s *core.AppSettings) { s.StatusBarMode = k })
-					})
-				}
-			})
-		})
+		}
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
@@ -899,8 +901,14 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		autoUp := vs.AutoCheckUpdates
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "自动检查并在后台准备更新").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "启动与每 12 小时自动检查 GitHub Releases；发现新版时后台静默下载验签，就绪后右上角提示「重启以安装更新」").FontSize(12).TextColor(pal.TextMuted)
+				label := "自动检查并在后台准备更新"
+				note := "启动与每 12 小时自动检查 GitHub Releases，发现新版时后台下载验签。就绪后可点击「重启以安装更新」。"
+				if runtime.GOOS == "windows" {
+					label = "自动检查更新"
+					note = "启动时和每 12 小时检查 GitHub Releases，发现新版可打开下载页更新 Windows 程序。"
+				}
+				ui.Text(c, label).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, note).FontSize(12).TextColor(pal.TextMuted)
 			})
 			if ui.Switch(c, &autoUp).Clicked() || autoUp != vs.AutoCheckUpdates {
 				m.Svc.UpdateSettings(func(s *core.AppSettings) { s.AutoCheckUpdates = autoUp })
@@ -984,9 +992,13 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 					a := pal.Amber
 					StatusPill(c, pal, &a, "v"+app.AppVersion)
 					s := pal.Sky
-					StatusPill(c, pal, &s, "macOS")
+					platform := "macOS"
+					if runtime.GOOS == "windows" {
+						platform = "Windows"
+					}
+					StatusPill(c, pal, &s, platform)
 				})
-				ui.Text(c, "全调用 Google 官方 google-colab-cli · 纯 Go 零依赖 macOS 桌面控制台").FontSize(12).TextColor(pal.TextMuted)
+				ui.Text(c, "通过 Google 官方 google-colab-cli 管理云端机器").FontSize(12).TextColor(pal.TextMuted)
 			})
 			SmallActionButton(c, pal, "GitHub", nil, false, func() {
 				if m.Svc.URLOpener != nil {

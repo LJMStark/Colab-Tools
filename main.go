@@ -35,6 +35,10 @@ func main() {
 			mygo.App.SetActivationPolicy(mygo.ActivationPolicyRegular)
 		}
 		if mainWin == nil || mainWin.IsDestroyed() {
+			titleStyle := mygo.TitleBarHidden
+			if runtime.GOOS == "windows" {
+				titleStyle = mygo.TitleBarDefault
+			}
 			mainWin = mygo.NewWindow(mygo.WindowOptions{
 				Title:         "Colab Tools",
 				Width:         1160,
@@ -42,7 +46,7 @@ func main() {
 				MinWidth:      980,
 				MinHeight:     660,
 				StateKey:      "colab-tools-main-console",
-				TitleBarStyle: mygo.TitleBarHidden,
+				TitleBarStyle: titleStyle,
 				Vibrancy:      mygo.VibrancyUnderWindow,
 				Content:       ui.View(mainUI.View),
 			})

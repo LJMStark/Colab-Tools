@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -138,22 +139,9 @@ func (s *Service) LaunchClaudeTerminal(accountID string) {
 		return
 	}
 	ids := integrations.IdentifiersForAccount(accountID)
-	cmd := fmt.Sprintf("export ANTHROPIC_BASE_URL=%s ANTHROPIC_AUTH_TOKEN=%s ANTHROPIC_MODEL=%s %s=%s && claude",
-		runner.ShellEscapePOSIX(rt.PublicURL),
-		runner.ShellEscapePOSIX(apiKey),
-		runner.ShellEscapePOSIX(rt.ModelAlias),
-		ids.EnvKey,
-		runner.ShellEscapePOSIX(apiKey),
-	)
-	s.mu.RLock()
-	opener := s.terminalOpener
-	s.mu.RUnlock()
-	if opener == nil {
-		opener = openTerminalCommand
-	}
 	go func() {
-		if err := opener(cmd); err != nil {
-			s.ShowToast("没能打开 Claude 终端。这次操作不影响云端计费。请先打开 Mac 的「终端」，再重试。")
+		if err := openClaudeTerminal(rt.PublicURL, rt.ModelAlias, apiKey, ids.EnvKey); err != nil {
+			s.ShowToast("没能打开 Claude 终端。这次操作不影响云端计费。请确认已在本机安装 Claude Code，再重试。")
 		} else {
 			s.ShowToast("已在独立终端安全拉起 Claude Code")
 		}
@@ -202,7 +190,7 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 			return
 		}
 	}
-	shellCmd, reused := buildCloudTerminalShellCmd(s.OSRunner, acc, sockPath, reuseSock, adcPath)
+	shellCmd, reused, launchErr := buildCloudTerminalShellCmd(s.OSRunner, acc, sockPath, reuseSock, adcPath)
 	if reused && adcPath != "" {
 		vault.ShredAndRemove(adcPath)
 	}
@@ -210,14 +198,18 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 	s.mu.RLock()
 	opener := s.terminalOpener
 	s.mu.RUnlock()
-	if opener == nil {
-		opener = openTerminalCommand
+	if launchErr == nil {
+		if opener == nil {
+			launchErr = openCloudTerminalCommand(shellCmd, adcPath)
+		} else {
+			launchErr = opener(shellCmd)
+		}
 	}
-	if err := opener(shellCmd); err != nil {
+	if launchErr != nil {
 		if !reused && adcPath != "" {
 			vault.ShredAndRemove(adcPath)
 		}
-		s.ShowToast("打开云端终端失败。这次操作不影响云端计费。请先打开 Mac 的「终端」，再点「云端终端」重试。")
+		s.ShowToast("打开云端终端失败。这次操作不影响云端计费。请检查本机终端环境，再点「云端终端」重试。")
 		return
 	}
 	if reused {
@@ -822,11 +814,17 @@ func sanitizeLocalOutputFilename(raw string) string {
 		return ""
 	}
 	base = strings.Map(func(r rune) rune {
-		if r == '/' || r == '\\' || r == ':' || r < 32 {
+		if strings.ContainsRune(`/\\:`, r) || r < 32 || (runtime.GOOS == "windows" && strings.ContainsRune(`<>"|?*`, r)) {
 			return '_'
 		}
 		return r
 	}, base)
+	if runtime.GOOS == "windows" {
+		base = strings.TrimRight(base, ". ")
+		if base != "" && !filepath.IsLocal(base) {
+			base = "_" + base
+		}
+	}
 	return base
 }
 
@@ -886,11 +884,12 @@ func (s *Service) resolveLocalDownloadDir() (string, error) {
 		}
 		return s.downloadBaseDir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || strings.TrimSpace(home) == "" {
-		return "", errors.New("无法定位本机下载目录")
+	downloads, err := localDownloadsDir()
+	if err != nil {
+		return "", err
 	}
-	dir := filepath.Join(home, "Downloads", "ColabTools")
+	dir := filepath.Join(downloads, "ColabTools")
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

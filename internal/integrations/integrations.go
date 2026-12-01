@@ -430,16 +430,16 @@ func SyncCCSwitch(
 		autoCompact = 32768
 	}
 	managedEnv := map[string]string{
-		"ANTHROPIC_BASE_URL":                      baseURL,
-		"ANTHROPIC_AUTH_TOKEN":                    apiKey,
-		"ANTHROPIC_MODEL":                         modelAlias,
-		"ANTHROPIC_SMALL_FAST_MODEL":              modelAlias,
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL":           modelAlias,
-		"ANTHROPIC_DEFAULT_SONNET_MODEL":          modelAlias,
-		"ANTHROPIC_DEFAULT_OPUS_MODEL":            modelAlias,
-		"CLAUDE_CODE_DISABLE_1M_CONTEXT":          "1",
-		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":          fmt.Sprintf("%d", contextLimit),
-		"CLAUDE_CODE_AUTO_COMPACT_WINDOW":         fmt.Sprintf("%d", autoCompact),
+		"ANTHROPIC_BASE_URL":                       baseURL,
+		"ANTHROPIC_AUTH_TOKEN":                     apiKey,
+		"ANTHROPIC_MODEL":                          modelAlias,
+		"ANTHROPIC_SMALL_FAST_MODEL":               modelAlias,
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":            modelAlias,
+		"ANTHROPIC_DEFAULT_SONNET_MODEL":           modelAlias,
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":             modelAlias,
+		"CLAUDE_CODE_DISABLE_1M_CONTEXT":           "1",
+		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":           fmt.Sprintf("%d", contextLimit),
+		"CLAUDE_CODE_AUTO_COMPACT_WINDOW":          fmt.Sprintf("%d", autoCompact),
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 	}
 	if gpuLabel == "" {
