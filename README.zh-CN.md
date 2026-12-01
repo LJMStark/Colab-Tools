@@ -4,7 +4,7 @@
 
 # Colab Tools
 
-**帮你自动抢卡、一键部署 H3 视频模型、跑完自动关机省点的 macOS 桌面工具**
+**帮你自动抢卡、一键部署 H3 视频模型、跑完自动关机省点的 Windows 和 macOS 桌面工具**
 
 不用敲命令、不用自己传脚本 · 默认选 H3 原版或 Flash 极速版就能跑 · 不用盯屏：菜单栏实时显示抢卡进度，抢到或没抢到都会弹窗响铃通知 · 聪明配合 Google Drive 不掉盘不白跑 · 也能一键切大模型代理给编程工具用
 
@@ -13,6 +13,7 @@
 [![CI](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LJMStark/Colab-Tools?color=f59e0b&logo=github)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![支持 Apple 芯片和 Intel Mac](https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
+[![Windows x64](https://img.shields.io/badge/Windows-x64%20%7C%20WSL%202-0078D4)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.27%20%2B%20MyGo-00ADD8?logo=go&logoColor=white)](https://github.com/egoist/mygo)
 [![Colab CLI](https://img.shields.io/badge/google--colab--cli-0.8.x-4285F4)](https://github.com/googlecolab/google-colab-cli)
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
@@ -64,7 +65,7 @@
 3. **直接拿软链接挂 Google Drive 读几十 GB 大模型，慢到卡死还动不动掉盘**
    - **Colab Tools 怎么帮**：聪明分工——有 Google Drive 时，开机先把 H3 底座与主权重按需顺序拷到云端本地高速盘（并消除 HF 下载双倍占盘），你放进 `ColabTools/models/` 里的其他模型通过 `extra_model_paths.yaml` 零拷贝直挂立即可见；工作流开机从 `ColabTools/workflows/` 拷入本地高速盘，运行期加锁单向增量备份回 Drive 并在关机前冲刷落盘，同时预装官方 **ComfyUI-Manager v4** 与画布内服务端补模插件，**每生成完一条视频立刻自动写进 Drive 的 `outputs` 文件夹**。不想绑 Drive 也能直接纯云端试跑。
 4. **Colab 网页一关就断连，原生代理开 ComfyUI 动不动黑屏**
-   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。默认使用 `127.0.0.1:8188`，端口被占用时会自动换一个可用的本机端口。纯 Go 零依赖打包（每个 ZIP 约 10 MB，无 Electron），在 **macOS** 上轻量顺滑。
+   - **Colab Tools 怎么帮**：装好 ComfyUI 后，自动通过**本机加密通道**帮你弹出浏览器直接用——不暴露任何无认证公网链接，也不会黑屏断流。默认使用 `127.0.0.1:8188`，端口被占用时会自动换一个可用的本机端口。纯 Go 零依赖打包（每个 ZIP 约 10 MB，无 Electron），提供 **Windows 和 macOS** 原生界面。
 
 ---
 
@@ -80,17 +81,29 @@
 ## 下载与使用
 
 ### 准备条件
+- **Windows 11 x64**（Intel 或 AMD 处理器），通过 **WSL 2 和 Ubuntu 24.04** 运行 Google 官方工具。
 - **macOS 14 或更高版本**，支持 Apple 芯片和 Intel 处理器的 Mac。
 - 首次打开会检查**官方 Google Colab 工具**，缺少时可以一键安装。Intel 版会给应用单独安装所需的 Python 环境。
 
 ### 方式一：直接下载安装包（推荐）
 
-点左上角的苹果菜单，打开「关于本机」，按显示的芯片选择安装包。
+Windows 用户打开「设置 → 系统 → 系统信息」查看系统类型。Mac 用户打开苹果菜单中的「关于本机」查看芯片。
 
-| 「关于本机」显示的内容 | v0.3.33 安装包 |
+| 电脑类型 | v0.3.34 安装包 |
 | --- | --- |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-x86_64.zip) |
+| Windows 11，基于 x64 的处理器 | [下载 Windows x64 版 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-Windows-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-macOS-x86_64.zip) |
+
+**Windows 安装**
+
+1. 将 ZIP 解压到准备长期使用的文件夹，双击 `Colab Tools.exe`。
+2. 如果开箱向导提示缺少 Ubuntu，在管理员 PowerShell 中执行 `wsl --install -d Ubuntu-24.04`，按提示重启。首次打开 Ubuntu 24.04 并创建 Linux 用户，然后回到应用点「重新体检」。
+3. 点向导中的按钮安装 Google 官方工具并绑定账号。下载的成片保存在 Windows「下载」下的 `ColabTools` 文件夹。更新时先完成正在执行的任务，从系统托盘退出应用，再用新版本替换原来的 EXE。
+
+[微软 WSL 安装指南](https://learn.microsoft.com/zh-cn/windows/wsl/install)
+
+**Mac 安装**
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。
 2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点左上角 **云端电源发光圆钮（点击开机）** 就行。
@@ -115,7 +128,7 @@ chmod +x scripts/package.sh
 ## 安全与合规承诺
 
 - **全部走 Google 官方 `google-colab-cli`**：开机、停机、查点数、SSH 加密通道（`colab ssh --proxy-mode`）和打开网页都调用官方命令，不碰任何私密接口。
-- **凭证绝不明文落盘**：多账号授权与密钥都加密存在 macOS 钥匙串，用完的临时文件随机覆写清零删除。
+- **账号凭证**保存在 macOS 钥匙串或 Windows 凭据管理器。命令运行期间的临时登录文件仅向当前用户及必要的系统账户开放，用完后覆写并删除。
 - **前两轮自动冲刺与防重复计费护栏**：标准排队最多 **8 轮 / 30 分钟**（前两轮 `30–60s` / `60–90s` 自动冲刺，随后 `90–180s`；持续守候 `4–6 分钟/轮`），给足 `180s/240s` 慢分配超时保护，遇超时或断连自动三次只读核账防止开出双机，支持「开机请求代理」与「去网页试试」；遇真实 `429` 限流立即冷静保护（至少 15 分钟，遵从更长 `Retry-After`）。请遵守 [Google Colab 官方服务条款](https://research.google.com/colaboratory/faq.html)，切勿用多账号绕过免费配额。详情见 [SECURITY.md](SECURITY.md)。
 
 ---

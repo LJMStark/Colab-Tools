@@ -28,10 +28,13 @@ func TestWindowsWSL(t *testing.T) {
 		rep = result.Report
 	}
 	if !rep.ColabInstalled {
+		if os.Getenv("COLAB_TOOLS_TEST_WSL_INSTALL") == "1" {
+			t.Fatal("required WSL CLI unavailable")
+		}
 		t.Skip("requires the official Colab CLI in Ubuntu 24.04")
 	}
 	ticket, err := colab.NewEngine(r, nil).BeginOfficialOAuthFlow(ctx)
-	if err != nil || !strings.HasPrefix(ticket.AuthURL, "https://accounts.google.com/") {
+	if err != nil || ticket == nil || !strings.HasPrefix(ticket.AuthURL, "https://accounts.google.com/") {
 		t.Fatalf("Google sign-in initialization failed: %v", err)
 	}
 	t.Logf("Ubuntu CLI %s initialized Google sign-in", rep.ColabVersion)

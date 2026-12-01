@@ -110,7 +110,9 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 		cliDetail := "未检测到 colab 命令，可点击下方按钮自动为你安装"
-		if vs.CLIInstalled {
+		if env.RecommendedMethod.ManualOnly() {
+			cliDetail = "完成下方 Ubuntu 设置后即可安装 Google Colab 工具"
+		} else if vs.CLIInstalled {
 			ver := ""
 			if env.ColabVersion != "" {
 				ver = " v" + env.ColabVersion
@@ -140,7 +142,7 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 		if !vs.CLIInstalled {
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 			ui.Column(c).FillWidth().Gap(12).Children(func() {
-				ui.Text(c, "✦ 自动安装方案："+env.RecommendedMethod.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				ui.Text(c, env.RecommendedMethod.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 
 				ui.Column(c).FillWidth().Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
 					ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -566,6 +567,17 @@ func ExportEnvSnippet(kind CopyProtocolKind, baseURL, modelAlias, apiKey, envKey
 		safeEnv = "COLAB_TOOLS_API_KEY"
 	}
 	useSecret := includeRawSecret && strings.TrimSpace(apiKey) != ""
+	if runtime.GOOS == "windows" {
+		quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+		secret := "<your-colab-api-key>"
+		if useSecret {
+			secret = apiKey
+		}
+		if kind == ProtocolOpenAI {
+			return fmt.Sprintf("$env:%s = %s\n$env:OPENAI_BASE_URL = %s\n$env:OPENAI_API_KEY = $env:%s", safeEnv, quote(secret), quote(OpenAIBaseURL(baseURL)), safeEnv)
+		}
+		return fmt.Sprintf("$env:%s = %s\n$env:ANTHROPIC_BASE_URL = %s\n$env:ANTHROPIC_AUTH_TOKEN = $env:%s\n$env:ANTHROPIC_MODEL = %s", safeEnv, quote(secret), quote(strings.TrimRight(strings.TrimSpace(baseURL), "/")), safeEnv, quote(modelAlias))
+	}
 	switch kind {
 	case ProtocolOpenAI:
 		keyLine := fmt.Sprintf("export %s='<your-colab-api-key>'", safeEnv)

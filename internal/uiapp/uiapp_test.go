@@ -1349,7 +1349,8 @@ func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
 	svc.UpdateClient = &updater.Client{
 		LatestReleaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
-		Platform:         "darwin", Arch: "arm64",
+		Platform:         "darwin",
+		Arch:             "arm64",
 	}
 	svc.UpdateInstaller = func(_ context.Context, _ updater.ReleaseInfo, onProg func(int64, int64)) error {
 		onProg(100, 100)

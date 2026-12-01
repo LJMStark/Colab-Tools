@@ -40,8 +40,10 @@ func openClaudeTerminal(baseURL, model, key, envKey string) error {
 	if err != nil {
 		return err
 	}
-	shell := filepath.Join(system, "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.Command(shell, "-NoLogo", "-NoProfile", "-NoExit", "-Command", "claude")
+	if _, err := exec.LookPath("claude"); err != nil {
+		return err
+	}
+	cmd := exec.Command(filepath.Join(system, "cmd.exe"), "/d", "/k", "claude")
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NEW_CONSOLE}
 	cmd.Env = append(os.Environ(), "ANTHROPIC_BASE_URL="+baseURL, "ANTHROPIC_MODEL="+model, "ANTHROPIC_AUTH_TOKEN="+key, envKey+"="+key)
 	if err := cmd.Start(); err != nil {

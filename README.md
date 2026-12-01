@@ -4,7 +4,7 @@
 
 # Colab Tools
 
-**One-click H3 video model deployment, polite GPU queueing, and auto-shutdown money saver for Google Colab on macOS.**
+**One-click H3 video model deployment, polite GPU queueing, and auto-shutdown money saver for Google Colab on Windows and macOS.**
 
 No manual scripts or terminal juggling · Pick **H3 Original** or **H3 Flash** (or any custom weight) and click Start · Smart Google Drive copy & real-time output backup · No babysitting: live queue progress in the menu bar, plus sound & popup notifications when allocated, ready, or stopped · Also switches cleanly to LLM proxy mode for coding tools.
 
@@ -13,6 +13,7 @@ No manual scripts or terminal juggling · Pick **H3 Original** or **H3 Flash** (
 [![CI](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LJMStark/Colab-Tools?color=f59e0b&logo=github)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![macOS on Apple silicon and Intel](https://img.shields.io/badge/macOS-Apple%20silicon%20%7C%20Intel-111827?logo=apple&logoColor=white)](https://github.com/LJMStark/Colab-Tools/releases/latest)
+[![Windows x64](https://img.shields.io/badge/Windows-x64%20%7C%20WSL%202-0078D4)](https://github.com/LJMStark/Colab-Tools/releases/latest)
 [![Go](https://img.shields.io/badge/Go-1.27%20%2B%20MyGo-00ADD8?logo=go&logoColor=white)](https://github.com/egoist/mygo)
 [![Colab CLI](https://img.shields.io/badge/google--colab--cli-0.8.x-4285F4)](https://github.com/googlecolab/google-colab-cli)
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
@@ -64,7 +65,7 @@ Renting A100 / G4 / H100 GPUs through Google Colab is great value for running vi
 3. **Symlinking 20GB+ weights straight from Google Drive FUSE causes stalls and disconnects**
    - **How Colab Tools helps**: When Google Drive is enabled, Colab Tools sequentially copies active H3 base weights onto the VM's fast local NVMe SSD (`rsync -ahW`) with zero double-copy HF downloads, mounts your custom `ColabTools/models/` subfolders zero-copy via `extra_model_paths.yaml`, seeds workflows on boot and backs up changes incrementally to `ColabTools/workflows/` (`flock`-guarded, plus pre-shutdown flush), pre-installs **ComfyUI-Manager v4** + **Workflow Models Downloader** for in-canvas missing model/node downloads, and **writes every finished video clip straight to Drive `outputs/`**. You can also turn Drive off for quick cloud-only trials.
 4. **Colab tabs drop connections and native port proxy breaks ComfyUI WebSockets**
-   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. The tunnel listens only on `127.0.0.1`. It defaults to port `8188` and picks another available local port if needed. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), fast and lightweight on **macOS**.
+   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. The tunnel listens only on `127.0.0.1`. It defaults to port `8188` and picks another available local port if needed. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), with a native desktop on **Windows and macOS**.
 
 ---
 
@@ -80,17 +81,29 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 ## Download & Install
 
 ### Prerequisites
+- **Windows 11 x64** (Intel or AMD) with **WSL 2 and Ubuntu 24.04** for the official Google CLI.
 - **macOS 14 or later** on an Apple silicon or Intel Mac.
 - The first-launch wizard checks for the **official Google Colab CLI** and installs it if needed. On Intel Macs it sets up a private Python environment for the app.
 
 ### Option 1: Download Prebuilt App (Recommended)
 
-Open **Apple menu → About This Mac** to choose your download.
+On Windows, check **Settings → System → About → System type**. On a Mac, open **Apple menu → About This Mac**.
 
-| What you see | v0.3.33 download |
+| What you see | v0.3.34 download |
 | --- | --- |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.33/Colab-Tools-v0.3.33-macOS-x86_64.zip) |
+| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-Windows-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.34/Colab-Tools-v0.3.34-macOS-x86_64.zip) |
+
+**Windows installation**
+
+1. Extract the ZIP to a folder you want to keep. Open `Colab Tools.exe`.
+2. If the setup wizard requests Ubuntu, open PowerShell as administrator and run `wsl --install -d Ubuntu-24.04`. Restart if prompted, then open Ubuntu 24.04 once to create your Linux user. Return to the app and click **重新体检** to check again.
+3. Install the official CLI from the wizard and sign in to Google. Finished clips download to your Windows Downloads folder under `ColabTools`. For upgrades, finish any active tasks, quit from the system tray and replace the executable with the new release.
+
+[Microsoft WSL installation guide](https://learn.microsoft.com/windows/wsl/install)
+
+**Mac installation**
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it (future updates download and verify silently in the background; click **Restart to update** in the top-right corner when ready without stopping running cloud GPUs).
 2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-left **Cloud Power orb** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
@@ -111,7 +124,7 @@ chmod +x scripts/package.sh
 ## Security & Official Policy Compliance
 
 - **Strictly Official CLI Execution**: Runtime start/stop, quota checks, SSH tunnels (`colab ssh --proxy-mode`), and browser links all call official `google-colab-cli` commands.
-- **System Credential Vault**: Multi-account OAuth2 credentials and keys stay encrypted in macOS Keychain, using `0600` shredded ephemeral files during execution.
+- **System Credential Vault**: Multi-account OAuth2 credentials and keys stay encrypted in macOS Keychain or Windows Credential Manager. Temporary login files use user-only permissions on macOS and a restricted access control list on Windows. They are overwritten and removed after use.
 - **Smart Sprint Queue & Anti-Duplicate Guardrails**: Auto-sprints the first 2 rounds (`30–60s` → `60–90s`, then `90–180s`; up to 8 rounds / 30 min, or `4–6 min` in persistent wait mode) with full `180s/240s` slow-allocation budgets, bounded reconciliation on uncertain timeouts to prevent duplicate paid runtimes, optional provision-only proxy routing, and strict `429` cooldown enforcement (honoring longer `Retry-After`). Please follow the [Google Colab FAQ & Terms of Service](https://research.google.com/colaboratory/faq.html). See [SECURITY.md](SECURITY.md) for full details.
 
 ---

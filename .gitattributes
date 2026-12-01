@@ -1,0 +1,2 @@
+# These scripts are embedded in the Windows executable and executed by Linux.
+*.sh text eol=lf

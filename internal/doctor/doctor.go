@@ -125,8 +125,13 @@ type Report struct {
 
 func (r Report) PackageManagerSummary() string {
 	if runtime.GOOS == "windows" {
-		if r.RecommendedMethod.ManualOnly() {
-			return r.RecommendedMethod.DisplayTitle()
+		switch r.RecommendedMethod {
+		case MethodWSLRequired:
+			return "尚未找到可运行的 Ubuntu 24.04"
+		case MethodWSLVersion:
+			return "Ubuntu 24.04 正在使用 WSL 1"
+		case MethodWSLPackages:
+			return "Ubuntu 中缺少 SSH 或下载工具"
 		}
 		return "Ubuntu 24.04 已就绪，Colab 工具在 WSL 2 中运行"
 	}

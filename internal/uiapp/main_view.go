@@ -822,7 +822,7 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			countdown = fmt.Sprintf("暂未有货，%02d:%02d 后自动再试下一轮", rem/60, rem%60)
 		}
 		headline := fmt.Sprintf("自动排队抢卡中 · 第 %d/%d 轮（%s）· %s", rt.Phase.QueueAttempt, rt.Phase.QueueMax, rt.Phase.TargetsSummary, countdown)
-		subline := "可以关掉或切走窗口去忙别的，顶部菜单栏会实时显示进度，抢到/装好或未抢到都会弹窗响铃通知你。"
+		subline := "可以关掉或切走窗口去忙别的，菜单栏或系统托盘会实时显示进度，抢到/装好或未抢到都会弹窗响铃通知你。"
 		if rt.Phase.QueuePersistent {
 			maxH := rt.Phase.QueueMaxHours
 			if maxH <= 0 {

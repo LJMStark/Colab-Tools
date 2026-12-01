@@ -74,7 +74,8 @@ func TestCheckLatestAndDownloadVerifySHA256(t *testing.T) {
 	cli := &Client{
 		LatestReleaseURL: srv.URL + "/releases/latest",
 		HTTPClient:       srv.Client(),
-		Platform:         "darwin", Arch: "arm64",
+		Platform:         "darwin",
+		Arch:             "arm64",
 	}
 	info, hasUpdate, err := cli.CheckLatest(context.Background(), "0.3.29")
 	if err != nil {

@@ -3,6 +3,12 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.34] - 2026-12-01
+
+- 新增 Windows 11 x64 便携版。解压后打开 `Colab Tools.exe`，向导会检查 WSL 2 和 Ubuntu 24.04，并引导安装 Google 官方 Colab CLI。
+- Windows 版支持系统托盘、Google 账号绑定、本机 SSH 隧道、Drive 授权、成片下载和编程工具接入。凭证保存在 Windows 凭据管理器，更新入口指向对应的 GitHub Release。
+- Windows CI 从发行 ZIP 启动主窗口、检查渲染，并在 Ubuntu 中安装官方 CLI、验证 Google 登录链接和跨系统文件访问。
+
 ## [0.3.33] - 2026-12-01
 
 ### Bug Fixes

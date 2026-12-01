@@ -61,7 +61,8 @@ func TestAutoUpdateCheckSkipAndManualRecheck(t *testing.T) {
 	svc.UpdateClient = &updater.Client{
 		LatestReleaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
-		Platform:         "darwin", Arch: "arm64",
+		Platform:         "darwin",
+		Arch:             "arm64",
 	}
 
 	// 1. Background check discovers newer release
@@ -535,7 +536,8 @@ func TestSeamlessBackgroundStageReadyAndInstantRestart(t *testing.T) {
 	svc.UpdateClient = &updater.Client{
 		LatestReleaseURL: srv.URL,
 		HTTPClient:       srv.Client(),
-		Platform:         "darwin", Arch: "arm64",
+		Platform:         "darwin",
+		Arch:             "arm64",
 	}
 
 	var installerCalls atomic.Int32

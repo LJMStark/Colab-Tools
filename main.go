@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sync/atomic"
 
+	"github.com/LJMStark/Colab-Tools/assets"
 	"github.com/LJMStark/Colab-Tools/internal/app"
 	"github.com/LJMStark/Colab-Tools/internal/uiapp"
 	"github.com/egoist/mygo"
@@ -36,8 +37,10 @@ func main() {
 		}
 		if mainWin == nil || mainWin.IsDestroyed() {
 			titleStyle := mygo.TitleBarHidden
+			vibrancy := mygo.VibrancyUnderWindow
 			if runtime.GOOS == "windows" {
 				titleStyle = mygo.TitleBarDefault
+				vibrancy = mygo.VibrancyNone
 			}
 			mainWin = mygo.NewWindow(mygo.WindowOptions{
 				Title:         "Colab Tools",
@@ -47,7 +50,7 @@ func main() {
 				MinHeight:     660,
 				StateKey:      "colab-tools-main-console",
 				TitleBarStyle: titleStyle,
-				Vibrancy:      mygo.VibrancyUnderWindow,
+				Vibrancy:      vibrancy,
 				Content:       ui.View(mainUI.View),
 			})
 			mainWin.OnClose(func(e *mygo.CloseEvent) {
@@ -73,7 +76,9 @@ func main() {
 			return
 		}
 		st := svc.TrayLiveStatus()
-		_ = tray.SetIcon(uiapp.TrayIconPNG(st.RunningCount > 0), true)
+		if runtime.GOOS == "darwin" {
+			_ = tray.SetIcon(uiapp.TrayIconPNG(st.RunningCount > 0), true)
+		}
 
 		var title string
 		var tooltip string
@@ -236,10 +241,14 @@ func main() {
 		}
 
 		var err error
+		icon := uiapp.TrayIconPNG(false)
+		if runtime.GOOS == "windows" {
+			icon = assets.AppIconPNG
+		}
 		tray, err = mygo.NewTray(mygo.TrayOptions{
 			ID:             "colab-tools-status-tray",
-			Icon:           uiapp.TrayIconPNG(false),
-			IconIsTemplate: true,
+			Icon:           icon,
+			IconIsTemplate: runtime.GOOS == "darwin",
 			ToolTip:        "Colab Tools v" + app.AppVersion,
 		})
 		if err == nil {

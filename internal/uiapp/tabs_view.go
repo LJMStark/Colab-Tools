@@ -887,7 +887,11 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 							})
 						}
 					})
-					ui.Text(c, "仅作用于向 Google 申请开机（留空沿用系统默认网络，不影响 SSH / ComfyUI / 大模型通道）；亚太连续没货时可指向本机欧美代理端口").FontSize(11).TextColor(pal.TextMuted)
+					hint := "仅作用于向 Google 申请开机（留空沿用系统默认网络，不影响 SSH / ComfyUI / 大模型通道）；亚太连续没货时可指向本机欧美代理端口"
+					if runtime.GOOS == "windows" {
+						hint = "仅用于申请开机，代理地址需要能从 Ubuntu 访问。留空使用默认网络。"
+					}
+					ui.Text(c, hint).FontSize(11).TextColor(pal.TextMuted)
 					if m.ProvisionProxyErr != "" {
 						ui.Text(c, "⚠ "+m.ProvisionProxyErr).FontSize(11.5).TextColor(pal.Coral)
 					}

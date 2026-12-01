@@ -17,12 +17,14 @@ chmod +x scripts/package.sh
 
 The script builds for the current Mac by default. To package for another Mac, use `--arch=arm64` for Apple silicon or `--arch=x86_64` for Intel. Each ZIP contains one architecture.
 
-CI builds on both architectures, extracts each ZIP, verifies the app signature, and opens the main window. The Intel job also runs the bundled first-time installer and checks that the official Colab CLI can generate a Google sign-in URL. See the [macOS CI workflow](.github/workflows/ci.yml).
+On Windows x64, run `.\scripts\package-windows.ps1` in PowerShell. The ZIP contains the native desktop executable. Install WSL 2 with `wsl --install -d Ubuntu-24.04`, initialize Ubuntu once, then use the app’s environment check to install the official Linux CLI. Windows CI launches the archived executable and exercises Google sign-in initialization, subprocess cancellation and file access in Ubuntu.
+
+Mac CI builds on both architectures, extracts each ZIP, verifies the app signature, and opens the main window. The Intel job also runs the bundled first-time installer and checks that the official Colab CLI can generate a Google sign-in URL. See the [CI workflow](.github/workflows/ci.yml).
 
 ## Coding Guidelines
 
 1. **Official CLI Only**: Never add private/undocumented Colab web endpoints, cookie scrapers, or fake kernel keepalive loops.
-2. **Privacy & Safety**: Never persist plaintext tokens or API keys outside macOS Keychain; validate all remote values through `internal/core` sanitizers before passing to subprocesses.
+2. **Privacy & Safety**: Never persist plaintext tokens or API keys outside the system credential vault; validate all remote values through `internal/core` sanitizers before passing to subprocesses.
 3. **Verify Before PR**:
    - Run `GOTOOLCHAIN=auto go vet ./...`, `GOTOOLCHAIN=auto go tool mygo vet .`, and `GOTOOLCHAIN=auto go test -race ./...` and ensure all tests pass.
    - Verify LLM script parity (`cmp -s scripts/templates/llm-proxy.sh scripts/remote/start_server.sh`) and run shell syntax checks one file at a time (never `bash -n a.sh b.sh`, which only checks the first file):

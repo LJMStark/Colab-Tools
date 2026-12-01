@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.3.27)"
+        description: "Release tag to publish (e.g. v0.3.34)"
         required: true
         type: string
 
@@ -12,7 +12,27 @@ permissions:
   contents: write
 
 jobs:
+  package-windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Build the Windows archive from the tag
+        run: ./scripts/package-windows.ps1
+      - name: Check the archived Windows desktop
+        run: ./scripts/smoke-windows.ps1 -Archive (Get-ChildItem build/*-Windows-x86_64.zip).FullName -Destination "$env:RUNNER_TEMP/Colab Tools Smoke"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: build/Colab-Tools-${{ inputs.tag }}-Windows-x86_64.zip
+          if-no-files-found: error
+
   release-macos:
+    needs: package-windows
     runs-on: macos-15
     env:
       GOTOOLCHAIN: auto
@@ -43,7 +63,11 @@ jobs:
           ./scripts/package.sh --mac --arch=arm64 --zip
           ./scripts/package.sh --mac --arch=x86_64 --zip
 
-      - name: Publish both macOS ZIPs together
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: build
+      - name: Publish all three release archives
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
@@ -52,3 +76,4 @@ jobs:
           files: |
             build/Colab-Tools-${{ inputs.tag }}-macOS-arm64.zip
             build/Colab-Tools-${{ inputs.tag }}-macOS-x86_64.zip
+            build/Colab-Tools-${{ inputs.tag }}-Windows-x86_64.zip
