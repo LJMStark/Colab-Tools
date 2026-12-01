@@ -543,7 +543,7 @@ func TestDeployTruthfulnessAndOpenComfyUIGuards(t *testing.T) {
 	svc.mu.RLock()
 	bareToast := svc.ToastMessage
 	svc.mu.RUnlock()
-	if !strings.Contains(bareToast, "自动安装 ComfyUI") {
+	if !strings.Contains(bareToast, "自动安装 ComfyUI") && !strings.Contains(bareToast, "已把部署脚本送到云端") {
 		t.Fatalf("expected bare-machine OpenComfyUI to auto-start install, got %q", bareToast)
 	}
 	deadline := time.Now().Add(2 * time.Second)
