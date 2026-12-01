@@ -4,7 +4,7 @@ Thank you for your interest in improving **Colab Tools**!
 
 ## Development Setup
 
-- macOS 14.0+ with Go (`GOTOOLCHAIN=auto` manages Go 1.27+ automatically; `CGO_ENABLED=0`)
+- Build on macOS 14+ or Windows 11 x64 with Go. Use WSL 2 with Ubuntu 24.04 to run the official CLI and Windows integration tests. The desktop build uses `CGO_ENABLED=0` and `GOTOOLCHAIN=auto` selects Go 1.27+.
 - The first-launch wizard installs the official `google-colab-cli`. On an Intel Mac it uses a private conda-forge Python environment for current Intel cryptography binaries and installs the Google CLI from PyPI.
 
 ```bash
