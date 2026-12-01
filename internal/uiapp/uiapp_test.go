@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1396,7 +1397,11 @@ func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
 	// 3. Settings page displays Application Update card with ready status + skip & restart buttons
 	svc.SetSection(app.SectionSettings)
 	tSet := ui.NewTester(m.View, 1160, 1100)
-	for _, want := range []string{"应用更新", "自动检查并在后台准备更新", "立即检查更新", "v9.9.9 已下载并验签就绪", "重启以安装更新", "跳过此版本"} {
+	label := "自动检查并在后台准备更新"
+	if runtime.GOOS == "windows" {
+		label = "自动检查更新"
+	}
+	for _, want := range []string{"应用更新", label, "立即检查更新", "v9.9.9 已下载并验签就绪", "重启以安装更新", "跳过此版本"} {
 		if !tSet.HasText(want) {
 			t.Fatalf("expected settings update card text %q, got %q", want, tSet.Texts())
 		}

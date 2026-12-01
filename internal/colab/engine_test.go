@@ -106,7 +106,7 @@ func TestListRemoteTempVideosReportsPartialScan(t *testing.T) {
 	acc := core.NewDefaultAccountProfile("Media", "media@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
 	engine := colab.NewEngine(&mockRunner{onShellOpts: func(_ string, opts runner.RunOptions) runner.Result {
 		// Redirect both cloud output directories to the temporary fixture.
-		script := strings.ReplaceAll(opts.Stdin, `"/content/`, fmt.Sprintf(`"%s/`, root))
+		script := strings.ReplaceAll(opts.Stdin, `"/content/`, fmt.Sprintf(`"%s/`, filepath.ToSlash(root)))
 		cmd := exec.Command(python, "-")
 		cmd.Stdin = strings.NewReader(script)
 		out, err := cmd.CombinedOutput()
@@ -595,7 +595,10 @@ done
 	if err := os.WriteFile(noisyColab, []byte(noisyScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	dr.colabExe = noisyColab
+	dr.colabExe, err = runner.CLIPath(t.Context(), noisyColab)
+	if err != nil {
+		t.Fatal(err)
+	}
 	dr.mounted = false
 	skipCtx, skipCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer skipCancel()

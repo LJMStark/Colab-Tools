@@ -224,6 +224,7 @@ func TestCheckLatestFallbackChecksumFileAndRejectMissingSHA256(t *testing.T) {
 	cli := &Client{
 		LatestReleaseURL: srv.URL + "/releases/latest",
 		HTTPClient:       srv.Client(),
+		Platform:         "darwin",
 		Arch:             "amd64",
 	}
 	info, hasUpdate, err := cli.CheckLatest(context.Background(), "0.3.29")
