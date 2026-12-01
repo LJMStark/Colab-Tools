@@ -101,9 +101,16 @@ func TestWindowsShortPathsEndToEnd(t *testing.T) {
 		}
 		t.Skip("8.3 aliases are disabled on this volume")
 	}
+	// Runner %TEMP% itself may already contain an 8.3 segment (e.g. RUNNER~1).
+	longBuf := make([]uint16, 32768)
+	longN, err := windows.GetLongPathName(ptr, &longBuf[0], uint32(len(longBuf)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantLongDir := windows.UTF16ToString(longBuf[:longN])
 	got, err := normalizeWindowsPath(filepath.Join(short, "new", "output.mp4"))
-	if err != nil || !strings.EqualFold(got, filepath.Join(longDir, "new", "output.mp4")) {
-		t.Fatalf("future path: %q %v", got, err)
+	if err != nil || strings.Contains(got, "~") || !strings.EqualFold(got, filepath.Join(wantLongDir, "new", "output.mp4")) {
+		t.Fatalf("future path: %q (want %q) %v", got, filepath.Join(wantLongDir, "new", "output.mp4"), err)
 	}
 	t.Setenv("TMP", short)
 	t.Setenv("TEMP", short)

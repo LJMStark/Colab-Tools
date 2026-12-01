@@ -1699,6 +1699,7 @@ func TestStopSessionFlushesWorkspaceAndOpenCloudTerminal(t *testing.T) {
 		}
 	}
 	svc.Engine = colab.NewEngine(fr, svc.Vault)
+	svc.OSRunner = nil // Isolate unit test from host colab CLI installation.
 
 	acc := core.NewDefaultAccountProfile("FlushAcc", "flush@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
 	acc.SessionName = "colab-flush"
