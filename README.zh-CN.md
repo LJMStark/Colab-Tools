@@ -103,6 +103,13 @@ Windows 用户打开「设置 → 系统 → 系统信息」查看系统类型�
 
 [微软 WSL 安装指南](https://learn.microsoft.com/zh-cn/windows/wsl/install)
 
+<details>
+<summary>Windows 首次启动向导</summary>
+
+![Windows 首次启动向导](docs/images/preview-windows-onboarding.png)
+
+</details>
+
 **Mac 安装**
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。

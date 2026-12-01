@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"github.com/LJMStark/Colab-Tools/internal/core"
-	"github.com/LJMStark/Colab-Tools/internal/runner"
 	"os/exec"
 	"path"
 	"runtime"
 	"strings"
+
+	"github.com/LJMStark/Colab-Tools/internal/colab"
+	"github.com/LJMStark/Colab-Tools/internal/core"
+	"github.com/LJMStark/Colab-Tools/internal/runner"
 )
 
 func sshControlSocketPath(accountID, sessionName string) string {
@@ -19,6 +21,10 @@ func sshControlSocketPath(accountID, sessionName string) string {
 }
 
 func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile, sockPath string, reuseSock bool, adcPath string) (string, bool, error) {
+	auth, err := colab.AuthArgs(context.Background(), profile)
+	if err != nil {
+		return "", false, err
+	}
 	if reuseSock && sockPath != "" {
 		return fmt.Sprintf("ssh -t -S %s -o ControlMaster=no -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@colab",
 			runner.ShellEscapePOSIX(sockPath)), true, nil
@@ -30,16 +36,7 @@ func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile,
 			colabPath = p
 		}
 	}
-	args := []string{colabPath}
-	if profile.AuthMode == core.AuthIsolatedVaultADC {
-		cfg, err := runner.CLIPath(context.Background(), profile.IsolatedConfigFilePath())
-		if err != nil {
-			return "", false, err
-		}
-		args = append(args, "--auth=adc", "--config", cfg)
-	} else {
-		args = append(args, "--auth=oauth2")
-	}
+	args := append([]string{colabPath}, auth...)
 	args = append(args, "ssh", "-s", profile.SessionName)
 	if runtime.GOOS == "windows" {
 		key, err := ensureLocalSSHKey()
@@ -78,6 +75,10 @@ trap 'exit 143' TERM
 }
 
 func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, localPort, remotePort int, adcPath string) (*exec.Cmd, *tunnelStderrBuffer, error) {
+	auth, err := colab.AuthArgs(context.Background(), profile)
+	if err != nil {
+		return nil, nil, err
+	}
 	colabPath := "colab"
 	if r != nil {
 		if p := r.LookPath("colab"); p != "" {
@@ -91,16 +92,7 @@ func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, loca
 	removeSSHControlSocket(profile.ID, profile.SessionName)
 	sockPath := sshControlSocketPath(profile.ID, profile.SessionName)
 
-	proxyArgs := []string{colabPath}
-	if profile.AuthMode == core.AuthIsolatedVaultADC {
-		cfg, err := runner.CLIPath(context.Background(), profile.IsolatedConfigFilePath())
-		if err != nil {
-			return nil, nil, err
-		}
-		proxyArgs = append(proxyArgs, "--auth=adc", "--config", cfg)
-	} else {
-		proxyArgs = append(proxyArgs, "--auth=oauth2")
-	}
+	proxyArgs := append([]string{colabPath}, auth...)
 	proxyArgs = append(proxyArgs, "ssh", "--proxy-mode", "-s", profile.SessionName)
 	if keyPath != "" {
 		proxyArgs = append(proxyArgs, "--identity", keyPath)
@@ -138,10 +130,11 @@ func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, loca
 	if adcPath != "" {
 		extra["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
 	}
-	cmd := runner.CommandContext(context.Background(), "ssh", sshArgs, extra)
+	cmd, release := runner.CommandContext(context.Background(), "ssh", sshArgs, extra)
 	errBuf := &tunnelStderrBuffer{}
 	cmd.Stderr = errBuf
 	if err := cmd.Start(); err != nil {
+		release()
 		return nil, errBuf, err
 	}
 	return cmd, errBuf, nil

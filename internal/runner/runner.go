@@ -109,7 +109,8 @@ func runProcessGroup(parentCtx context.Context, name string, args []string, opts
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	cmd := CommandContext(context.Background(), name, args, opts.ExtraEnv)
+	cmd, release := CommandContext(context.Background(), name, args, opts.ExtraEnv)
+	defer release()
 
 	outBuf := &boundedBuffer{limit: MaxPipeBytes}
 	errBuf := &boundedBuffer{limit: MaxPipeBytes}
@@ -175,7 +176,8 @@ func runStreamingProcessGroup(parentCtx context.Context, name string, args []str
 	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
-	cmd := CommandContext(context.Background(), name, args, nil)
+	cmd, release := CommandContext(context.Background(), name, args, nil)
+	defer release()
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw

@@ -58,14 +58,15 @@ func killProcessGroup(cmd *exec.Cmd) {
 // CLIPath returns a local path in the filesystem namespace of the official CLI.
 func CLIPath(_ context.Context, path string) (string, error) { return path, nil }
 
-// CommandContext starts POSIX programs directly on macOS and inside Ubuntu on Windows.
-func CommandContext(ctx context.Context, name string, args []string, extra map[string]string) *exec.Cmd {
+// CommandContext prepares a POSIX command and returns the launch-resource cleanup.
+func CommandContext(ctx context.Context, name string, args []string, extra map[string]string) (*exec.Cmd, func()) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = BaseEnvironment(extra)
 	configureProcessGroup(cmd)
 	cmd.Cancel = func() error { killProcessGroup(cmd); return nil }
-	return cmd
+	return cmd, func() {}
 }
+
 func userToolDirs() []string {
 	home, _ := os.UserHomeDir()
 	dirs := []string{filepath.Join(home, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"}

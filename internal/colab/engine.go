@@ -110,12 +110,13 @@ func NewEngine(r runner.Runner, v *vault.Vault) *Engine {
 	return &Engine{Runner: r, Vault: v}
 }
 
-func (e *Engine) colabPrefixArgs(ctx context.Context, profile core.AccountProfile) ([]string, error) {
+// AuthArgs selects the same account and private session file for every official CLI entry point.
+func AuthArgs(ctx context.Context, profile core.AccountProfile) ([]string, error) {
 	switch profile.AuthMode {
 	case core.AuthIsolatedVaultADC:
 		args := []string{"--auth=adc"}
 		if cfg := profile.IsolatedConfigFilePath(); cfg != "" {
-			if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
+			if err := vault.EnsurePrivateDir(filepath.Dir(cfg)); err != nil {
 				return nil, err
 			}
 			cfg, err := runner.CLIPath(ctx, cfg)
@@ -137,7 +138,7 @@ func (e *Engine) RunColab(ctx context.Context, profile core.AccountProfile, subA
 }
 
 func (e *Engine) RunColabWithEnv(ctx context.Context, profile core.AccountProfile, subArgs []string, stdin string, timeout time.Duration, extraEnv map[string]string) runner.Result {
-	prefix, err := e.colabPrefixArgs(ctx, profile)
+	prefix, err := AuthArgs(ctx, profile)
 	if err != nil {
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
@@ -1659,7 +1660,7 @@ func (e *Engine) runInteractiveDriveMount(
 	checkPy string,
 	onAuthRequired func(authURL string) (proceed bool),
 ) (bool, string) {
-	prefix, err := e.colabPrefixArgs(ctx, profile)
+	prefix, err := AuthArgs(ctx, profile)
 	if err != nil {
 		return false, err.Error()
 	}
@@ -1686,7 +1687,8 @@ func (e *Engine) runInteractiveDriveMount(
 		extraEnv["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
 	}
 
-	cmd := runner.CommandContext(mountCtx, colabExe, cliArgs, extraEnv)
+	cmd, release := runner.CommandContext(mountCtx, colabExe, cliArgs, extraEnv)
+	defer release()
 	runner.DetachControllingTTY(cmd)
 	cmd.WaitDelay = 3 * time.Second
 

@@ -31,6 +31,18 @@ type fakeRunner struct {
 	commands    []string
 }
 
+func TestSSHRejectsUnknownAccountAuthentication(t *testing.T) {
+	profile := core.AccountProfile{ID: "invalid", AuthMode: "unknown"}
+	for _, reuse := range []bool{false, true} {
+		if _, _, err := buildCloudTerminalShellCmd(nil, profile, "/tmp/unused", reuse, ""); err == nil {
+			t.Fatalf("terminal accepted unknown account authentication (reuse=%v)", reuse)
+		}
+	}
+	if _, _, err := startSSHTunnelProcess(nil, profile, 8188, 8188, ""); err == nil {
+		t.Fatal("tunnel accepted unknown account authentication")
+	}
+}
+
 func (f *fakeRunner) Run(_ context.Context, name string, args []string, _ runner.RunOptions) runner.Result {
 	f.mu.Lock()
 	f.commands = append(f.commands, name+" "+strings.Join(args, " "))
@@ -2000,8 +2012,18 @@ func TestV0320CodexReviewFixesStopGuardPromptIDAndTempDir(t *testing.T) {
 	if svc.CurrentActionPrompt() == nil {
 		t.Fatal("stale prompt ID must NOT resolve active prompt")
 	}
+	waitForStopResult := func(message string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !strings.Contains(svc.ViewState().ToastMessage, message) {
+			if time.Now().After(deadline) {
+				t.Fatalf("stop verification did not finish: %q", svc.ViewState().ToastMessage)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	svc.ResolveActionPromptByID(pRm.ID, "primary")
-	time.Sleep(80 * time.Millisecond)
+	waitForStopResult("已保留账号配置")
 	if _, stillExists := svc.accountByID(acc.ID); !stillExists {
 		t.Fatal("account must NOT be removed when StopAccountManagedSessions fails to verify offline")
 	}
@@ -2011,7 +2033,7 @@ func TestV0320CodexReviewFixesStopGuardPromptIDAndTempDir(t *testing.T) {
 	svc.RequestConfirmQuit(func() { quitCalled = true })
 	pQuit := svc.CurrentActionPrompt()
 	svc.ResolveActionPromptByID(pQuit.ID, "primary")
-	time.Sleep(80 * time.Millisecond)
+	waitForStopResult("已暂缓退出")
 	if quitCalled {
 		t.Fatal("quit callback must NOT fire when StopAllManagedSessions fails to verify offline")
 	}

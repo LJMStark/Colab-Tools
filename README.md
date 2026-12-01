@@ -103,6 +103,13 @@ On Windows, check **Settings → System → About → System type**. On a Mac, o
 
 [Microsoft WSL installation guide](https://learn.microsoft.com/windows/wsl/install)
 
+<details>
+<summary>Windows first-launch setup</summary>
+
+![Windows first-launch setup](docs/images/preview-windows-onboarding.png)
+
+</details>
+
 **Mac installation**
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it (future updates download and verify silently in the background; click **Restart to update** in the top-right corner when ready without stopping running cloud GPUs).

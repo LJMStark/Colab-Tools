@@ -8,12 +8,53 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/LJMStark/Colab-Tools/internal/colab"
+	"github.com/LJMStark/Colab-Tools/internal/core"
 	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/LJMStark/Colab-Tools/internal/runner"
 	"github.com/LJMStark/Colab-Tools/internal/vault"
+	"golang.org/x/sys/windows"
 )
+
+func TestWindowsIsolatedSessionFileACL(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+	profile := core.AccountProfile{ID: "private", AuthMode: core.AuthIsolatedVaultADC}
+	if _, err := colab.AuthArgs(t.Context(), profile); err != nil {
+		t.Fatal(err)
+	}
+	path := profile.IsolatedConfigFilePath()
+	if err := os.WriteFile(path, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil || acl.AceCount != 2 {
+		t.Fatalf("session file must inherit only two permission entries: %v", err)
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := map[string]bool{}
+	for i := uint16(0); i < acl.AceCount; i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, uint32(i), &ace); err != nil {
+			t.Fatal(err)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			t.Fatal("expected allowed access entry")
+		}
+		allowed[(*windows.SID)(unsafe.Pointer(&ace.SidStart)).String()] = true
+	}
+	if !allowed[user.User.Sid.String()] || !allowed["S-1-5-18"] {
+		t.Fatal("only the signed-in user and LocalSystem should have access")
+	}
+}
 
 func TestWindowsWSL(t *testing.T) {
 	r := runner.NewOSRunner()

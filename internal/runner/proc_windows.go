@@ -66,8 +66,11 @@ umask 077
 dir=$1
 shift
 mkdir -m 700 "$dir" || exit 1
-trap 'rm -f -- "$dir/pid"; rmdir -- "$dir"' EXIT
-printf '%s\n' "$$" > "$dir/pid" || exit 1
+token=$COLAB_TOOLS_RUN_TOKEN
+unset COLAB_TOOLS_RUN_TOKEN
+trap 'rm -f -- "$dir/pid" "$dir/pid.tmp" "$token"; rmdir -- "$dir"' EXIT
+printf '%s\n' "$$" > "$dir/pid.tmp" && mv -- "$dir/pid.tmp" "$dir/pid" || exit 1
+[ -f "$token" ] || exit 130
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 export COLAB_CLI_ASSIGN_RETRIES=0
 if [ -z "${COLAB_TOOLS_EXPLICIT_PROXY:-}" ]; then unset ALL_PROXY all_proxy; else
@@ -78,22 +81,34 @@ fi
 
 // WSL processes live in a Linux VM. Ending wsl.exe alone does not own or
 // reliably stop the Linux descendants. Give each command a private session.
-func CommandContext(ctx context.Context, name string, args []string, extra map[string]string) *exec.Cmd {
+func CommandContext(ctx context.Context, name string, args []string, extra map[string]string) (*exec.Cmd, func()) {
+	token, err := os.CreateTemp("", "colab-tools-run-*")
+	if err != nil {
+		return &exec.Cmd{Err: err}, func() {}
+	}
+	tokenPath := token.Name()
+	release := func() { _ = os.Remove(tokenPath) }
+	if err := token.Close(); err != nil {
+		release()
+		return &exec.Cmd{Err: err}, func() {}
+	}
 	dir := "/tmp/colab-tools-" + uuid.NewString()
 	linuxArgs := append([]string{"/usr/bin/setsid", "--wait", "/bin/sh", "-c", wslRun, "colab-tools", dir, name}, args...)
 	cmd := wslCommand(ctx, linuxArgs...)
-	cmd.Env = wslEnvironment(extra)
+	cmd.Env = wslEnvironment(extra, tokenPath)
 	cmd.Cancel = func() error {
+		// A cold WSL startup may not have published its process group yet.
+		// Revoke permission first so even a late start cannot run the command.
+		release()
 		if cmd.Process == nil {
 			return os.ErrProcessDone
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		// Wait briefly for a just-started session to register. Validate the
-		// group leader while the PID and its command-specific marker coexist.
+		// Verify the published group leader still owns this command's marker.
 		stop := wslCommand(stopCtx, "/bin/sh", "-c", `
 dir=$1
-for i in 1 2 3 4 5; do [ -s "$dir/pid" ] && break; sleep 0.05; done
+[ -f "$dir/pid" ] || exit 0
 read -r pid < "$dir/pid" 2>/dev/null || exit 0
 case "$pid" in ''|*[!0-9]*) exit 1;; esac
 tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fqx -- "$dir" || exit 0
@@ -105,14 +120,14 @@ rm -f -- "$dir/pid"; rmdir -- "$dir" 2>/dev/null || :
 		_ = stop.Run()
 		return cmd.Process.Kill()
 	}
-	return cmd
+	return cmd, release
 }
 
 // WSLENV passes values in the environment. /p uses the distribution's actual
 // mount layout and keeps proxy passwords and file contents off the command line.
-func wslEnvironment(extra map[string]string) []string {
-	env := os.Environ()
-	keys := make([]string, 0, len(extra))
+func wslEnvironment(extra map[string]string, tokenPath string) []string {
+	env := append(os.Environ(), "COLAB_TOOLS_RUN_TOKEN="+tokenPath)
+	keys := []string{"COLAB_TOOLS_RUN_TOKEN/p"}
 	if extra["ALL_PROXY"] != "" {
 		env = append(env, "COLAB_TOOLS_EXPLICIT_PROXY=1")
 		keys = append(keys, "COLAB_TOOLS_EXPLICIT_PROXY")

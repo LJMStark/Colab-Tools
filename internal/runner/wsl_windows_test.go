@@ -5,6 +5,8 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,12 +14,32 @@ import (
 	"github.com/LJMStark/Colab-Tools/internal/runner"
 )
 
+func TestWindowsCancellationBeforeWSLStarts(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "late-start")
+	path, err := runner.CLIPath(t.Context(), marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd, release := runner.CommandContext(t.Context(), "touch", []string{path}, nil)
+	defer release()
+	if cmd.Err != nil {
+		t.Fatal(cmd.Err)
+	}
+	_ = cmd.Cancel()
+	if err := cmd.Run(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 130 {
+		t.Fatalf("a revoked WSL launch should exit with 130, got %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("revoked command created a file or lookup failed: %v", err)
+	}
+}
+
 // A local disposable listener exercises the same WSL forwarding and process
 // group ownership as the video tunnel without provisioning a Colab runtime.
 func TestWindowsLoopbackAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	cmd := runner.CommandContext(ctx, "python3", []string{"-u", "-c", `from http.server import HTTPServer, BaseHTTPRequestHandler
+	cmd, release := runner.CommandContext(ctx, "python3", []string{"-u", "-c", `from http.server import HTTPServer, BaseHTTPRequestHandler
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(204)
@@ -25,6 +47,7 @@ class Handler(BaseHTTPRequestHandler):
 server = HTTPServer(("127.0.0.1", 0), Handler)
 print(server.server_port, flush=True)
 server.serve_forever()`}, nil)
+	defer release()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
