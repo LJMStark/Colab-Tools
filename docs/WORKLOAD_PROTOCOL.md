@@ -11,7 +11,7 @@ Even without writing a status file, Colab Tools automatically inspects:
 ---
 
 ## 2. Optional Rich Status File (`/tmp/colab-tools-status.json`)
-To display custom model names, exact step progress, or explicit busy flags directly inside the macOS console, write a small JSON file atomically (`mv` from a temp file) to `/tmp/colab-tools-status.json`:
+To display custom model names, exact step progress, or explicit busy flags directly inside the desktop console, write a small JSON file atomically (`mv` from a temp file) to `/tmp/colab-tools-status.json`:
 
 ```json
 {

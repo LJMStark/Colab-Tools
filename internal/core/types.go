@@ -757,7 +757,7 @@ type GPUStrategyMode string
 const (
 	GPUStrategyAutoSmart GPUStrategyMode = "auto_smart" // 智能挑卡（按所选任务自动配最稳顺位，没货自动顺延）
 	GPUStrategyEcoSaver  GPUStrategyMode = "eco_saver"  // 省点模式（优先 L4 / T4）
-	GPUStrategyCustom    GPUStrategyMode = "custom"     // 高级自定义（自选顺位 + 保底 + 定时预约）
+	GPUStrategyCustom    GPUStrategyMode = "custom"     // 高级自定义（自选顺位 + 保底）
 )
 
 func (g GPUStrategyMode) DisplayName() string {

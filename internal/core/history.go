@@ -396,6 +396,11 @@ func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
 	rec.LastSampleAt = nil
 	rec.LastUptimeSec = 0
 	rec.UsedStandardRAM = false
+	rec.SessionRecipe = ""
+	rec.SessionH3Variant = ""
+	rec.SessionWorkloadKind = ""
+	rec.SessionEnableLLM = false
+	rec.SessionIdleTimeoutMin = 0
 	rec.SessionRemoteServicePort = 0
 	rec.SessionDriveScriptPath = ""
 	rec.SessionH3GGUFQuant = ""
@@ -410,6 +415,7 @@ func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
 	rec.SessionLLMContextSize = 0
 	rec.SessionMatchedRuleID = ""
 	rec.SessionAllocatedOpt = ""
+	rec.TempGuardGraceUntil = nil
 
 	if rec.ID == "" {
 		rec.ID = uuid.New().String()
