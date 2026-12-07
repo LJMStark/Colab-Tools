@@ -4,11 +4,11 @@
 
 # Colab Tools
 
-**One-click H3 video model deployment, polite GPU queueing, and auto-shutdown money saver for Google Colab on Windows and macOS.**
+**Colab Tools is a free, MIT-licensed Google Colab desktop app for Windows 11 x64 (WSL 2 with Ubuntu 24.04) and macOS 14+ (Apple silicon and Intel).** Built on the official `google-colab-cli` (0.8.x), it runs MiniMax H3 and H3 Flash workflows in ComfyUI with one-click setup, queues eligible GPUs with automatic fallback, backs up outputs to Google Drive, and shuts down idle runtimes to save Compute Units. LLM proxy mode connects models running on Colab to local coding tools.
 
-No manual scripts or terminal juggling · Pick **H3 Original** or **H3 Flash** (or any custom weight) and click Start · Smart Google Drive copy & real-time output backup · No babysitting: live queue progress in the menu bar, plus sound & popup notifications when allocated, ready, or stopped · Also switches cleanly to LLM proxy mode for coding tools.
+In the author's *Swordfall over Qinglan* production run, rendering 18 H3 clips used about **17 Compute Units (CU)**. Leaving the GPU idle overnight used about **54 additional CU**. Actual consumption varies by GPU model, workflow, and runtime duration. See the [Compute Units case study](docs/compute-units-benchmark.md).
 
-[English](README.md) · [简体中文](README.zh-CN.md) · [Official website](https://colab.tools/en/) · [Download Latest](https://github.com/LJMStark/Colab-Tools/releases/latest) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+[English](README.md) · [简体中文](README.zh-CN.md) · [Colab Tools desktop app](https://colab.tools/en/) · [Download Latest](https://github.com/LJMStark/Colab-Tools/releases/latest) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
 
 [![CI](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml/badge.svg)](https://github.com/LJMStark/Colab-Tools/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LJMStark/Colab-Tools?color=f59e0b&logo=github)](https://github.com/LJMStark/Colab-Tools/releases/latest)
@@ -51,21 +51,33 @@ No manual scripts or terminal juggling · Pick **H3 Original** or **H3 Flash** (
 
 </div>
 
+LJMStark maintains Colab Tools (`colab.tools`, `LJMStark/Colab-Tools`) as an open-source project independent of Google. Google operates the Google Colab notebook service and maintains the CLI. CoLab Software (`colabsoftware.com`) offers CAD design review, and Colab tools (`colabtools.com`) offers construction management software.
+
 ---
 
 ## Why Use Colab Tools? (In Plain Words)
 
-Renting A100 / G4 / H100 GPUs through Google Colab is great value for running video models, until four daily annoyances burn your credits or your evening:
+When running video models on Google Colab, most of the work outside ComfyUI is getting a suitable GPU, setting up the runtime, saving clips, and releasing the GPU when the batch finishes.
 
-1. **Forgetting to stop an idle GPU burns more credits than actually rendering**
-   - Real bill from an 18-clip H3 run: rendering all 18 clips cost only **17 Compute Units**, while accidentally leaving the machine sitting overnight burned **54 Compute Units**.
-   - **How Colab Tools helps**: It watches your ComfyUI queue plus GPU+CPU load (so 30 GB model downloads or FFmpeg muxing are never killed early). Once your video queue finishes and sits idle (default 10 min), it **stops the runtime automatically and re-checks Colab servers to confirm billing truly stopped**.
+1. **An allocated GPU can keep spending Compute Units while idle**
+   - **How Colab Tools helps**. It uses deployment status, the ComfyUI queue, and available GPU and CPU load signals to detect idle time. After 10 minutes of confirmed idleness by default, it requests shutdown and rechecks the Colab session list to verify that the managed runtime has stopped.
 2. **Re-installing ComfyUI and uploading bash scripts on every fresh VM gets old fast**
    - **How Colab Tools helps**: Deployment scripts are built straight into the app and sent to the cloud VM automatically. Pick **H3 Original (31B)**, **H3 Flash (13.7B fast)**, **Lightweight GGUF**, **Custom H3**, **General ComfyUI**, **LLM Proxy**, or **Bare Boot** from the Home task dropdown — all H3 variants share the same 21.5 GB base weights (text encoder + audio/video VAE). You can also bind per-GPU override rules (including separate **A100 High-RAM 80GB** vs **A100 Standard 40GB** matching by actual VRAM).
 3. **Symlinking 20GB+ weights straight from Google Drive FUSE causes stalls and disconnects**
    - **How Colab Tools helps**: When Google Drive is enabled, Colab Tools sequentially copies active H3 base weights onto the VM's fast local NVMe SSD (`rsync -ahW`) with zero double-copy HF downloads, mounts your custom `ColabTools/models/` subfolders zero-copy via `extra_model_paths.yaml`, seeds workflows on boot and backs up changes incrementally to `ColabTools/workflows/` (`flock`-guarded, plus pre-shutdown flush), pre-installs **ComfyUI-Manager v4** + **Workflow Models Downloader** for in-canvas missing model/node downloads, and **writes every finished video clip straight to Drive `outputs/`**. You can also turn Drive off for quick cloud-only trials.
-4. **Colab tabs drop connections and native port proxy breaks ComfyUI WebSockets**
-   - **How Colab Tools helps**: Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode` — zero unauthenticated public URLs exposed and no WebSocket black screens. The tunnel listens only on `127.0.0.1`. It defaults to port `8188` and picks another available local port if needed. Built in pure Go with GPU-rendered UI (about 10 MB per ZIP, zero Electron), with a native desktop on **Windows and macOS**.
+4. **ComfyUI needs a browser connection to the remote runtime**
+   - **How Colab Tools helps**. Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode`. The tunnel listens on `127.0.0.1`, uses port `8188` by default, and picks another available local port if needed. The Windows and macOS desktop app is built in Go with a GPU-rendered interface.
+
+## Compare Google Colab Shutdown and GPU Management Options
+
+| Task | Manual Google Colab notebook | Notebook with `runtime.unassign()` | Colab Tools desktop app |
+| --- | --- | --- | --- |
+| Select a GPU | Choose a runtime type in the browser | Choose a runtime type in the browser or use your own automation | Queue eligible GPU targets in priority order and try the next choice when needed |
+| Set up MiniMax H3 in ComfyUI | Run setup cells and configure access yourself | Use the notebook's setup cells | Launch a built-in H3 Flash or H3 Original deployment from the app |
+| Save finished clips | Configure Drive storage or download manually | Save and verify outputs before calling `unassign()` | Write to Drive when mounted, or download from the runtime to the computer |
+| End the runtime after work | Use **Runtime → Disconnect and delete runtime** | Request release when your code reaches the call | Stop the managed runtime after confirmed idleness and verify the stop through the official CLI |
+
+See the [Google Colab GPU management comparison](docs/comparisons.md) for the official CLI, the VS Code extension, and other open-source tools.
 
 ---
 
@@ -89,11 +101,17 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 On Windows, check **Settings → System → About → System type**. On a Mac, open **Apple menu → About This Mac**.
 
-| What you see | v0.3.36 download |
+| What you see | v0.3.35 download |
 | --- | --- |
-| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-Windows-x86_64.zip) |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-macOS-x86_64.zip) |
+| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-Windows-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-x86_64.zip) |
+
+<!-- Source-build assets expected by the version sync check. Update download links after the Release is published.
+Colab-Tools-v0.3.36-Windows-x86_64.zip
+Colab-Tools-v0.3.36-macOS-arm64.zip
+Colab-Tools-v0.3.36-macOS-x86_64.zip
+-->
 
 **Windows installation**
 
@@ -133,6 +151,40 @@ chmod +x scripts/package.sh
 - **Strictly Official CLI Execution**: Runtime start/stop, quota checks, SSH tunnels (`colab ssh --proxy-mode`), and browser links all call official `google-colab-cli` commands.
 - **System Credential Vault**: Multi-account OAuth2 credentials and keys stay encrypted in macOS Keychain or Windows Credential Manager. Temporary login files use user-only permissions on macOS and a restricted access control list on Windows. They are overwritten and removed after use.
 - **Smart Sprint Queue & Anti-Duplicate Guardrails**: Auto-sprints the first 2 rounds (`30–60s` → `60–90s`, then `90–180s`; up to 8 rounds / 30 min, or `4–6 min` in persistent wait mode) with full `180s/240s` slow-allocation budgets, bounded reconciliation on uncertain timeouts to prevent duplicate paid runtimes, optional provision-only proxy routing, and strict `429` cooldown enforcement (honoring longer `Retry-After`). Please follow the [Google Colab FAQ & Terms of Service](https://research.google.com/colaboratory/faq.html). See [SECURITY.md](SECURITY.md) for full details.
+
+---
+
+## FAQ
+
+### Will idle shutdown interrupt an active ComfyUI render?
+
+Running and pending ComfyUI jobs keep the managed runtime busy. Colab Tools also uses deployment status and available machine load signals. The default 10-minute countdown requires confirmed idleness. If activity cannot be verified, the countdown pauses. Auto-shutdown requires the app to keep monitoring.
+
+### Does Colab Tools support Windows and Intel Macs?
+
+Yes. Windows requires Windows 11 x64, WSL 2, and Ubuntu 24.04. The Mac app supports macOS 14 or later and has separate packages for Apple silicon and Intel. The setup wizard checks or installs the official Google Colab CLI.
+
+### How do I run MiniMax H3 or H3 Flash in ComfyUI on Google Colab?
+
+Bind your Google account in Colab Tools, select H3 Flash or H3 Original on Home, and start the runtime. Authorize Drive if you want cloud backup. When setup finishes, open ComfyUI from the app and use the starter workflow to submit your first job. [First H3 clip walkthrough](https://colab.tools/en/guide/).
+
+### Who charges for Google Colab Compute Units?
+
+Google handles Compute Units through your Google account. Colab Tools is free under the MIT License. An allocated paid GPU can continue spending CU while idle, and consumption depends on the GPU, workflow, and runtime duration. [Measured 17 CU versus 54 CU example](docs/compute-units-benchmark.md).
+
+### Where does Colab Tools save finished clips?
+
+With Drive enabled and successfully mounted, the default destination is `ColabTools/outputs` on Google Drive. With Drive off or unavailable, download clips to `Downloads/ColabTools` before stopping the instance. Temporary runtime storage is cleared on shutdown.
+
+Read the [extended Google Colab desktop app FAQ](docs/faq.md) for GPU availability, account permissions, and LLM proxy setup.
+
+## Guides
+
+- [Set up idle auto-shutdown on Google Colab](https://colab.tools/en/google-colab-auto-shutdown/)
+- [Run MiniMax H3 and H3 Flash in ComfyUI on Google Colab](https://colab.tools/en/minimax-h3-comfyui-colab/)
+- [Set up the Google Colab desktop app on Windows or macOS](https://colab.tools/en/google-colab-desktop-app/)
+- [Configure the Google Colab GPU queue and fallback order](https://colab.tools/en/google-colab-gpu-queue/)
+- [Connect local coding tools to a Colab LLM proxy](https://colab.tools/en/colab-llm-proxy/)
 
 ---
 
