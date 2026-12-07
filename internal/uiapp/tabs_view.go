@@ -50,73 +50,68 @@ func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc 
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 		ui.Text(c, "点击卡片勾选目标显卡，用 ↑ ↓ 调整尝试顺位").FontSize(12).TextColor(pal.TextMuted)
 		ui.Spacer(c)
-		aTint := pal.Amber
-		Badge(c, pal, "顺位 "+core.QueueTargetsSummary(targets), &aTint)
+		Badge(c, pal, "顺位 "+core.QueueTargetsSummary(targets), &pal.Amber)
 	})
 
 	ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1)).Gap(10).Children(func() {
 		for _, hw := range queueables {
-			hwOpt := hw
-			pos := slices.Index(targets, hwOpt)
+			pos := slices.Index(targets, hw)
 			selected := pos >= 0
-			bg := pal.SubtleBg
-			border := pal.SubtleBorder
+			bg, border := pal.SubtleBg, pal.SubtleBorder
 			if selected {
-				bg = WithAlpha(pal.Amber, 0.13)
-				border = WithAlpha(pal.Amber, 0.55)
+				bg, border = WithAlpha(pal.Amber, 0.13), WithAlpha(pal.Amber, 0.55)
 			}
 			ui.Row(c).FillWidth().Padding(10, 12).Radius(11).Background(bg).Border(1, border).AlignItems(ui.Center).Gap(10).OnClick(func() {
-				cp := acc
-				cur := core.SanitizedQueueTargetsWithAllowed(cp.QueueTargets, cp.EffectiveQueueableAccelerators())
-				if idx := slices.Index(cur, hwOpt); idx >= 0 {
-					if len(cur) > 1 {
-						cur = append(cur[:idx], cur[idx+1:]...)
+				m.updateAccount(acc, func(cp *core.AccountProfile) {
+					cur := core.SanitizedQueueTargetsWithAllowed(cp.QueueTargets, cp.EffectiveQueueableAccelerators())
+					if idx := slices.Index(cur, hw); idx >= 0 {
+						if len(cur) > 1 {
+							cur = append(cur[:idx], cur[idx+1:]...)
+						}
+					} else {
+						cur = append(cur, hw)
 					}
-				} else {
-					cur = append(cur, hwOpt)
-				}
-				cp.QueueTargets = cur
-				m.Svc.UpdateAccount(cp)
+					cp.QueueTargets = cur
+				})
 			}).Children(func() {
+				badgeBg := pal.SubtleBg
 				if selected {
-					ui.Row(c).Width(26).Height(24).Radius(7).Background(pal.Amber).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Textf(c, "#%d", pos+1).FontSize(11.5).Bold().FontFeatures("tnum").TextColor(pal.PrimaryBtnFg)
-					})
-				} else {
-					ui.Row(c).Width(26).Height(24).Radius(7).Background(pal.SubtleBg).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, "+").FontSize(13.5).FontWeight(600).TextColor(pal.TextMuted)
-					})
+					badgeBg = pal.Amber
 				}
+				ui.Row(c).Width(26).Height(24).Radius(7).Background(badgeBg).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if selected {
+						ui.Textf(c, "#%d", pos+1).FontSize(11.5).Bold().FontFeatures("tnum").TextColor(pal.PrimaryBtnFg)
+					} else {
+						ui.Text(c, "+").FontSize(13.5).FontWeight(600).TextColor(pal.TextMuted)
+					}
+				})
 
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, hwOpt.ShortChipLabel()).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
-						if role := hwOpt.RoleTag(); role != "" {
+						ui.Text(c, hw.ShortChipLabel()).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
+						if role := hw.RoleTag(); role != "" {
 							Badge(c, pal, role, nil)
 						}
 					})
-					ui.Text(c, hwOpt.SpecSubtitle()).FontSize(11).TextColor(pal.TextMuted)
+					ui.Text(c, hw.SpecSubtitle()).FontSize(11).TextColor(pal.TextMuted)
 				})
 
 				if selected && len(targets) > 1 {
+					swapBtn := func(label string, other int) {
+						SmallActionButton(c, pal, label, nil, false, func() {
+							m.updateAccount(acc, func(cp *core.AccountProfile) {
+								cur := slices.Clone(targets)
+								cur[other], cur[pos] = cur[pos], cur[other]
+								cp.QueueTargets = cur
+							})
+						})
+					}
 					ui.Row(c).Gap(4).Shrink(0).Children(func() {
 						if pos > 0 {
-							SmallActionButton(c, pal, "↑", nil, false, func() {
-								cp := acc
-								cur := slices.Clone(targets)
-								cur[pos-1], cur[pos] = cur[pos], cur[pos-1]
-								cp.QueueTargets = cur
-								m.Svc.UpdateAccount(cp)
-							})
+							swapBtn("↑", pos-1)
 						}
 						if pos < len(targets)-1 {
-							SmallActionButton(c, pal, "↓", nil, false, func() {
-								cp := acc
-								cur := slices.Clone(targets)
-								cur[pos+1], cur[pos] = cur[pos], cur[pos+1]
-								cp.QueueTargets = cur
-								m.Svc.UpdateAccount(cp)
-							})
+							swapBtn("↓", pos+1)
 						}
 					})
 				}
@@ -127,59 +122,43 @@ func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc 
 	if acc.SupportsHighMem() {
 		hm := acc.HighMem
 		if ui.Checkbox(c, &hm, "申请时同时请求高内存形态 (High-RAM · 作用于 G4 / H100 / T4)").Clicked() || hm != acc.HighMem {
-			cp := acc
-			cp.HighMem = hm
-			m.Svc.UpdateAccount(cp)
+			m.updateAccount(acc, func(cp *core.AccountProfile) { cp.HighMem = hm })
 		}
 	}
 
 	ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 	// Two-Stage Auto-Fallback
-	fbOn := acc.QueueFallbackEnabled
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Gap(2).Children(func() {
-			ui.Text(c, "两阶段保底（前几轮只抢主力卡，拿不到再加保底卡）").FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, "既不错过稀缺大卡，也避免一直空等").FontSize(11.5).TextColor(pal.TextMuted)
-		})
-		if ui.Switch(c, &fbOn).Clicked() || fbOn != acc.QueueFallbackEnabled {
-			cp := acc
-			cp.QueueFallbackEnabled = fbOn
-			m.Svc.UpdateAccount(cp)
-		}
-	})
+	settingSwitchRow(c, pal,
+		"两阶段保底（前几轮只抢主力卡，拿不到再加保底卡）",
+		"既不错过稀缺大卡，也避免一直空等",
+		13, 600, 11.5, 0, false, acc.QueueFallbackEnabled,
+		func(v bool) { m.updateAccount(acc, func(cp *core.AccountProfile) { cp.QueueFallbackEnabled = v }) },
+	)
 
 	if acc.QueueFallbackEnabled {
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "前").FontSize(12.5).TextColor(pal.TextMuted)
 				for _, r := range []int{1, 2, 3, 4} {
-					rVal := r
 					var tint *ui.Color
-					if acc.QueueFallbackAfterRounds == rVal {
-						t := pal.Amber
-						tint = &t
+					if acc.QueueFallbackAfterRounds == r {
+						tint = &pal.Amber
 					}
-					SmallActionButton(c, pal, fmt.Sprintf("%d轮", rVal), tint, false, func() {
-						cp := acc
-						cp.QueueFallbackAfterRounds = rVal
-						m.Svc.UpdateAccount(cp)
+					SmallActionButton(c, pal, fmt.Sprintf("%d轮", r), tint, false, func() {
+						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.QueueFallbackAfterRounds = r })
 					})
 				}
 				ui.Text(c, "未抢到后加入保底显卡：").FontSize(12.5).TextColor(pal.TextMuted)
 			})
 			ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
 				for _, cand := range core.EligibleFallbackTargetsWithAllowed(acc.QueueTargets, queueables) {
-					cOpt := cand
 					var tint *ui.Color
-					if acc.QueueFallbackTarget == cOpt {
-						t := pal.Emerald
-						tint = &t
+					if acc.QueueFallbackTarget == cand {
+						tint = &pal.Emerald
 					}
-					SmallActionButton(c, pal, cOpt.ShortChipLabel(), tint, false, func() {
-						cp := acc
-						cp.QueueFallbackTarget = cOpt
-						m.Svc.UpdateAccount(cp)
+					SmallActionButton(c, pal, cand.ShortChipLabel(), tint, false, func() {
+						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.QueueFallbackTarget = cand })
 					})
 				}
 			})
@@ -188,33 +167,81 @@ func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc 
 }
 
 func (m *MainUI) renderPersistentQueueSection(c *ui.Context, pal Palette, acc core.AccountProfile) {
-	applyToggle := func(next bool) {
-		cp := acc
-		cp.QueuePersistentMode = next
-		if cp.QueuePersistentMaxHours <= 0 {
-			cp.QueuePersistentMaxHours = 8
-		}
-		if next && !cp.AutoShutdownEnabled {
-			cp.AutoShutdownEnabled = true
-		}
-		m.Svc.UpdateAccount(cp)
-	}
-
 	persistentOn := acc.QueuePersistentMode
+	var extraSub func()
+	if acc.UseGoogleDrive {
+		extraSub = func() {
+			ui.Text(c, "提醒：已勾选挂 Google Drive，抢到卡后需在 90 秒内点浏览器「允许」；若人不在电脑前，超时会自动切纯云端继续跑（记得手动下成片）。").FontSize(11.5).TextColor(pal.Amber)
+		}
+	}
+	settingRow(c, pal,
+		"抢不到就持续守候（低频挂机，最长 8 小时）",
+		"前 2 轮自动冲刺（30–90 秒），第 4 轮起每 4–6 分钟探一次；遇限流立刻保护停机，抢到自动开启闲置关机",
+		13, 600, 11.5, 10,
+		func() { m.setPersistentQueueMode(acc, !acc.QueuePersistentMode) },
+		extraSub,
+		func() {
+			if ui.Switch(c, &persistentOn).Clicked() || persistentOn != acc.QueuePersistentMode {
+				m.setPersistentQueueMode(acc, persistentOn)
+			}
+		},
+	)
+}
+
+func (m *MainUI) renderClientSyncRow(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState, name, subtitle string, singleLineSub, installed, synced, enabled bool, setEnabled func(*core.AccountProfile, bool)) {
+	cur := enabled
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-		ui.Column(c).Grow(1).Gap(2).Cursor(ui.CursorPointer).OnClick(func() {
-			applyToggle(!acc.QueuePersistentMode)
-		}).Children(func() {
-			ui.Text(c, "抢不到就持续守候（低频挂机，最长 8 小时）").FontSize(13).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, "前 2 轮自动冲刺（30–90 秒），第 4 轮起每 4–6 分钟探一次；遇限流立刻保护停机，抢到自动开启闲置关机").FontSize(11.5).TextColor(pal.TextMuted)
-			if acc.UseGoogleDrive {
-				ui.Text(c, "提醒：已勾选挂 Google Drive，抢到卡后需在 90 秒内点浏览器「允许」；若人不在电脑前，超时会自动切纯云端继续跑（记得手动下成片）。").FontSize(11.5).TextColor(pal.Amber)
+		ui.Column(c).Grow(1).Gap(2).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, name).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+				if installed {
+					Badge(c, pal, "已检测到", &pal.Emerald)
+				}
+				if synced {
+					Badge(c, pal, "已同步", &pal.Sky)
+				}
+			})
+			sub := ui.Text(c, subtitle).FontSize(11.5).TextColor(pal.TextMuted)
+			if singleLineSub {
+				sub.MaxLines(1).Ellipsis("…")
 			}
 		})
-		if ui.Switch(c, &persistentOn).Clicked() || persistentOn != acc.QueuePersistentMode {
-			applyToggle(persistentOn)
+		SmallActionButton(c, pal, "立即同步", nil, rt.PublicURL == "", func() {
+			m.updateAccount(acc, func(cp *core.AccountProfile) { setEnabled(cp, true) })
+			go m.Svc.SyncAllEnabledClients(acc.ID, false)
+		})
+		if ui.Switch(c, &cur).Clicked() || cur != enabled {
+			m.updateAccount(acc, func(cp *core.AccountProfile) { setEnabled(cp, cur) })
 		}
 	})
+}
+
+func labeledRow(c *ui.Context, pal Palette, label string, labelW, labelSize, gap float32, content func()) {
+	ui.Row(c).FillWidth().Gap(gap).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, label).FontSize(labelSize).TextColor(pal.TextMuted).Width(labelW)
+		content()
+	})
+}
+
+func (m *MainUI) runOAuthTask(work func() (applyLocked func(), err error), afterUnlock func(err error)) {
+	m.formMu.Lock()
+	m.NewAccWorking = true
+	m.NewAccError = ""
+	m.formMu.Unlock()
+	go func() {
+		applyLocked, err := work()
+		m.formMu.Lock()
+		m.NewAccWorking = false
+		if err != nil {
+			m.NewAccError = err.Error()
+		} else if applyLocked != nil {
+			applyLocked()
+		}
+		m.formMu.Unlock()
+		if afterUnlock != nil {
+			afterUnlock(err)
+		}
+	}()
 }
 
 // MARK: - Contextual LLM Integrations Panel (Shown ONLY when user picks "大模型代理")
@@ -232,45 +259,19 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 			})
 		})
 
-		// CC Switch
-		ccOn := acc.AutoSyncCCSwitch
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "CC Switch").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-					if det.CCSwitchInstalled {
-						e := pal.Emerald
-						Badge(c, pal, "已检测到", &e)
-					}
-					if rt.CCSwitchSynced {
-						s := pal.Sky
-						Badge(c, pal, "已同步", &s)
-					}
-				})
-				ui.Text(c, "写入独立待机渠道，不影响你当前激活的官方订阅").FontSize(11.5).TextColor(pal.TextMuted)
-			})
-			SmallActionButton(c, pal, "立即同步", nil, rt.PublicURL == "", func() {
-				cp := acc
-				cp.AutoSyncCCSwitch = true
-				m.Svc.UpdateAccount(cp)
-				go m.Svc.SyncAllEnabledClients(acc.ID, false)
-			})
-			if ui.Switch(c, &ccOn).Clicked() || ccOn != acc.AutoSyncCCSwitch {
-				cp := acc
-				cp.AutoSyncCCSwitch = ccOn
-				m.Svc.UpdateAccount(cp)
-			}
-		})
+		m.renderClientSyncRow(c, pal, acc, rt, "CC Switch",
+			"写入独立待机渠道，不影响你当前激活的官方订阅", false,
+			det.CCSwitchInstalled, rt.CCSwitchSynced, acc.AutoSyncCCSwitch,
+			func(cp *core.AccountProfile, v bool) { cp.AutoSyncCCSwitch = v },
+		)
 
 		if acc.AutoSyncCCSwitch {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, "渠道名称").FontSize(12.5).TextColor(pal.TextMuted)
 				ui.TextInput(c, &m.CCSwitchNameDraft).Width(260).Placeholder("Colab Qwen3.8-27B")
 				SmallActionButton(c, pal, "保存", nil, false, func() {
-					if strings.TrimSpace(m.CCSwitchNameDraft) != "" {
-						cp := acc
-						cp.CCSwitchName = strings.TrimSpace(m.CCSwitchNameDraft)
-						m.Svc.UpdateAccount(cp)
+					if name := strings.TrimSpace(m.CCSwitchNameDraft); name != "" {
+						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.CCSwitchName = name })
 						m.Svc.ShowToast("已保存渠道名称")
 					}
 				})
@@ -279,67 +280,19 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-		// OpenCode
-		ocOn := acc.AutoSyncOpenCode
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "OpenCode").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-					if det.OpenCodeInstalled {
-						e := pal.Emerald
-						Badge(c, pal, "已检测到", &e)
-					}
-					if rt.OpenCodeSynced {
-						s := pal.Sky
-						Badge(c, pal, "已同步", &s)
-					}
-				})
-				ui.Textf(c, "合并写入 opencode.json（通过环境变量 %s 引用密钥）", ids.EnvKey).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-			})
-			SmallActionButton(c, pal, "立即同步", nil, rt.PublicURL == "", func() {
-				cp := acc
-				cp.AutoSyncOpenCode = true
-				m.Svc.UpdateAccount(cp)
-				go m.Svc.SyncAllEnabledClients(acc.ID, false)
-			})
-			if ui.Switch(c, &ocOn).Clicked() || ocOn != acc.AutoSyncOpenCode {
-				cp := acc
-				cp.AutoSyncOpenCode = ocOn
-				m.Svc.UpdateAccount(cp)
-			}
-		})
+		m.renderClientSyncRow(c, pal, acc, rt, "OpenCode",
+			fmt.Sprintf("合并写入 opencode.json（通过环境变量 %s 引用密钥）", ids.EnvKey), true,
+			det.OpenCodeInstalled, rt.OpenCodeSynced, acc.AutoSyncOpenCode,
+			func(cp *core.AccountProfile, v bool) { cp.AutoSyncOpenCode = v },
+		)
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-		// Codex CLI
-		cdxOn := acc.AutoSyncCodex
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Codex CLI").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-					if det.CodexInstalled {
-						e := pal.Emerald
-						Badge(c, pal, "已检测到", &e)
-					}
-					if rt.CodexSynced {
-						s := pal.Sky
-						Badge(c, pal, "已同步", &s)
-					}
-				})
-				ui.Text(c, "写入独立托管区块到 ~/.codex/config.toml（仅 env_key，不动官方默认）").FontSize(11.5).TextColor(pal.TextMuted)
-			})
-			SmallActionButton(c, pal, "立即同步", nil, rt.PublicURL == "", func() {
-				cp := acc
-				cp.AutoSyncCodex = true
-				m.Svc.UpdateAccount(cp)
-				go m.Svc.SyncAllEnabledClients(acc.ID, false)
-			})
-			if ui.Switch(c, &cdxOn).Clicked() || cdxOn != acc.AutoSyncCodex {
-				cp := acc
-				cp.AutoSyncCodex = cdxOn
-				m.Svc.UpdateAccount(cp)
-			}
-		})
+		m.renderClientSyncRow(c, pal, acc, rt, "Codex CLI",
+			"写入独立托管区块到 ~/.codex/config.toml（仅 env_key，不动官方默认）", false,
+			det.CodexInstalled, rt.CodexSynced, acc.AutoSyncCodex,
+			func(cp *core.AccountProfile, v bool) { cp.AutoSyncCodex = v },
+		)
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
@@ -349,8 +302,7 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "Claude Code / 通用复制（Cherry Studio · Cursor · Cline）").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 					if det.ClaudeCodeInstalled {
-						e := pal.Emerald
-						Badge(c, pal, "Claude 已检测", &e)
+						Badge(c, pal, "Claude 已检测", &pal.Emerald)
 					}
 				})
 				ui.Text(c, "可直接安全拉起 Claude 终端，或复制 OpenAI / Anthropic 配置模板").FontSize(11.5).TextColor(pal.TextMuted)
@@ -368,14 +320,12 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 		safeEnv := integrations.ExportEnvSnippet(m.SelectedCopyProto, displayURL, rt.ModelAlias, "", ids.EnvKey, false)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			for _, proto := range []integrations.CopyProtocolKind{integrations.ProtocolOpenAI, integrations.ProtocolAnthropic} {
-				pKind := proto
 				var tint *ui.Color
-				if m.SelectedCopyProto == pKind {
-					t := pal.Sky
-					tint = &t
+				if m.SelectedCopyProto == proto {
+					tint = &pal.Sky
 				}
-				SmallActionButton(c, pal, string(pKind), tint, false, func() {
-					m.SelectedCopyProto = pKind
+				SmallActionButton(c, pal, string(proto), tint, false, func() {
+					m.SelectedCopyProto = proto
 				})
 			}
 			ui.Spacer(c)
@@ -417,13 +367,8 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 		SectionCard(c, pal, "通过 Google 官方 OAuth2 绑定新账号", "", func() {
 			ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).AlignItems(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "本机终端若已登录过 google-colab-cli，可直接一键导入：").FontSize(12).TextColor(pal.TextMuted).Grow(1)
-				SmallActionButton(c, pal, "导入终端已登账号", nil, !vs.CLIInstalled || vs.IsImportingDefault, func() {
-					go func() {
-						if !m.Svc.TryImportSystemDefaultAccount() {
-							m.Svc.ShowToast("未检测到终端默认 colab 登录，请按下方步骤完成 Google 官方授权")
-						}
-					}()
-				})
+				m.importDefaultAccountButton(c, pal, "导入终端已登账号", !vs.CLIInstalled || vs.IsImportingDefault,
+					"未检测到终端默认 colab 登录，请按下方步骤完成 Google 官方授权", nil, nil)
 			})
 			m.renderEmbeddedOAuthBinder(c, pal, func() {
 				m.formMu.Lock()
@@ -444,38 +389,32 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 			if idx > 0 {
 				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 			}
-			accCopy := acc
-			rt := m.Svc.StateFor(accCopy.ID)
-			isSel := accCopy.ID == selAcc.ID
-			editingTier := m.EditingTierAccountID == accCopy.ID
+			rt := m.Svc.StateFor(acc.ID)
+			isSel := acc.ID == selAcc.ID
+			editingTier := m.EditingTierAccountID == acc.ID
 
 			ui.Column(c).FillWidth().Gap(8).Padding(6, 0).Children(func() {
 				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					DrawPrecisionLED(c, AccountTagColor(pal, accCopy.ColorTag), 13)
+					DrawPrecisionLED(c, AccountTagColor(pal, acc.ColorTag), 13)
 					ui.Column(c).Grow(1).Gap(2).Children(func() {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, accCopy.DisplayName).FontSize(14).FontWeight(600).TextColor(pal.TextPrimary)
-							StatusPill(c, pal, nil, accCopy.DisplayTierBadge())
+							ui.Text(c, acc.DisplayName).FontSize(14).FontWeight(600).TextColor(pal.TextPrimary)
+							StatusPill(c, pal, nil, acc.DisplayTierBadge())
 							if isSel {
-								e := pal.Emerald
-								StatusPill(c, pal, &e, "当前使用")
+								StatusPill(c, pal, &pal.Emerald, "当前使用")
 							}
 						})
-						email := accCopy.Email
-						if email == "" {
-							email = "本机已登录的 Google 账号"
-						}
 						balPart := "点数读取中…"
 						if rt.LastUsageFetchAt != nil {
 							balPart = fmt.Sprintf("余额 %s CU", core.FormatCU(rt.CUBalance))
 						} else if rt.LastError != "" {
 							balPart = "点数待刷新"
 						}
-						ui.Textf(c, "%s · %s · 可用显卡：%s", email, balPart, accCopy.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
+						ui.Textf(c, "%s · %s · 可用显卡：%s", accountEmailOrFallback(acc), balPart, acc.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
 					})
 					if !isSel {
 						SmallActionButton(c, pal, "切换使用", nil, false, func() {
-							m.Svc.SelectAccount(accCopy.ID)
+							m.Svc.SelectAccount(acc.ID)
 						})
 					}
 					tierBtn := "会员备注"
@@ -486,11 +425,11 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 						if editingTier {
 							m.EditingTierAccountID = ""
 						} else {
-							m.EditingTierAccountID = accCopy.ID
+							m.EditingTierAccountID = acc.ID
 						}
 					})
 					SmallActionButton(c, pal, "移除", &pal.Coral, false, func() {
-						m.Svc.RequestConfirmRemoveAccount(accCopy.ID)
+						m.Svc.RequestConfirmRemoveAccount(acc.ID)
 					})
 				})
 
@@ -499,22 +438,20 @@ func (m *MainUI) renderAccountsPage(c *ui.Context, pal Palette) {
 					ui.Column(c).FillWidth().Padding(8, 10).Radius(9).Background(pal.SubtleBg).Gap(6).Children(func() {
 						ui.Text(c, "会员备注（仅用于展示区分，实际可抢显卡以 Google 返回清单为准）：").FontSize(11.5).TextColor(pal.TextMuted)
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							for _, tOpt := range core.AllSubscriptionTiers {
-								tierVal := tOpt
+							for _, tierVal := range core.AllSubscriptionTiers {
 								var tint *ui.Color
-								if accCopy.TierUserConfirmed && accCopy.Tier == tierVal {
-									a := pal.Amber
-									tint = &a
+								if acc.TierUserConfirmed && acc.Tier == tierVal {
+									tint = &pal.Amber
 								}
 								SmallActionButton(c, pal, tierVal.ShortBadge(), tint, false, func() {
-									cp := accCopy
-									cp.Tier = tierVal
-									cp.TierUserConfirmed = true
-									if len(cp.EligibleAccelerators) == 0 {
-										cp.PreferredAccelerator = tierVal.DefaultAccelerator()
-									}
-									cp.Sanitize()
-									m.Svc.UpdateAccount(cp)
+									m.updateAccount(acc, func(cp *core.AccountProfile) {
+										cp.Tier = tierVal
+										cp.TierUserConfirmed = true
+										if len(cp.EligibleAccelerators) == 0 {
+											cp.PreferredAccelerator = tierVal.DefaultAccelerator()
+										}
+										cp.Sanitize()
+									})
 									m.EditingTierAccountID = ""
 									m.Svc.ShowToast("已更新会员备注为：" + tierVal.DisplayName())
 								})
@@ -546,33 +483,22 @@ func (m *MainUI) renderEmbeddedOAuthBinder(c *ui.Context, pal Palette, onSuccess
 			ui.Text(c, "第 3 步：把授权码粘贴到下方输入框，点击「完成绑定」即可，无需手选订阅档位。").FontSize(12).TextColor(pal.TextMuted)
 		})
 
-		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "账号备注名").FontSize(13).TextColor(pal.TextMuted).Width(90)
+		labeledRow(c, pal, "账号备注名", 90, 13, 12, func() {
 			ui.TextInput(c, &m.NewAccName).Placeholder("例如：主号 / AI Pro（可留空自动用邮箱前缀）").Grow(1)
 		})
 
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			PillButton(c, pal, "打开浏览器完成 Google 官方授权", true, working || !cliReady, func() {
-				m.formMu.Lock()
-				m.NewAccWorking = true
-				m.NewAccError = ""
-				m.formMu.Unlock()
-				go func() {
+				m.runOAuthTask(func() (func(), error) {
 					u, err := m.Svc.BeginOAuthFlow()
-					m.formMu.Lock()
-					m.NewAccWorking = false
-					if err != nil {
-						m.NewAccError = err.Error()
-					} else {
-						m.NewAccAuthURL = u
-					}
-					m.formMu.Unlock()
+					return func() { m.NewAccAuthURL = u }, err
+				}, func(err error) {
 					if err == nil {
 						m.Svc.ShowToast("已打开浏览器，授权后请复制授权码粘贴到下方")
 					} else if m.Svc.OnUIInvalidate != nil {
 						m.Svc.OnUIInvalidate()
 					}
-				}()
+				})
 			})
 			if authURL != "" {
 				SmallActionButton(c, pal, "复制授权链接", nil, false, func() {
@@ -584,31 +510,22 @@ func (m *MainUI) renderEmbeddedOAuthBinder(c *ui.Context, pal Palette, onSuccess
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.TextInput(c, &m.NewAccAuthCode).Placeholder("粘贴第 2 步复制的 Google 授权码").Grow(1)
 			PillButton(c, pal, "完成绑定", true, working || strings.TrimSpace(m.NewAccAuthCode) == "", func() {
-				m.formMu.Lock()
-				m.NewAccWorking = true
-				m.NewAccError = ""
-				m.formMu.Unlock()
-				name := m.NewAccName
-				code := m.NewAccAuthCode
-				go func() {
+				name, code := m.NewAccName, m.NewAccAuthCode
+				m.runOAuthTask(func() (func(), error) {
 					err := m.Svc.CompleteOAuthFlow(name, "", code)
-					m.formMu.Lock()
-					m.NewAccWorking = false
-					if err != nil {
-						m.NewAccError = err.Error()
-					} else {
+					return func() {
 						m.NewAccName = ""
 						m.NewAccAuthCode = ""
 						m.NewAccAuthURL = ""
-					}
-					m.formMu.Unlock()
+					}, err
+				}, func(err error) {
 					if err == nil && onSuccess != nil {
 						onSuccess()
 					}
 					if m.Svc.OnUIInvalidate != nil {
 						m.Svc.OnUIInvalidate()
 					}
-				}()
+				})
 			})
 		})
 
@@ -633,11 +550,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		if mygo.App.IsReady() {
 			openAtLogin = mygo.App.OpenAtLogin()
 		}
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "开机自动启动").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "登录电脑后静默常驻菜单栏 / 托盘，方便随时看进度").FontSize(12).TextColor(pal.TextMuted)
-			})
+		settingRow(c, pal, "开机自动启动", "登录电脑后静默常驻菜单栏 / 托盘，方便随时看进度", 13.5, 600, 12, 0, nil, nil, func() {
 			if ui.Switch(c, &openAtLogin).Clicked() {
 				if mygo.App.IsReady() {
 					if err := mygo.App.SetOpenAtLogin(openAtLogin); err != nil {
@@ -651,16 +564,11 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "界面外观").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "默认跟随系统深浅色自动切换").FontSize(12).TextColor(pal.TextMuted)
-			})
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
+		settingRow(c, pal, "界面外观", "默认跟随系统深浅色自动切换", 13.5, 600, 12, 0, nil, nil, func() {
+			segmentedBar(c, pal, false, func() {
 				for _, o := range [][2]string{{"system", "跟随系统"}, {"dark", "深色"}, {"light", "浅色"}} {
-					k, lbl := o[0], o[1]
-					ChipToggle(c, pal, lbl, vs.ThemePreference == k, false, func() {
-						m.Svc.UpdateSettings(func(s *core.AppSettings) { s.ThemePreference = k })
+					ChipToggle(c, pal, o[1], vs.ThemePreference == o[0], false, func() {
+						m.Svc.UpdateSettings(func(s *core.AppSettings) { s.ThemePreference = o[0] })
 					})
 				}
 			})
@@ -669,12 +577,8 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 		if runtime.GOOS == "darwin" {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Column(c).Grow(1).Gap(2).Children(func() {
-					ui.Text(c, "顶部菜单栏状态显示").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-					ui.Text(c, "控制顶部菜单栏图标旁是否显示运行卡数与点数（macOS）").FontSize(12).TextColor(pal.TextMuted)
-				})
-				ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0).Children(func() {
+			settingRow(c, pal, "顶部菜单栏状态显示", "控制顶部菜单栏图标旁是否显示运行卡数与点数（macOS）", 13.5, 600, 12, 0, nil, nil, func() {
+				segmentedBar(c, pal, false, func() {
 					cur := vs.StatusBarMode
 					if cur == "" {
 						cur = core.StatusBarCompact
@@ -687,9 +591,8 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 						{core.StatusBarCompact, "简洁"},
 						{core.StatusBarDetailed, "详细"},
 					} {
-						k, lbl := o.mode, o.lbl
-						ChipToggle(c, pal, lbl, cur == k, false, func() {
-							m.Svc.UpdateSettings(func(s *core.AppSettings) { s.StatusBarMode = k })
+						ChipToggle(c, pal, o.lbl, cur == o.mode, false, func() {
+							m.Svc.UpdateSettings(func(s *core.AppSettings) { s.StatusBarMode = o.mode })
 						})
 					}
 				})
@@ -699,11 +602,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 		notif := vs.EnableNotifications
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "桌面通知提醒").FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "抢到卡、装好 ComfyUI、未抢到卡或即将自动关机时弹窗响铃提醒").FontSize(12).TextColor(pal.TextMuted)
-			})
+		settingRow(c, pal, "桌面通知提醒", "抢到卡、装好 ComfyUI、未抢到卡或即将自动关机时弹窗响铃提醒", 13.5, 600, 12, 10, nil, nil, func() {
 			SmallActionButton(c, pal, "测试通知", nil, false, func() {
 				go m.Svc.SendTestNotification()
 			})
@@ -718,25 +617,14 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 	SectionCard(c, pal, "运行环境（官方 google-colab-cli）", strings.ToUpper(runtime.GOOS), func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				detail := "未检测到可执行文件，可点右侧重新打开开箱向导一键安装"
-				if vs.CLIInstalled {
-					ver := ""
-					if env.ColabVersion != "" {
-						ver = " v" + env.ColabVersion
-					}
-					detail = fmt.Sprintf("已就绪%s · %s", ver, env.ColabPath)
-				} else if env.ColabBrokenReason != "" {
-					detail = env.ColabBrokenReason
-				}
+				detail := formatCLIStatusDetail(vs.CLIInstalled, env, "已就绪", "未检测到可执行文件，可点右侧重新打开开箱向导一键安装")
 				ui.Text(c, detail).FontSize(12.5).TextColor(pal.TextPrimary)
 				ui.Text(c, "包管理环境："+env.PackageManagerSummary()).FontSize(11.5).TextColor(pal.TextMuted)
 			})
 			if vs.CLIInstalled {
-				e := pal.Emerald
-				StatusPill(c, pal, &e, "正常")
+				StatusPill(c, pal, &pal.Emerald, "正常")
 			} else {
-				a := pal.Amber
-				StatusPill(c, pal, &a, "需安装")
+				StatusPill(c, pal, &pal.Amber, "需安装")
 			}
 			ActionBtn(c, pal, "重新体检", nil, "refresh", false, vs.IsCheckingEnv, func() {
 				go m.Svc.RefreshEnvironmentCheck()
@@ -751,8 +639,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 	if acc, ok := m.Svc.SelectedAccount(); ok {
 		SectionCard(c, pal, "高级选项与一键重置", "平时不用动，折腾自定义脚本或目录时再展开", func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				e := pal.Emerald
-				ActionBtn(c, pal, "恢复小白推荐默认", &e, "", false, false, func() {
+				ActionBtn(c, pal, "恢复小白推荐默认", &pal.Emerald, "", false, false, func() {
 					m.Svc.ResetAccountToRecommendedDefaults(acc.ID)
 					m.DraftAccountID = ""
 				})
@@ -769,57 +656,45 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 			if m.ShowAdvancedSettings {
 				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Drive 成片目录").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+				labeledRow(c, pal, "Drive 成片目录", 96, 12.5, 10, func() {
 					ui.TextInput(c, &m.DriveOutputDraft).Placeholder("/content/drive/MyDrive/ColabTools/outputs").Grow(1)
 					SmallActionButton(c, pal, "保存目录", nil, false, func() {
-						cp := acc
-						cp.DriveModelsDir = core.SanitizeDriveSubpath(m.DriveModelsDraft, "")
-						cp.DriveOutputDir = core.SanitizeDriveSubpath(m.DriveOutputDraft, "/content/drive/MyDrive/ColabTools/outputs")
-						m.Svc.UpdateAccount(cp)
+						m.updateAccount(acc, func(cp *core.AccountProfile) {
+							cp.DriveModelsDir = core.SanitizeDriveSubpath(m.DriveModelsDraft, "")
+							cp.DriveOutputDir = core.SanitizeDriveSubpath(m.DriveOutputDraft, "/content/drive/MyDrive/ColabTools/outputs")
+						})
 						m.Svc.ShowToast("已保存 Google Drive 目录设置")
 					})
 				})
 
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "Drive 模型目录").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+				labeledRow(c, pal, "Drive 模型目录", 96, 12.5, 10, func() {
 					ui.TextInput(c, &m.DriveModelsDraft).Placeholder("/content/drive/MyDrive/ColabTools/models（留空使用默认）").Grow(1)
 				})
 
-				snapRestore := acc.RestoreCustomNodesSnapshot
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Column(c).Grow(1).Gap(2).Cursor(ui.CursorPointer).OnClick(func() {
-						cp := acc
-						cp.RestoreCustomNodesSnapshot = !acc.RestoreCustomNodesSnapshot
-						m.Svc.UpdateAccount(cp)
-					}).Children(func() {
-						ui.Text(c, "换机自动恢复自定义节点快照").FontSize(12.5).FontWeight(500).TextColor(pal.TextPrimary)
-						ui.Text(c, "默认关闭以保持最快开机；开启后将在关机前记录你在 Manager 装过的节点，下次开机自动恢复。").FontSize(11.5).TextColor(pal.TextMuted)
-					})
-					if ui.Switch(c, &snapRestore).Clicked() || snapRestore != acc.RestoreCustomNodesSnapshot {
-						cp := acc
-						cp.RestoreCustomNodesSnapshot = snapRestore
-						m.Svc.UpdateAccount(cp)
-					}
-				})
+				settingSwitchRow(c, pal,
+					"换机自动恢复自定义节点快照",
+					"默认关闭以保持最快开机；开启后将在关机前记录你在 Manager 装过的节点，下次开机自动恢复。",
+					12.5, 500, 11.5, 10, true, acc.RestoreCustomNodesSnapshot,
+					func(v bool) {
+						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.RestoreCustomNodesSnapshot = v })
+					},
+				)
 
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "自定义启动脚本").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+				labeledRow(c, pal, "自定义启动脚本", 96, 12.5, 10, func() {
 					ui.TextInput(c, &m.DriveScriptDraft).Grow(1)
 					SmallActionButton(c, pal, "保存", nil, false, func() {
-						cp := acc
-						cp.DriveScriptPath = strings.TrimSpace(m.DriveScriptDraft)
-						if cp.DeployRecipe.IsVideoComfy() && cp.DriveScriptPath != "" {
-							cp.DeployRecipe = core.RecipeNone
-						}
-						m.Svc.UpdateAccount(cp)
+						m.updateAccount(acc, func(cp *core.AccountProfile) {
+							cp.DriveScriptPath = strings.TrimSpace(m.DriveScriptDraft)
+							if cp.DeployRecipe.IsVideoComfy() && cp.DriveScriptPath != "" {
+								cp.DeployRecipe = core.RecipeNone
+							}
+						})
 						m.Svc.ShowToast("已保存自定义远端脚本路径")
 					})
 				})
 
 				if strings.TrimSpace(acc.DriveScriptPath) != "" {
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "远端端口").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+					labeledRow(c, pal, "远端端口", 96, 12.5, 10, func() {
 						ui.TextInput(c, &m.RemotePortDraft).Width(90)
 						ui.Text(c, "本地通道端口").FontSize(12.5).TextColor(pal.TextMuted)
 						ui.TextInput(c, &m.LocalPortDraft).Width(90)
@@ -831,10 +706,10 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 								return
 							}
 							m.PortValidationErr = ""
-							cp := acc
-							cp.RemoteServicePort = rp
-							cp.LocalSSHTunnelPort = lp
-							m.Svc.UpdateAccount(cp)
+							m.updateAccount(acc, func(cp *core.AccountProfile) {
+								cp.RemoteServicePort = rp
+								cp.LocalSSHTunnelPort = lp
+							})
 							m.Svc.ShowToast(fmt.Sprintf("端口已保存（远端 :%d / 本地 :%d）", rp, lp))
 						})
 					})
@@ -849,41 +724,37 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 					m.ProvisionProxyDraft = vs.ProvisionProxyURL
 					m.ProvisionProxyDraftSynced = true
 				}
+				applyProxy := func(raw string) {
+					if raw != "" && vs.ProvisionProxyHasAuth && raw == vs.ProvisionProxyURL {
+						m.ProvisionProxyErr = ""
+						m.Svc.ShowToast("当前带认证的开机代理已安全保存在钥匙串")
+						return
+					}
+					if err := m.Svc.SetProvisionProxyURL(raw); err != nil {
+						m.ProvisionProxyErr = err.Error()
+						return
+					}
+					m.ProvisionProxyErr = ""
+					if raw == "" {
+						m.ProvisionProxyDraft = ""
+						m.Svc.ShowToast("已清空开机请求代理，恢复沿用系统默认网络")
+					} else {
+						m.ProvisionProxyDraft = m.Svc.ViewState().ProvisionProxyURL
+						m.Svc.ShowToast("已保存开机请求代理（仅作用于申请开机）")
+					}
+				}
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
-					ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "开机请求代理").FontSize(12.5).TextColor(pal.TextMuted).Width(96)
+					labeledRow(c, pal, "开机请求代理", 96, 12.5, 10, func() {
 						ui.TextInput(c, &m.ProvisionProxyDraft).Placeholder("留空沿用系统默认网络；如 http://127.0.0.1:7890").Grow(1)
 						if vs.ProvisionProxyHasAuth {
 							Badge(c, pal, "钥匙串加密", nil)
 						}
 						SmallActionButton(c, pal, "保存代理", nil, false, func() {
-							raw := strings.TrimSpace(m.ProvisionProxyDraft)
-							if raw != "" && vs.ProvisionProxyHasAuth && raw == vs.ProvisionProxyURL {
-								m.ProvisionProxyErr = ""
-								m.Svc.ShowToast("当前带认证的开机代理已安全保存在钥匙串")
-								return
-							}
-							if err := m.Svc.SetProvisionProxyURL(raw); err != nil {
-								m.ProvisionProxyErr = err.Error()
-								return
-							}
-							m.ProvisionProxyErr = ""
-							m.ProvisionProxyDraft = m.Svc.ViewState().ProvisionProxyURL
-							if raw == "" {
-								m.Svc.ShowToast("已清空开机请求代理，恢复沿用系统默认网络")
-							} else {
-								m.Svc.ShowToast("已保存开机请求代理（仅作用于申请开机）")
-							}
+							applyProxy(strings.TrimSpace(m.ProvisionProxyDraft))
 						})
 						if vs.ProvisionProxyURL != "" || m.ProvisionProxyDraft != "" {
 							SmallActionButton(c, pal, "清空", nil, false, func() {
-								if err := m.Svc.SetProvisionProxyURL(""); err != nil {
-									m.ProvisionProxyErr = err.Error()
-									return
-								}
-								m.ProvisionProxyDraft = ""
-								m.ProvisionProxyErr = ""
-								m.Svc.ShowToast("已清空开机请求代理，恢复沿用系统默认网络")
+								applyProxy("")
 							})
 						}
 					})
@@ -902,21 +773,14 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 
 	// 4. Application Auto-Update Card
 	SectionCard(c, pal, "应用更新", "当前版本 v"+app.AppVersion, func() {
-		autoUp := vs.AutoCheckUpdates
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				label := "自动检查并在后台准备更新"
-				note := "启动与每 12 小时自动检查 GitHub Releases，发现新版时后台下载验签。就绪后可点击「重启以安装更新」。"
-				if runtime.GOOS == "windows" {
-					label = "自动检查更新"
-					note = "启动时和每 12 小时检查 GitHub Releases，发现新版可打开下载页更新 Windows 程序。"
-				}
-				ui.Text(c, label).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, note).FontSize(12).TextColor(pal.TextMuted)
-			})
-			if ui.Switch(c, &autoUp).Clicked() || autoUp != vs.AutoCheckUpdates {
-				m.Svc.UpdateSettings(func(s *core.AppSettings) { s.AutoCheckUpdates = autoUp })
-			}
+		label := "自动检查并在后台准备更新"
+		note := "启动与每 12 小时自动检查 GitHub Releases，发现新版时后台下载验签。就绪后可点击「重启以安装更新」。"
+		if runtime.GOOS == "windows" {
+			label = "自动检查更新"
+			note = "启动时和每 12 小时检查 GitHub Releases，发现新版可打开下载页更新 Windows 程序。"
+		}
+		settingSwitchRow(c, pal, label, note, 13.5, 600, 12, 10, false, vs.AutoCheckUpdates, func(v bool) {
+			m.Svc.UpdateSettings(func(s *core.AppSettings) { s.AutoCheckUpdates = v })
 		})
 
 		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
@@ -993,27 +857,25 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 			ui.Column(c).Grow(1).Gap(4).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, "Colab Tools").FontSize(16).Bold().TextColor(pal.TextPrimary)
-					a := pal.Amber
-					StatusPill(c, pal, &a, "v"+app.AppVersion)
-					s := pal.Sky
+					StatusPill(c, pal, &pal.Amber, "v"+app.AppVersion)
 					platform := "macOS"
 					if runtime.GOOS == "windows" {
 						platform = "Windows"
 					}
-					StatusPill(c, pal, &s, platform)
+					StatusPill(c, pal, &pal.Sky, platform)
 				})
 				ui.Text(c, "通过 Google 官方 google-colab-cli 管理云端机器").FontSize(12).TextColor(pal.TextMuted)
 			})
-			SmallActionButton(c, pal, "GitHub", nil, false, func() {
-				if m.Svc.URLOpener != nil {
-					m.Svc.URLOpener("https://github.com/LJMStark/Colab-Tools")
-				}
-			})
-			SmallActionButton(c, pal, "X (@starkljm)", nil, false, func() {
-				if m.Svc.URLOpener != nil {
-					m.Svc.URLOpener("https://x.com/starkljm")
-				}
-			})
+			for _, link := range [][2]string{
+				{"GitHub", "https://github.com/LJMStark/Colab-Tools"},
+				{"X (@starkljm)", "https://x.com/starkljm"},
+			} {
+				SmallActionButton(c, pal, link[0], nil, false, func() {
+					if m.Svc.URLOpener != nil {
+						m.Svc.URLOpener(link[1])
+					}
+				})
+			}
 			SmallActionButton(c, pal, "Colab 续费", nil, false, func() {
 				m.Svc.OpenColabPayPage()
 			})

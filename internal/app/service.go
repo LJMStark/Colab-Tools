@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,7 +25,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.35"
+const AppVersion = "0.3.36"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -40,9 +41,8 @@ const (
 var MainSectionTitles = []string{"主页", "记录", "账号", "设置"}
 
 type deployWatchHandle struct {
-	token    string
-	endpoint string
-	cancel   context.CancelFunc
+	token  string
+	cancel context.CancelFunc
 }
 
 // ViewStateSnapshot provides a lock-safe snapshot of Service UI state for concurrent rendering.
@@ -163,7 +163,6 @@ type Service struct {
 	lastManualFetch         time.Time
 	sshTunnels              map[string]*exec.Cmd
 	sshADCPaths             map[string]string
-	sshStderrs              map[string]*tunnelStderrBuffer
 	deployFlowCancels       map[string]deployWatchHandle
 	deployWatchCancels      map[string]deployWatchHandle
 	driveMountCancels       map[string]deployWatchHandle
@@ -224,7 +223,6 @@ func NewService(skipBootstrap bool) *Service {
 		sshStarting:            map[string]bool{},
 		sshTunnels:             map[string]*exec.Cmd{},
 		sshADCPaths:            map[string]string{},
-		sshStderrs:             map[string]*tunnelStderrBuffer{},
 		deployFlowCancels:      map[string]deployWatchHandle{},
 		deployWatchCancels:     map[string]deployWatchHandle{},
 		driveMountCancels:      map[string]deployWatchHandle{},
@@ -305,17 +303,19 @@ func NewService(skipBootstrap bool) *Service {
 				rt.QueueCircuitBreakTill = &u
 				rt.LastRateLimitCode = "429"
 			}
+			var pendingTitle, pendingNote string
 			if s.pendingCorrupt {
-				rt.PendingProvisionCheck = true
-				rt.PendingProvisionNote = "上次开机防重记录文件损坏，为防止重复开卡请先点「立即核对状态」确认云端状态。"
-				rt.LastErrorTitle = "开机防重记录异常，需先核对云端状态"
-				rt.LastError = rt.PendingProvisionNote
-				rt.LastErrorAction = "reconcile"
+				pendingTitle = "开机防重记录异常，需先核对云端状态"
+				pendingNote = "上次开机防重记录文件损坏，为防止重复开卡请先点「立即核对状态」确认云端状态。"
 			} else if pending, ok := s.pendingProvisions[acc.ID]; ok {
+				pendingTitle = "上次开机申请结果待核实"
+				pendingNote = fmt.Sprintf("检测到上次退出前有未确认结果的 %s 开机申请，正在只读核实是否已开机…", nonEmptyOrDefault(pending.TargetDisplay, "云端显卡"))
+			}
+			if pendingNote != "" {
 				rt.PendingProvisionCheck = true
-				rt.PendingProvisionNote = fmt.Sprintf("检测到上次退出前有未确认结果的 %s 开机申请，正在只读核实是否已开机…", nonEmptyOrDefault(pending.TargetDisplay, "云端显卡"))
-				rt.LastErrorTitle = "上次开机申请结果待核实"
-				rt.LastError = rt.PendingProvisionNote
+				rt.PendingProvisionNote = pendingNote
+				rt.LastErrorTitle = pendingTitle
+				rt.LastError = pendingNote
 				rt.LastErrorAction = "reconcile"
 			}
 			s.Runtime[acc.ID] = rt
@@ -343,21 +343,123 @@ func (s *Service) notifyUI() {
 	}
 }
 
-func (s *Service) cloneSettingsLocked() core.AppSettings {
-	cp := s.Settings
-	cp.Accounts = make([]core.AccountProfile, len(s.Settings.Accounts))
-	for i, acc := range s.Settings.Accounts {
-		acc.QueueTargets = slices.Clone(acc.QueueTargets)
-		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
-		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
-		cp.Accounts[i] = acc
+func (s *Service) mutateAndNotify(fn func()) {
+	s.mu.Lock()
+	fn()
+	s.mu.Unlock()
+	s.notifyUI()
+}
+
+func (s *Service) openURL(u string) bool {
+	s.mu.RLock()
+	opener := s.URLOpener
+	s.mu.RUnlock()
+	if opener == nil {
+		return false
 	}
-	if s.Settings.QueueCooldownsByAccount != nil {
-		cp.QueueCooldownsByAccount = make(map[string]time.Time, len(s.Settings.QueueCooldownsByAccount))
-		for k, v := range s.Settings.QueueCooldownsByAccount {
-			cp.QueueCooldownsByAccount[k] = v
+	opener(u)
+	return true
+}
+
+func cloneAccountProfile(acc core.AccountProfile) core.AccountProfile {
+	acc.QueueTargets = slices.Clone(acc.QueueTargets)
+	acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
+	acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
+	return acc
+}
+
+func (s *Service) cloneAccountsLocked() []core.AccountProfile {
+	out := make([]core.AccountProfile, len(s.Settings.Accounts))
+	for i, acc := range s.Settings.Accounts {
+		out[i] = cloneAccountProfile(acc)
+	}
+	return out
+}
+
+func (s *Service) findAccountIndexLocked(id string) int {
+	for i := range s.Settings.Accounts {
+		if s.Settings.Accounts[i].ID == id {
+			return i
 		}
 	}
+	return -1
+}
+
+func (s *Service) ensureRuntimeLocked(accountID string) core.AccountRuntimeState {
+	rt := s.Runtime[accountID]
+	if rt.ContextLimit == 0 {
+		return core.NewAccountRuntimeState()
+	}
+	return rt
+}
+
+func (s *Service) syncEligibleAcceleratorsLocked(accountID string, usage *colab.UsageSnapshot) (core.AccountProfile, bool) {
+	if usage == nil || !usage.EligibleKnown {
+		return core.AccountProfile{}, false
+	}
+	idx := s.findAccountIndexLocked(accountID)
+	if idx < 0 || slices.Equal(s.Settings.Accounts[idx].EligibleAccelerators, usage.EligibleAccelerators) {
+		return core.AccountProfile{}, false
+	}
+	s.Settings.Accounts[idx].EligibleAccelerators = slices.Clone(usage.EligibleAccelerators)
+	// Preserve user's explicit HighMem and legacy/confirmed Tier preferences;
+	// only refresh hardware eligibility and re-sanitize legal targets.
+	s.Settings.Accounts[idx].Sanitize()
+	return s.Settings.Accounts[idx], true
+}
+
+func (s *Service) inFlightForAccount(accountID string) *core.HistoryRecord {
+	if s.History == nil {
+		return nil
+	}
+	if rec, ok := s.History.InFlightByAccount()[accountID]; ok {
+		return &rec
+	}
+	return nil
+}
+
+func (s *Service) commitSnapshotHistory(acc core.AccountProfile, closedRec, nextInFlight *core.HistoryRecord, notifyExternalStop bool) {
+	if closedRec != nil {
+		s.recordHistory(*closedRec)
+		if notifyExternalStop && (closedRec.ShutdownReason == core.ShutdownExternalOrLost || closedRec.ShutdownReason == core.ShutdownCapReached) {
+			hwLbl := nonEmptyOrDefault(closedRec.Hardware, "云端机器")
+			s.SendNotification("云端机器已被 Google 回收停机", fmt.Sprintf("%s 的 %s 已停止运行（非本软件关机），可在「记录」查看详情", acc.DisplayName, hwLbl), true)
+		}
+	}
+	if nextInFlight != nil {
+		s.upsertInFlight(*nextInFlight)
+	}
+	s.notifyUI()
+}
+
+func (s *Service) startTickerLoop(interval time.Duration, fn func(time.Time)) {
+	go func() {
+		tk := time.NewTicker(interval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-s.stopLoops:
+				return
+			case now := <-tk.C:
+				fn(now)
+			}
+		}
+	}()
+}
+
+func cancelAllHandlesLocked(m map[string]deployWatchHandle) {
+	for id, h := range m {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		delete(m, id)
+	}
+}
+
+func (s *Service) cloneSettingsLocked() core.AppSettings {
+	cp := s.Settings
+	cp.Accounts = s.cloneAccountsLocked()
+	cp.QueueCooldownsByAccount = maps.Clone(s.Settings.QueueCooldownsByAccount)
 	return cp
 }
 
@@ -379,7 +481,7 @@ func (s *Service) saveSettingsSnapshotE() error {
 	return err
 }
 
-func (s *Service) saveSettingsSnapshot(_ core.AppSettings) {
+func (s *Service) saveSettings() {
 	if err := s.saveSettingsSnapshotE(); err != nil {
 		s.ShowToast("保存配置文件失败：" + err.Error())
 	}
@@ -416,19 +518,17 @@ func (s *Service) StartBackgroundServices() {
 			if imported := s.TryImportSystemDefaultAccount(); imported {
 				s.mu.Lock()
 				s.Settings.HasCompletedOnboarding = true
-				snap := s.cloneSettingsLocked()
 				s.mu.Unlock()
-				s.saveSettingsSnapshot(snap)
+				s.saveSettings()
 				completed = true
 			}
 		}
 
 		if !cliOK || (!completed && len(s.AccountsSnapshot()) == 0) {
-			s.mu.Lock()
-			s.ShowingOnboarding = true
-			s.OnboardingStep = 1
-			s.mu.Unlock()
-			s.notifyUI()
+			s.mutateAndNotify(func() {
+				s.ShowingOnboarding = true
+				s.OnboardingStep = 1
+			})
 			if s.OnOpenMainWin != nil {
 				s.OnOpenMainWin(SectionHome, true)
 			}
@@ -439,18 +539,7 @@ func (s *Service) StartBackgroundServices() {
 	}()
 
 	// 1-second tick: watchdog idle counter + stopwatch/queue countdown repaint
-	go func() {
-		tk := time.NewTicker(1 * time.Second)
-		defer tk.Stop()
-		for {
-			select {
-			case <-s.stopLoops:
-				return
-			case now := <-tk.C:
-				s.handleOneSecondTick(now)
-			}
-		}
-	}()
+	s.startTickerLoop(1*time.Second, s.handleOneSecondTick)
 
 	// Periodic staggered background refresh
 	go func() {
@@ -468,18 +557,9 @@ func (s *Service) StartBackgroundServices() {
 	}()
 
 	// Fast 20s LLM /slots probe when running
-	go func() {
-		tk := time.NewTicker(20 * time.Second)
-		defer tk.Stop()
-		for {
-			select {
-			case <-s.stopLoops:
-				return
-			case <-tk.C:
-				s.pollRunningLLMSlots()
-			}
-		}
-	}()
+	s.startTickerLoop(20*time.Second, func(time.Time) {
+		s.pollRunningLLMSlots()
+	})
 
 	s.startUpdateCheckLoop()
 }
@@ -495,34 +575,20 @@ func (s *Service) Shutdown() {
 			h.cancel()
 		}
 	}
-	for id, fh := range s.deployFlowCancels {
-		if fh.cancel != nil {
-			fh.cancel()
-		}
-		delete(s.deployFlowCancels, id)
-	}
-	for id, wh := range s.deployWatchCancels {
-		if wh.cancel != nil {
-			wh.cancel()
-		}
-		delete(s.deployWatchCancels, id)
-	}
+	cancelAllHandlesLocked(s.deployFlowCancels)
+	cancelAllHandlesLocked(s.deployWatchCancels)
 	if s.cliInstallCancel != nil {
 		s.cliInstallCancel()
 	}
 	s.serviceClosed = true
-	s.stageGen++
-	stageCancel := s.stageCancel
-	s.stageCancel = nil
-	s.updateStaging = false
+	stageCancel := s.cancelStagingLocked(false)
 	ids := make([]string, 0, len(s.sshTunnels))
 	for id := range s.sshTunnels {
 		ids = append(ids, id)
 	}
 	var unusedStageDir string
-	if !s.upgradeExiting && s.stagedUpdate != nil && s.stagedUpdate.WorkDir != "" {
-		unusedStageDir = s.stagedUpdate.WorkDir
-		s.stagedUpdate = nil
+	if !s.upgradeExiting {
+		unusedStageDir = s.takeStagedWorkDirLocked()
 	}
 	s.mu.Unlock()
 	if stageCancel != nil {
@@ -540,19 +606,14 @@ func (s *Service) Shutdown() {
 	case <-stageDone:
 	case <-time.After(2 * time.Second):
 	}
-	if unusedStageDir != "" {
-		_ = os.RemoveAll(unusedStageDir)
-	}
+	removeDirIfSet(unusedStageDir)
 	var lateStageDir string
 	s.mu.Lock()
-	if !s.upgradeExiting && s.stagedUpdate != nil && s.stagedUpdate.WorkDir != "" {
-		lateStageDir = s.stagedUpdate.WorkDir
-		s.stagedUpdate = nil
+	if !s.upgradeExiting {
+		lateStageDir = s.takeStagedWorkDirLocked()
 	}
 	s.mu.Unlock()
-	if lateStageDir != "" {
-		_ = os.RemoveAll(lateStageDir)
-	}
+	removeDirIfSet(lateStageDir)
 }
 
 func (s *Service) ShowToast(msg string) {
@@ -747,49 +808,27 @@ func (s *Service) ViewState() ViewStateSnapshot {
 }
 
 func (s *Service) SetShowingOnboarding(show bool) {
-	s.mu.Lock()
-	s.ShowingOnboarding = show
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() { s.ShowingOnboarding = show })
 }
 
 func (s *Service) SetOnboardingStep(step int) {
-	s.mu.Lock()
-	s.OnboardingStep = step
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() { s.OnboardingStep = step })
 }
 
 func (s *Service) AccountsSnapshot() []core.AccountProfile {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]core.AccountProfile, len(s.Settings.Accounts))
-	for i, acc := range s.Settings.Accounts {
-		acc.QueueTargets = slices.Clone(acc.QueueTargets)
-		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
-		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
-		out[i] = acc
-	}
-	return out
+	return s.cloneAccountsLocked()
 }
 
 func (s *Service) SelectedAccount() (core.AccountProfile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, acc := range s.Settings.Accounts {
-		if acc.ID == s.Settings.SelectedAccountID {
-			acc.QueueTargets = slices.Clone(acc.QueueTargets)
-			acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
-			acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
-			return acc, true
-		}
+	if idx := s.findAccountIndexLocked(s.Settings.SelectedAccountID); idx >= 0 {
+		return cloneAccountProfile(s.Settings.Accounts[idx]), true
 	}
 	if len(s.Settings.Accounts) > 0 {
-		acc := s.Settings.Accounts[0]
-		acc.QueueTargets = slices.Clone(acc.QueueTargets)
-		acc.EligibleAccelerators = slices.Clone(acc.EligibleAccelerators)
-		acc.GPUOverrides = core.CloneGPUOverrideRules(acc.GPUOverrides)
-		return acc, true
+		return cloneAccountProfile(s.Settings.Accounts[0]), true
 	}
 	return core.AccountProfile{}, false
 }
@@ -842,9 +881,8 @@ func (s *Service) ExportHistoryCSV(filter core.HistoryFilter) (string, error) {
 func (s *Service) SelectAccount(accountID string) {
 	s.mu.Lock()
 	s.Settings.SelectedAccountID = accountID
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.notifyUI()
 }
 
@@ -859,14 +897,11 @@ func (s *Service) updateAccountProfile(updated core.AccountProfile, syncRunningI
 	}
 	s.mu.Lock()
 	var prev core.AccountProfile
-	foundPrev := false
-	for i := range s.Settings.Accounts {
-		if s.Settings.Accounts[i].ID == updated.ID {
-			prev = s.Settings.Accounts[i]
-			foundPrev = true
-			s.Settings.Accounts[i] = updated
-			break
-		}
+	idx := s.findAccountIndexLocked(updated.ID)
+	foundPrev := idx >= 0
+	if foundPrev {
+		prev = s.Settings.Accounts[idx]
+		s.Settings.Accounts[idx] = updated
 	}
 	if rt, ok := s.Runtime[updated.ID]; ok {
 		if rt.Phase.IsQueuing() {
@@ -883,18 +918,16 @@ func (s *Service) updateAccountProfile(updated core.AccountProfile, syncRunningI
 			s.Runtime[updated.ID] = rt
 		}
 	}
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.notifyUI()
 }
 
 func (s *Service) UpdateSettings(fn func(*core.AppSettings)) {
 	s.mu.Lock()
 	fn(&s.Settings)
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.notifyUI()
 }
 
@@ -917,28 +950,23 @@ func (s *Service) RemoveAccount(accountID string) {
 	_ = s.Vault.DeleteLLMAPIKey(accountID)
 
 	s.mu.Lock()
-	filtered := make([]core.AccountProfile, 0, len(s.Settings.Accounts))
-	for _, acc := range s.Settings.Accounts {
-		if acc.ID != accountID {
-			filtered = append(filtered, acc)
-		}
-	}
-	s.Settings.Accounts = filtered
+	s.Settings.Accounts = slices.DeleteFunc(s.Settings.Accounts, func(acc core.AccountProfile) bool {
+		return acc.ID == accountID
+	})
 	delete(s.Runtime, accountID)
 	delete(s.Settings.QueueCooldownsByAccount, accountID)
 	if s.Settings.SelectedAccountID == accountID {
-		if len(filtered) > 0 {
-			s.Settings.SelectedAccountID = filtered[0].ID
+		if len(s.Settings.Accounts) > 0 {
+			s.Settings.SelectedAccountID = s.Settings.Accounts[0].ID
 		} else {
 			s.Settings.SelectedAccountID = ""
 		}
 	}
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
 	if s.History != nil {
 		_ = s.History.DeleteInFlight(accountID, "")
 	}
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.ShowToast("已移除账号并清理对应系统凭据")
 }
 
@@ -1010,13 +1038,8 @@ func (s *Service) TotalBalanceAndRate() (float64, float64) {
 func (s *Service) accountByID(id string) (core.AccountProfile, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, a := range s.Settings.Accounts {
-		if a.ID == id {
-			a.QueueTargets = slices.Clone(a.QueueTargets)
-			a.EligibleAccelerators = slices.Clone(a.EligibleAccelerators)
-			a.GPUOverrides = core.CloneGPUOverrideRules(a.GPUOverrides)
-			return a, true
-		}
+	if idx := s.findAccountIndexLocked(id); idx >= 0 {
+		return cloneAccountProfile(s.Settings.Accounts[idx]), true
 	}
 	return core.AccountProfile{}, false
 }

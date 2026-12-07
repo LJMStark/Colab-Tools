@@ -6,7 +6,6 @@ import (
 
 	"github.com/LJMStark/Colab-Tools/internal/app"
 	"github.com/LJMStark/Colab-Tools/internal/core"
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -26,34 +25,22 @@ func NewPopoverUI(svc *app.Service) *PopoverUI {
 	return &PopoverUI{Svc: svc}
 }
 
-func (p *PopoverUI) isDark() bool {
-	if p.ForceTheme == "dark" {
-		return true
+func (p *PopoverUI) openMain(sec app.MainSection) {
+	if p.OnOpenMain != nil {
+		p.OnOpenMain(sec)
 	}
-	if p.ForceTheme == "light" {
-		return false
-	}
-	switch p.Svc.ViewState().ThemePreference {
-	case "dark":
-		return true
-	case "light":
-		return false
-	default:
-		if mygo.App.IsReady() {
-			return mygo.Theme.IsDark()
-		}
-		return true
+}
+
+func (p *PopoverUI) requestStop(accountID string) {
+	if p.OnRequestStop != nil {
+		p.OnRequestStop(accountID)
+	} else {
+		p.Svc.RequestConfirmStop(accountID)
 	}
 }
 
 func (p *PopoverUI) View(c *ui.Context) {
-	dark := p.isDark()
-	if dark {
-		c.SetTheme(ui.DarkTheme())
-	} else {
-		c.SetTheme(ui.LightTheme())
-	}
-	pal := PaletteFor(dark)
+	pal := resolveThemePalette(c, p.ForceTheme, p.Svc.ViewState().ThemePreference)
 
 	ApplyWindowBackdrop(c, ui.Column(c).Fill(), pal).Children(func() {
 		p.renderHeader(c, pal)
@@ -76,9 +63,7 @@ func (p *PopoverUI) View(c *ui.Context) {
 									p.OnOpenOnboarding()
 								} else {
 									p.Svc.ReopenOnboarding()
-									if p.OnOpenMain != nil {
-										p.OnOpenMain(app.SectionHome)
-									}
+									p.openMain(app.SectionHome)
 								}
 							})
 						})
@@ -146,19 +131,16 @@ func (p *PopoverUI) renderAccountStrip(c *ui.Context, pal Palette, accounts []co
 	ui.Row(c).FillWidth().Padding(8, 14).Gap(6).AlignItems(ui.Center).Children(func() {
 		var ovTint *ui.Color
 		if p.OverviewMode {
-			t := pal.Amber
-			ovTint = &t
+			ovTint = &pal.Amber
 		}
 		SmallActionButton(c, pal, "总览", ovTint, false, func() {
 			p.OverviewMode = true
 		})
-		for _, a := range accounts {
-			acc := a
+		for _, acc := range accounts {
 			rt := p.Svc.StateFor(acc.ID)
 			var tint *ui.Color
 			if !p.OverviewMode && acc.ID == selAcc.ID {
-				t := pal.Emerald
-				tint = &t
+				tint = &pal.Emerald
 			}
 			SmallActionButton(c, pal, fmt.Sprintf("%s %.0f", acc.DisplayName, rt.CUBalance), tint, false, func() {
 				p.OverviewMode = false
@@ -190,11 +172,10 @@ func (p *PopoverUI) renderMultiOverview(c *ui.Context, pal Palette, accounts []c
 	})
 
 	SectionCard(c, pal, fmt.Sprintf("多账号并行工作区 (%d)", len(accounts)), "点数 / 控制", func() {
-		for idx, a := range accounts {
+		for idx, acc := range accounts {
 			if idx > 0 {
 				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 			}
-			acc := a
 			rt := p.Svc.StateFor(acc.ID)
 			dot := AccountTagColor(pal, acc.ColorTag)
 			if rt.Phase.IsRunning() {
@@ -219,11 +200,7 @@ func (p *PopoverUI) renderMultiOverview(c *ui.Context, pal Palette, accounts []c
 				ui.Text(c, core.FormatCU(rt.CUBalance)).FontSize(13.5).FontWeight(600).FontFeatures("tnum").TextColor(pal.TextPrimary)
 				if rt.Phase.IsRunning() {
 					SmallActionButton(c, pal, "停", &pal.Coral, false, func() {
-						if p.OnRequestStop != nil {
-							p.OnRequestStop(acc.ID)
-						} else {
-							p.Svc.RequestConfirmStop(acc.ID)
-						}
+						p.requestStop(acc.ID)
 					})
 				} else if rt.Phase.IsQueuing() {
 					SmallActionButton(c, pal, "取消", &pal.Coral, false, func() {
@@ -264,11 +241,7 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 		})
 		if rt.Phase.IsRunning() {
 			SmallActionButton(c, pal, "⏻ 关机止损", &pal.Coral, false, func() {
-				if p.OnRequestStop != nil {
-					p.OnRequestStop(acc.ID)
-				} else {
-					p.Svc.RequestConfirmStop(acc.ID)
-				}
+				p.requestStop(acc.ID)
 			})
 		} else if rt.Phase.IsQueuing() {
 			SmallActionButton(c, pal, "取消排队", &pal.Coral, false, func() {
@@ -285,14 +258,17 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 		ui.Row(c).FillWidth().Padding(8, 10).Radius(9).Background(WithAlpha(pal.Amber, 0.12)).Border(1, WithAlpha(pal.Amber, 0.35)).AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, rt.LastError).FontSize(11.5).TextColor(pal.TextPrimary).Grow(1).MaxLines(2).Ellipsis("…")
 			SmallActionButton(c, pal, "查看", nil, false, func() {
-				if p.OnOpenMain != nil {
-					p.OnOpenMain(app.SectionHome)
-				}
+				p.openMain(app.SectionHome)
 			})
 		})
 	}
 
 	taskLabel := rt.EffectiveSessionTaskLabel(acc)
+	switchPlanBtn := func() {
+		SmallActionButton(c, pal, "换方案 ›", nil, false, func() {
+			p.openMain(app.SectionHome)
+		})
+	}
 
 	if rt.Phase.IsRunning() {
 		ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1)).Gap(10).Children(func() {
@@ -305,7 +281,7 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 			})
 			BentoCard(c, pal, 126, func() {
 				TileHeader(c, pal, pal.Amber, "GPU", rt.ShortGPUName(), nil)
-				DrawSparkline(c, pal, rt.GPUUtilHistory, pal.Amber, 26)
+				DrawAmberAreaCurve(c, pal, rt.GPUUtilHistory, pal.Amber, len(rt.GPUUtilHistory) >= 2, 26)
 				ui.Spacer(c)
 				ui.Textf(c, "%d%% · %.2f/h", rt.GPUUtilPercent, rt.CURatePerHour).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextMuted)
 			})
@@ -327,11 +303,7 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 					}
 					ui.Text(c, fmt.Sprintf("%s · %s", taskLabel, core.EffectiveGPUPlanSummary(acc))).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
 				})
-				SmallActionButton(c, pal, "换方案 ›", nil, false, func() {
-					if p.OnOpenMain != nil {
-						p.OnOpenMain(app.SectionHome)
-					}
-				})
+				switchPlanBtn()
 			})
 			drawPopoverAmberEnergyBar(c, pal, energyRatio, !ok)
 		})
@@ -351,11 +323,7 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 					ui.Text(c, fmt.Sprintf("当前任务：%s", taskLabel)).FontSize(12).TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
 					ui.Text(c, core.PrelaunchSummary(acc)).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
 				})
-				SmallActionButton(c, pal, "换方案 ›", nil, false, func() {
-					if p.OnOpenMain != nil {
-						p.OnOpenMain(app.SectionHome)
-					}
-				})
+				switchPlanBtn()
 			})
 		})
 	}
@@ -371,11 +339,9 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 		}
 	}
 	SectionCard(c, pal, "快捷操作", guardStatus, func() {
-		hasTargets := acc.AutoSyncCCSwitch || acc.AutoSyncOpenCode || acc.AutoSyncCodex
-		allSynced := hasTargets && (!acc.AutoSyncCCSwitch || rt.CCSwitchSynced) && (!acc.AutoSyncOpenCode || rt.OpenCodeSynced) && (!acc.AutoSyncCodex || rt.CodexSynced)
+		hasTargets, allSynced := llmClientSyncStatus(acc, rt)
 		sessRecipe, _, sessKind, sessLLM := rt.EffectiveSessionState(acc)
 		isVideo := !sessLLM && (sessRecipe.IsVideoComfy() || sessKind == core.WorkloadVideo)
-		amber := pal.Amber
 		ui.Row(c).FillWidth().Gap(7).Children(func() {
 			if isVideo {
 				if rt.Phase.IsRunning() && !rt.ServerHealthy {
@@ -384,17 +350,15 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 						if rt.WorkloadMetricValue != "" {
 							lbl = "部署 " + rt.WorkloadMetricValue
 						}
-						ActionBtn(c, pal, lbl, &amber, "", true, false, func() {
-							if p.OnOpenMain != nil {
-								p.OnOpenMain(app.SectionHome)
-							}
-						})
-					} else if rt.DeployFailed {
-						ActionBtn(c, pal, "重新部署", &amber, "", true, false, func() {
-							p.Svc.DeployNow(acc.ID)
+						ActionBtn(c, pal, lbl, &pal.Amber, "", true, false, func() {
+							p.openMain(app.SectionHome)
 						})
 					} else {
-						ActionBtn(c, pal, "立即部署", &amber, "", true, false, func() {
+						depLbl := "立即部署"
+						if rt.DeployFailed {
+							depLbl = "重新部署"
+						}
+						ActionBtn(c, pal, depLbl, &pal.Amber, "", true, false, func() {
 							p.Svc.DeployNow(acc.ID)
 						})
 					}
@@ -403,9 +367,9 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 					var tint *ui.Color
 					if rt.ComfyOpening {
 						comfyLabel = "连接中…"
-						tint = &amber
+						tint = &pal.Amber
 					} else if rt.Phase.IsRunning() && rt.ServerHealthy {
-						tint = &amber
+						tint = &pal.Amber
 					}
 					ActionBtn(c, pal, comfyLabel, tint, "", true, !rt.Phase.IsRunning() || rt.ComfyOpening, func() {
 						go p.Svc.OpenComfyUI(acc.ID)
@@ -419,15 +383,15 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 				var tint *ui.Color
 				if allSynced {
 					syncLbl = "✓ 已同步"
-					tint = &amber
+					tint = &pal.Amber
 				} else if rt.PublicURL != "" {
 					syncLbl = "同步工具"
 				}
 				ActionBtn(c, pal, syncLbl, tint, "", true, false, func() {
 					if hasTargets && rt.PublicURL != "" {
 						go p.Svc.SyncAllEnabledClients(acc.ID, false)
-					} else if p.OnOpenMain != nil {
-						p.OnOpenMain(app.SectionHome)
+					} else {
+						p.openMain(app.SectionHome)
 					}
 				})
 				ActionBtn(c, pal, ">_ Claude", nil, "", true, !rt.Phase.IsRunning() || rt.PublicURL == "", func() {
@@ -444,32 +408,29 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 }
 
 func (p *PopoverUI) renderFooter(c *ui.Context, pal Palette) {
-	ui.Row(c).FillWidth().Padding(9, 16).AlignItems(ui.Center).Gap(10).Children(func() {
-		ui.Text(c, "v"+app.AppVersion).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextFaint)
-		ui.Spacer(c)
-		ui.Text(c, "主控制台").FontSize(12).FontWeight(500).TextColor(pal.TextMuted).Cursor(ui.CursorPointer).OnClick(func() {
-			if p.OnOpenMain != nil {
-				p.OnOpenMain(app.SectionHome)
-			}
-		})
-		ui.Text(c, "·").FontSize(12).TextColor(pal.TextFaint)
-		ui.Text(c, "记录").FontSize(12).FontWeight(500).TextColor(pal.TextMuted).Cursor(ui.CursorPointer).OnClick(func() {
-			if p.OnOpenMain != nil {
-				p.OnOpenMain(app.SectionHistory)
-			}
-		})
-		ui.Text(c, "·").FontSize(12).TextColor(pal.TextFaint)
-		ui.Text(c, "设置").FontSize(12).FontWeight(500).TextColor(pal.TextMuted).Cursor(ui.CursorPointer).OnClick(func() {
-			if p.OnOpenMain != nil {
-				p.OnOpenMain(app.SectionSettings)
-			}
-		})
-		ui.Text(c, "·").FontSize(12).TextColor(pal.TextFaint)
-		ui.Text(c, "退出").FontSize(12).FontWeight(500).TextColor(pal.Coral).Cursor(ui.CursorPointer).OnClick(func() {
+	items := []struct {
+		label   string
+		col     ui.Color
+		onClick func()
+	}{
+		{"主控制台", pal.TextMuted, func() { p.openMain(app.SectionHome) }},
+		{"记录", pal.TextMuted, func() { p.openMain(app.SectionHistory) }},
+		{"设置", pal.TextMuted, func() { p.openMain(app.SectionSettings) }},
+		{"退出", pal.Coral, func() {
 			if p.OnQuit != nil {
 				p.OnQuit()
 			}
-		})
+		}},
+	}
+	ui.Row(c).FillWidth().Padding(9, 16).AlignItems(ui.Center).Gap(10).Children(func() {
+		ui.Text(c, "v"+app.AppVersion).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextFaint)
+		ui.Spacer(c)
+		for i, it := range items {
+			if i > 0 {
+				ui.Text(c, "·").FontSize(12).TextColor(pal.TextFaint)
+			}
+			ui.Text(c, it.label).FontSize(12).FontWeight(500).TextColor(it.col).Cursor(ui.CursorPointer).OnClick(it.onClick)
+		}
 	})
 }
 

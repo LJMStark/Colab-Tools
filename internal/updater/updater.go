@@ -3,6 +3,7 @@ package updater
 import (
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -150,41 +151,49 @@ func (c *Client) allowLoopbackHTTP() bool {
 	return isLoopbackHTTPURL(c.releaseURL())
 }
 
-func (c *Client) httpClient() *http.Client {
-	var base *http.Client
-	if c != nil {
-		base = c.HTTPClient
-	}
-	return wrapSafeClient(base, 20*time.Second, c.allowLoopbackHTTP())
+func trimOrDefault(val, fallback string) string {
+	return cmp.Or(strings.TrimSpace(val), fallback)
 }
 
-func (c *Client) downloadHTTPClient() *http.Client {
+func (c *Client) clientWithTimeout(timeout time.Duration) *http.Client {
 	var base *http.Client
 	if c != nil {
 		base = c.HTTPClient
 	}
-	return wrapSafeClient(base, 10*time.Minute, c.allowLoopbackHTTP())
+	return wrapSafeClient(base, timeout, c.allowLoopbackHTTP())
 }
 
 func (c *Client) releaseURL() string {
-	if c != nil && strings.TrimSpace(c.LatestReleaseURL) != "" {
-		return strings.TrimSpace(c.LatestReleaseURL)
+	if c == nil {
+		return DefaultLatestReleaseURL
 	}
-	return DefaultLatestReleaseURL
+	return trimOrDefault(c.LatestReleaseURL, DefaultLatestReleaseURL)
 }
 
 func (c *Client) arch() string {
-	if c != nil && strings.TrimSpace(c.Arch) != "" {
-		return strings.TrimSpace(c.Arch)
+	if c == nil {
+		return runtime.GOARCH
 	}
-	return runtime.GOARCH
+	return trimOrDefault(c.Arch, runtime.GOARCH)
 }
 
 func (c *Client) userAgent() string {
-	if c != nil && strings.TrimSpace(c.UserAgent) != "" {
-		return strings.TrimSpace(c.UserAgent)
+	if c == nil {
+		return "Colab-Tools-Updater"
 	}
-	return "Colab-Tools-Updater"
+	return trimOrDefault(c.UserAgent, "Colab-Tools-Updater")
+}
+
+func (c *Client) doGET(ctx context.Context, rawURL, accept string, timeout time.Duration) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	req.Header.Set("User-Agent", c.userAgent())
+	return c.clientWithTimeout(timeout).Do(req)
 }
 
 type githubReleasePayload struct {
@@ -258,8 +267,7 @@ func splitSemver(raw string) (nums []int, prerelease []string) {
 func CompareVersions(a, b string) int {
 	na, pa := splitSemver(a)
 	nb, pb := splitSemver(b)
-	maxLen := max(len(na), len(nb))
-	for i := 0; i < maxLen; i++ {
+	for i := range max(len(na), len(nb)) {
 		va, vb := 0, 0
 		if i < len(na) {
 			va = na[i]
@@ -267,49 +275,27 @@ func CompareVersions(a, b string) int {
 		if i < len(nb) {
 			vb = nb[i]
 		}
-		if va < vb {
-			return -1
-		}
-		if va > vb {
-			return 1
+		if d := cmp.Compare(va, vb); d != 0 {
+			return d
 		}
 	}
-	if len(pa) == 0 && len(pb) == 0 {
-		return 0
+	if len(pa) == 0 || len(pb) == 0 {
+		return cmp.Compare(len(pb), len(pa))
 	}
-	if len(pa) == 0 {
-		return 1
-	}
-	if len(pb) == 0 {
-		return -1
-	}
-	maxPre := max(len(pa), len(pb))
-	for i := 0; i < maxPre; i++ {
-		if i >= len(pa) {
-			return -1
-		}
-		if i >= len(pb) {
-			return 1
-		}
+	for i := range min(len(pa), len(pb)) {
 		ia, erra := strconv.Atoi(pa[i])
 		ib, errb := strconv.Atoi(pb[i])
+		var d int
 		if erra == nil && errb == nil {
-			if ia < ib {
-				return -1
-			}
-			if ia > ib {
-				return 1
-			}
-			continue
+			d = cmp.Compare(ia, ib)
+		} else {
+			d = cmp.Compare(pa[i], pb[i])
 		}
-		if pa[i] < pb[i] {
-			return -1
-		}
-		if pa[i] > pb[i] {
-			return 1
+		if d != 0 {
+			return d
 		}
 	}
-	return 0
+	return cmp.Compare(len(pa), len(pb))
 }
 
 func parseSHA256Digest(raw string) string {
@@ -396,14 +382,7 @@ func (c *Client) CheckLatest(ctx context.Context, currentVersion string) (*Relea
 	if err := validateTransportURL(endpoint, allowLoopback); err != nil {
 		return nil, false, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, false, errors.New("无法构造更新检查请求")
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", c.userAgent())
-
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.doGET(ctx, endpoint, "application/vnd.github+json", 20*time.Second)
 	if err != nil {
 		return nil, false, errors.New("暂时无法连接 GitHub Releases，请检查网络或代理后重试")
 	}
@@ -475,12 +454,7 @@ func (c *Client) CheckLatest(ctx context.Context, currentVersion string) (*Relea
 }
 
 func (c *Client) fetchChecksum(ctx context.Context, rawURL, assetName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("User-Agent", c.userAgent())
-	resp, err := c.httpClient().Do(req)
+	resp, err := c.doGET(ctx, rawURL, "", 20*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -522,13 +496,7 @@ func (c *Client) DownloadAndVerifySHA256(
 	}()
 	_ = os.Chmod(tmpDir, 0o700)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.DownloadURL, nil)
-	if err != nil {
-		return "", "", errors.New("无法构造下载请求")
-	}
-	req.Header.Set("User-Agent", c.userAgent())
-
-	resp, err := c.downloadHTTPClient().Do(req)
+	resp, err := c.doGET(ctx, info.DownloadURL, "", 10*time.Minute)
 	if err != nil {
 		return "", "", errors.New("下载更新包失败，请检查网络或代理后重试")
 	}
@@ -546,15 +514,22 @@ func (c *Client) DownloadAndVerifySHA256(
 	if err != nil {
 		return "", "", errors.New("创建临时安装包文件失败")
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+	}()
 
 	total := resp.ContentLength
 	if total <= 0 && info.Size > 0 {
 		total = info.Size
 	}
 	hasher := sha256.New()
+	dst := io.MultiWriter(f, hasher)
 	buf := make([]byte, 32*1024)
 	var written int64
-	lastReport := time.Time{}
+	var lastReport time.Time
 
 	limited := io.LimitReader(resp.Body, MaxDownloadBytes+1)
 	for {
@@ -562,14 +537,11 @@ func (c *Client) DownloadAndVerifySHA256(
 		if n > 0 {
 			written += int64(n)
 			if written > MaxDownloadBytes {
-				_ = f.Close()
 				return "", "", errors.New("更新包体积超过安全上限，已中止下载")
 			}
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				_ = f.Close()
+			if _, werr := dst.Write(buf[:n]); werr != nil {
 				return "", "", errors.New("写入更新包失败，请检查磁盘空间")
 			}
-			_, _ = hasher.Write(buf[:n])
 			if onProgress != nil && (lastReport.IsZero() || time.Since(lastReport) >= 120*time.Millisecond) {
 				onProgress(written, total)
 				lastReport = time.Now()
@@ -579,10 +551,10 @@ func (c *Client) DownloadAndVerifySHA256(
 			break
 		}
 		if rerr != nil {
-			_ = f.Close()
 			return "", "", errors.New("下载更新包中断，请重试")
 		}
 	}
+	closed = true
 	if err := f.Close(); err != nil {
 		return "", "", errors.New("保存临时安装包失败")
 	}
@@ -598,6 +570,8 @@ func (c *Client) DownloadAndVerifySHA256(
 	cleanup = false
 	return zipPath, tmpDir, nil
 }
+
+func isParentEscape(p string) bool { return p == ".." || strings.HasPrefix(p, "../") }
 
 // inspectZipArchiveSafety scans the zip central directory before extraction to block Zip Slip,
 // zip bombs, and out-of-root symlinks.
@@ -622,7 +596,7 @@ func inspectZipArchiveSafety(zipPath string) error {
 			return errors.New("更新压缩包包含非法绝对路径，已拒绝解压")
 		}
 		cleaned := filepath.Clean(name)
-		if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		if isParentEscape(cleaned) {
 			return errors.New("更新压缩包包含越界路径，已拒绝解压")
 		}
 		totalUncompressed += f.UncompressedSize64
@@ -644,7 +618,7 @@ func inspectZipArchiveSafety(zipPath string) error {
 				return errors.New("更新压缩包包含绝对路径符号链接，已拒绝解压")
 			}
 			resolved := filepath.Clean(filepath.Join(filepath.Dir(cleaned), target))
-			if resolved == ".." || strings.HasPrefix(resolved, "../") {
+			if isParentEscape(resolved) {
 				return errors.New("更新压缩包包含越界符号链接，已拒绝解压")
 			}
 		}
@@ -769,7 +743,7 @@ func locateExtractedAppBundle(extractDir string) (string, error) {
 			return "", errors.New("无法解析解压应用包路径")
 		}
 		rel, relErr := filepath.Rel(realRoot, realP)
-		if relErr != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		if relErr != nil || isParentEscape(rel) {
 			return "", errors.New("解压应用包越出安全目录范围")
 		}
 		return realP, nil
@@ -822,10 +796,7 @@ func readBundleMetadata(ctx context.Context, plistPath string) (bundleMetadata, 
 		raw = converted
 	}
 	dec := xml.NewDecoder(bytes.NewReader(raw))
-	dictDepth := 0
-	var inKey, inString bool
-	var curKey, pendingKey, curVal strings.Builder
-
+	inTopDict, pendingKey := false, ""
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -836,57 +807,43 @@ func readBundleMetadata(ctx context.Context, plistPath string) (bundleMetadata, 
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			switch t.Name.Local {
-			case "dict":
-				dictDepth++
-				if dictDepth > 1 {
-					pendingKey.Reset()
+			if !inTopDict {
+				if t.Name.Local == "dict" {
+					inTopDict = true
 				}
-			case "key":
-				if dictDepth == 1 {
-					inKey = true
-					curKey.Reset()
-				}
-			case "string":
-				if dictDepth == 1 && pendingKey.Len() > 0 {
-					inString = true
-					curVal.Reset()
-				}
-			default:
-				if dictDepth == 1 {
-					pendingKey.Reset()
-				}
+				continue
 			}
-		case xml.CharData:
-			if inKey {
-				curKey.Write(t)
-			} else if inString {
-				curVal.Write(t)
+			switch t.Name.Local {
+			case "key":
+				var k string
+				if err := dec.DecodeElement(&k, &t); err != nil {
+					return meta, err
+				}
+				pendingKey = strings.TrimSpace(k)
+			case "string":
+				var v string
+				if err := dec.DecodeElement(&v, &t); err != nil {
+					return meta, err
+				}
+				v = strings.TrimSpace(v)
+				switch pendingKey {
+				case "CFBundleIdentifier":
+					meta.BundleID = v
+				case "CFBundleShortVersionString":
+					meta.ShortVersion = v
+				case "CFBundleExecutable":
+					meta.Executable = v
+				}
+				pendingKey = ""
+			default:
+				pendingKey = ""
+				if err := dec.Skip(); err != nil {
+					return meta, err
+				}
 			}
 		case xml.EndElement:
-			switch t.Name.Local {
-			case "dict":
-				dictDepth--
-			case "key":
-				if inKey {
-					inKey = false
-					pendingKey.Reset()
-					pendingKey.WriteString(strings.TrimSpace(curKey.String()))
-				}
-			case "string":
-				if inString {
-					inString = false
-					val := strings.TrimSpace(curVal.String())
-					switch pendingKey.String() {
-					case "CFBundleIdentifier":
-						meta.BundleID = val
-					case "CFBundleShortVersionString":
-						meta.ShortVersion = val
-					case "CFBundleExecutable":
-						meta.Executable = val
-					}
-					pendingKey.Reset()
-				}
+			if inTopDict && t.Name.Local == "dict" {
+				inTopDict = false
 			}
 		}
 	}
@@ -958,97 +915,67 @@ func BuildReplaceAndRelaunchScript(pid int, currentAppPath, newAppPath, workDir,
 	appBase := filepath.Base(currentAppPath)
 	stagedNew := filepath.Join(parentDir, fmt.Sprintf(".%s.new.%d", appBase, pid))
 	backupApp := filepath.Join(parentDir, fmt.Sprintf(".%s.bak.%d", appBase, pid))
-
 	escCurrent := runner.ShellEscapePOSIX(currentAppPath)
-	escNew := runner.ShellEscapePOSIX(newAppPath)
-	escStaged := runner.ShellEscapePOSIX(stagedNew)
-	escBackup := runner.ShellEscapePOSIX(backupApp)
-	escWork := runner.ShellEscapePOSIX(workDir)
-	escHandover := runner.ShellEscapePOSIX(handoverPath)
-
-	cleanupHandoverLine := ""
+	escHandover := ""
 	if strings.TrimSpace(handoverPath) != "" {
-		cleanupHandoverLine = fmt.Sprintf("rm -f %s 2>/dev/null || true", escHandover)
+		escHandover = runner.ShellEscapePOSIX(handoverPath)
 	}
 
 	return fmt.Sprintf(`#!/bin/sh
 set -u
 OLD_PID=%d
+CUR=%s
+NEW=%s
+STAGED=%s
+BACKUP=%s
+WORK=%s
+HANDOVER=%s
+
+abort_fail() {
+  reopen="${1:-0}"
+  rm -rf "$STAGED" "$WORK" 2>/dev/null || true
+  [ -n "$HANDOVER" ] && rm -f "$HANDOVER" 2>/dev/null || true
+  [ "$reopen" = "1" ] && open "$CUR" 2>/dev/null || true
+  exit 1
+}
 
 # 1. Stage new verified app on the same volume while the old app is still intact
-rm -rf %s %s 2>/dev/null || true
-if ! ditto %s %s; then
-  rm -rf %s %s 2>/dev/null || true
-  %s
-  exit 1
-fi
-xattr -dr com.apple.quarantine %s 2>/dev/null || true
+rm -rf "$STAGED" "$BACKUP" 2>/dev/null || true
+ditto "$NEW" "$STAGED" || abort_fail 0
+xattr -dr com.apple.quarantine "$STAGED" 2>/dev/null || true
 
 # 2. Wait for old app process to exit cleanly
 i=0
 while kill -0 "$OLD_PID" 2>/dev/null; do
   i=$((i + 1))
-  if [ "$i" -ge 60 ]; then
-    rm -rf %s %s 2>/dev/null || true
-    %s
-    exit 1
-  fi
+  [ "$i" -ge 60 ] && abort_fail 0
   sleep 0.5
 done
 sleep 0.3
 
 # 3. Atomic same-volume swap with rollback on failure
-if ! mv %s %s; then
-  rm -rf %s %s 2>/dev/null || true
-  %s
-  open %s 2>/dev/null || true
-  exit 1
-fi
-
-if ! mv %s %s; then
-  mv %s %s 2>/dev/null || true
-  rm -rf %s %s 2>/dev/null || true
-  %s
-  open %s 2>/dev/null || true
-  exit 1
+mv "$CUR" "$BACKUP" || abort_fail 1
+if ! mv "$STAGED" "$CUR"; then
+  mv "$BACKUP" "$CUR" 2>/dev/null || true
+  abort_fail 1
 fi
 
 # 4. Launch updated bundle; only discard backup after open succeeds
 if open %s; then
-  rm -rf %s %s 2>/dev/null || true
+  rm -rf "$BACKUP" "$WORK" 2>/dev/null || true
   exit 0
-else
-  rm -rf %s 2>/dev/null || true
-  mv %s %s 2>/dev/null || true
-  rm -rf %s 2>/dev/null || true
-  %s
-  open %s 2>/dev/null || true
-  exit 1
 fi
+rm -rf "$CUR" 2>/dev/null || true
+mv "$BACKUP" "$CUR" 2>/dev/null || true
+abort_fail 1
 `,
 		pid,
-		escStaged, escBackup,
-		escNew, escStaged,
-		escStaged, escWork,
-		cleanupHandoverLine,
-		escStaged,
-		escStaged, escWork,
-		cleanupHandoverLine,
-		escCurrent, escBackup,
-		escStaged, escWork,
-		cleanupHandoverLine,
 		escCurrent,
-		escStaged, escCurrent,
-		escBackup, escCurrent,
-		escStaged, escWork,
-		cleanupHandoverLine,
-		escCurrent,
-		escCurrent,
-		escBackup, escWork,
-		escCurrent,
-		escBackup, escCurrent,
-		escWork,
-		cleanupHandoverLine,
+		runner.ShellEscapePOSIX(newAppPath),
+		runner.ShellEscapePOSIX(stagedNew),
+		runner.ShellEscapePOSIX(backupApp),
+		runner.ShellEscapePOSIX(workDir),
+		cmp.Or(escHandover, "''"),
 		escCurrent,
 	)
 }

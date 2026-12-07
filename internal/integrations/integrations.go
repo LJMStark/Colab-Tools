@@ -161,27 +161,55 @@ func DetectInstalledTools() DetectionSnapshot {
 	}
 }
 
+type resolvedTarget struct {
+	ResolvedPath string
+	Exists       bool
+	FileMode     os.FileMode
+}
+
+func trimBaseURL(baseURL string) string {
+	return strings.TrimRight(strings.TrimSpace(baseURL), "/")
+}
+
+func sanitizeEnvKey(envKey string) string {
+	if envRe.MatchString(envKey) {
+		return envKey
+	}
+	return "COLAB_TOOLS_API_KEY"
+}
+
+func ensureMap(parent map[string]any, key string) map[string]any {
+	m, _ := parent[key].(map[string]any)
+	if m == nil {
+		m = map[string]any{}
+	}
+	return m
+}
+
 func OpenAIBaseURL(baseURL string) string {
-	clean := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	clean := trimBaseURL(baseURL)
 	if strings.HasSuffix(clean, "/v1") {
 		return clean
 	}
 	return clean + "/v1"
 }
 
-// SyncOpenCode safely merges an isolated standby provider into opencode.json using `{env:<envKey>}` (zero plaintext keys).
-func SyncOpenCode(baseURL, modelAlias, providerKey, envKey, displayName, configPath, backupDir string) (string, error) {
+func syncManagedFile(
+	baseURL, modelAlias, idKey, envKey string,
+	configPath, defaultConfigPath, backupDir, backupPrefix, backupExt string,
+	transform func(exists bool, raw []byte) (out []byte, parseErr error),
+) (string, error) {
 	if !core.IsValidEndpointURL(baseURL) {
 		return "", ErrInvalidEndpoint
 	}
 	if !core.IsValidModelAlias(modelAlias) {
 		return "", ErrInvalidModelAlias
 	}
-	if !keyRe.MatchString(providerKey) || !envRe.MatchString(envKey) {
+	if !keyRe.MatchString(idKey) || !envRe.MatchString(envKey) {
 		return "", ErrInvalidIdentifier
 	}
 	if configPath == "" {
-		configPath = DefaultOpenCodeConfigPath()
+		configPath = defaultConfigPath
 	}
 	if backupDir == "" {
 		backupDir = DefaultBackupDir()
@@ -194,212 +222,168 @@ func SyncOpenCode(baseURL, modelAlias, providerKey, envKey, displayName, configP
 	if err != nil {
 		return "", err
 	}
-
-	root := map[string]any{}
+	var raw []byte
 	if target.Exists {
-		raw, rErr := os.ReadFile(target.ResolvedPath)
-		if rErr != nil {
-			return "", fmt.Errorf("%w: %v", ErrMalformedConfig, rErr)
+		raw, err = os.ReadFile(target.ResolvedPath)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", ErrMalformedConfig, err)
 		}
-		if len(strings.TrimSpace(string(raw))) > 0 {
-			if err := json.Unmarshal(raw, &root); err != nil || root == nil {
-				return "", fmt.Errorf("%w: opencode.json 解析失败", ErrMalformedConfig)
-			}
-		}
-		if err := createPrivateBackup(target.ResolvedPath, "opencode", "json", backupDir); err != nil {
-			return "", err
-		}
-	} else {
-		if err := os.MkdirAll(filepath.Dir(target.ResolvedPath), 0o755); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrIO, err)
-		}
-		root["$schema"] = "https://opencode.ai/config.json"
-	}
-
-	var providers map[string]any
-	if existing, ok := root["provider"]; ok {
-		pMap, ok := existing.(map[string]any)
-		if !ok {
-			return "", fmt.Errorf("%w: provider 字段不是 JSON 对象", ErrMalformedConfig)
-		}
-		providers = pMap
-	} else {
-		providers = map[string]any{}
-	}
-
-	var entry map[string]any
-	if existingEntry, ok := providers[providerKey]; ok {
-		eMap, ok := existingEntry.(map[string]any)
-		if !ok || !isManagedOpenCodeEntry(eMap) {
-			return "", fmt.Errorf("%w: opencode.json 已存在未托管的 provider.%s", ErrUnmanagedConflict, providerKey)
-		}
-		entry = eMap
-	} else {
-		entry = map[string]any{}
-	}
-
-	opts, _ := entry["options"].(map[string]any)
-	if opts == nil {
-		opts = map[string]any{}
-	}
-	opts["baseURL"] = OpenAIBaseURL(baseURL)
-	opts["apiKey"] = fmt.Sprintf("{env:%s}", envKey)
-
-	models, _ := entry["models"].(map[string]any)
-	if models == nil {
-		models = map[string]any{}
-	}
-	mEntry, _ := models[modelAlias].(map[string]any)
-	if mEntry == nil {
-		mEntry = map[string]any{}
-	}
-	mEntry["name"] = modelAlias + " (Colab)"
-	models[modelAlias] = mEntry
-
-	entry["npm"] = "@ai-sdk/openai-compatible"
-	entry["name"] = displayName
-	entry["options"] = opts
-	entry["models"] = models
-	entry["x_colab_tools_managed"] = true
-
-	providers[providerKey] = entry
-	root["provider"] = providers
-
-	outBytes, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
+	} else if err := os.MkdirAll(filepath.Dir(target.ResolvedPath), 0o755); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrIO, err)
 	}
-	outBytes = append(outBytes, '\n')
+	outBytes, err := transform(target.Exists, raw)
+	if err != nil {
+		return "", err
+	}
+	if target.Exists {
+		if err := createPrivateBackup(raw, backupPrefix, backupExt, backupDir); err != nil {
+			return "", err
+		}
+	}
 	if err := writeAtomicallyPreservingMode(outBytes, target.ResolvedPath, target.FileMode); err != nil {
 		return "", err
 	}
 	return target.ResolvedPath, nil
 }
 
+// SyncOpenCode safely merges an isolated standby provider into opencode.json using `{env:<envKey>}` (zero plaintext keys).
+func SyncOpenCode(baseURL, modelAlias, providerKey, envKey, displayName, configPath, backupDir string) (string, error) {
+	return syncManagedFile(baseURL, modelAlias, providerKey, envKey, configPath, DefaultOpenCodeConfigPath(), backupDir, "opencode", "json", func(exists bool, raw []byte) ([]byte, error) {
+		root := map[string]any{}
+		if exists {
+			if len(strings.TrimSpace(string(raw))) > 0 {
+				if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+					return nil, fmt.Errorf("%w: opencode.json 解析失败", ErrMalformedConfig)
+				}
+			}
+		} else {
+			root["$schema"] = "https://opencode.ai/config.json"
+		}
+
+		providers := map[string]any{}
+		if existing, ok := root["provider"]; ok {
+			pMap, ok := existing.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%w: provider 字段不是 JSON 对象", ErrMalformedConfig)
+			}
+			providers = pMap
+		}
+
+		entry := map[string]any{}
+		if existingEntry, ok := providers[providerKey]; ok {
+			eMap, ok := existingEntry.(map[string]any)
+			if !ok || !isManagedOpenCodeEntry(eMap) {
+				return nil, fmt.Errorf("%w: opencode.json 已存在未托管的 provider.%s", ErrUnmanagedConflict, providerKey)
+			}
+			entry = eMap
+		}
+
+		opts := ensureMap(entry, "options")
+		opts["baseURL"] = OpenAIBaseURL(baseURL)
+		opts["apiKey"] = fmt.Sprintf("{env:%s}", envKey)
+
+		models := ensureMap(entry, "models")
+		mEntry := ensureMap(models, modelAlias)
+		mEntry["name"] = modelAlias + " (Colab)"
+		models[modelAlias] = mEntry
+
+		entry["npm"] = "@ai-sdk/openai-compatible"
+		entry["name"] = displayName
+		entry["options"] = opts
+		entry["models"] = models
+		entry["x_colab_tools_managed"] = true
+		providers[providerKey] = entry
+		root["provider"] = providers
+
+		outBytes, err := json.MarshalIndent(root, "", "  ")
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrIO, err)
+		}
+		return append(outBytes, '\n'), nil
+	})
+}
+
 // SyncCodexCLI safely upserts an isolated `[model_providers.<tableKey>]` block in config.toml.
 func SyncCodexCLI(baseURL, modelAlias, tableKey, envKey, displayName, configPath, backupDir string) (string, error) {
-	if !core.IsValidEndpointURL(baseURL) {
-		return "", ErrInvalidEndpoint
-	}
-	if !core.IsValidModelAlias(modelAlias) {
-		return "", ErrInvalidModelAlias
-	}
-	if !keyRe.MatchString(tableKey) || !envRe.MatchString(envKey) {
-		return "", ErrInvalidIdentifier
-	}
-	if configPath == "" {
-		configPath = DefaultCodexConfigPath()
-	}
-	if backupDir == "" {
-		backupDir = DefaultBackupDir()
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	target, err := resolveSafeWritableTarget(configPath)
-	if err != nil {
-		return "", err
-	}
-
-	existing := ""
-	if target.Exists {
-		raw, rErr := os.ReadFile(target.ResolvedPath)
-		if rErr != nil {
-			return "", fmt.Errorf("%w: %v", ErrMalformedConfig, rErr)
-		}
-		if !utf8.Valid(raw) {
-			return "", fmt.Errorf("%w: config.toml 包含无效 UTF-8 字节", ErrMalformedConfig)
-		}
-		existing = string(raw)
-		if err := createPrivateBackup(target.ResolvedPath, "codex-config", "toml", backupDir); err != nil {
-			return "", err
-		}
-	} else {
-		if err := os.MkdirAll(filepath.Dir(target.ResolvedPath), 0o755); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrIO, err)
-		}
-	}
-
-	beginMarker := "# BEGIN COLAB-TOOLS MANAGED " + tableKey
-	endMarker := "# END COLAB-TOOLS MANAGED " + tableKey
-	legacyBegin := "# BEGIN COLAB-TOOLS MANAGED"
-	legacyEnd := "# END COLAB-TOOLS MANAGED"
-
-	norm := strings.ReplaceAll(existing, "\r\n", "\n")
-	lines := strings.Split(norm, "\n")
-
-	var beginIdxs, endIdxs []int
-	inTD, inTS := false, false
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if !inTD && !inTS {
-			if trimmed == beginMarker || (tableKey == "colab_tools" && trimmed == legacyBegin) {
-				beginIdxs = append(beginIdxs, i)
-			} else if trimmed == endMarker || (tableKey == "colab_tools" && trimmed == legacyEnd) {
-				endIdxs = append(endIdxs, i)
+	return syncManagedFile(baseURL, modelAlias, tableKey, envKey, configPath, DefaultCodexConfigPath(), backupDir, "codex-config", "toml", func(exists bool, raw []byte) ([]byte, error) {
+		existing := ""
+		if exists {
+			if !utf8.Valid(raw) {
+				return nil, fmt.Errorf("%w: config.toml 包含无效 UTF-8 字节", ErrMalformedConfig)
 			}
+			existing = string(raw)
 		}
-		updateMultilineTOML(line, &inTD, &inTS)
-	}
-	if inTD || inTS {
-		return "", fmt.Errorf("%w: config.toml 存在未闭合的多行字符串", ErrMalformedConfig)
-	}
-	if len(beginIdxs) != len(endIdxs) || len(beginIdxs) > 1 {
-		return "", fmt.Errorf("%w: config.toml 中 Colab Tools 托管标记不成对或重复", ErrMalformedConfig)
-	}
-	if len(beginIdxs) == 1 && beginIdxs[0] >= endIdxs[0] {
-		return "", fmt.Errorf("%w: config.toml 中 Colab Tools 托管标记顺序错乱", ErrMalformedConfig)
-	}
 
-	hasRange := len(beginIdxs) == 1
-	bIdx, eIdx := -1, -1
-	if hasRange {
-		bIdx, eIdx = beginIdxs[0], endIdxs[0]
-	}
+		beginMarker := "# BEGIN COLAB-TOOLS MANAGED " + tableKey
+		endMarker := "# END COLAB-TOOLS MANAGED " + tableKey
+		norm := strings.ReplaceAll(existing, "\r\n", "\n")
+		lines := strings.Split(norm, "\n")
 
-	inTD, inTS = false, false
-	for i, line := range lines {
-		inManaged := hasRange && i >= bIdx && i <= eIdx
-		if !inManaged && !inTD && !inTS && isTOMLModelProviderHeader(line, tableKey) {
-			return "", fmt.Errorf("%w: config.toml 已存在未托管的 [model_providers.%s]", ErrUnmanagedConflict, tableKey)
+		var beginIdxs, endIdxs []int
+		inTD, inTS := false, false
+		for i, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if !inTD && !inTS {
+				if trimmed == beginMarker || (tableKey == "colab_tools" && trimmed == "# BEGIN COLAB-TOOLS MANAGED") {
+					beginIdxs = append(beginIdxs, i)
+				} else if trimmed == endMarker || (tableKey == "colab_tools" && trimmed == "# END COLAB-TOOLS MANAGED") {
+					endIdxs = append(endIdxs, i)
+				}
+			}
+			updateMultilineTOML(line, &inTD, &inTS)
 		}
-		updateMultilineTOML(line, &inTD, &inTS)
-	}
-
-	block := []string{
-		beginMarker,
-		fmt.Sprintf("[model_providers.%s]", tableKey),
-		fmt.Sprintf(`name = "%s"`, escapeTOMLString(displayName)),
-		fmt.Sprintf(`base_url = "%s"`, escapeTOMLString(OpenAIBaseURL(baseURL))),
-		`wire_api = "responses"`,
-		fmt.Sprintf(`env_key = "%s"`, envKey),
-		endMarker,
-	}
-
-	var updated string
-	if hasRange {
-		outLines := make([]string, 0, len(lines)-((eIdx-bIdx)+1)+len(block))
-		outLines = append(outLines, lines[:bIdx]...)
-		outLines = append(outLines, block...)
-		outLines = append(outLines, lines[eIdx+1:]...)
-		updated = strings.Join(outLines, "\n")
-	} else if strings.TrimSpace(norm) == "" {
-		updated = strings.Join(block, "\n") + "\n"
-	} else {
-		sep := "\n\n"
-		if strings.HasSuffix(norm, "\n\n") {
-			sep = ""
-		} else if strings.HasSuffix(norm, "\n") {
-			sep = "\n"
+		if inTD || inTS {
+			return nil, fmt.Errorf("%w: config.toml 存在未闭合的多行字符串", ErrMalformedConfig)
 		}
-		updated = norm + sep + strings.Join(block, "\n") + "\n"
-	}
+		if len(beginIdxs) != len(endIdxs) || len(beginIdxs) > 1 {
+			return nil, fmt.Errorf("%w: config.toml 中 Colab Tools 托管标记不成对或重复", ErrMalformedConfig)
+		}
+		if len(beginIdxs) == 1 && beginIdxs[0] >= endIdxs[0] {
+			return nil, fmt.Errorf("%w: config.toml 中 Colab Tools 托管标记顺序错乱", ErrMalformedConfig)
+		}
 
-	if err := writeAtomicallyPreservingMode([]byte(updated), target.ResolvedPath, target.FileMode); err != nil {
-		return "", err
-	}
-	return target.ResolvedPath, nil
+		hasRange := len(beginIdxs) == 1
+		bIdx, eIdx := -1, -1
+		if hasRange {
+			bIdx, eIdx = beginIdxs[0], endIdxs[0]
+		}
+		inTD, inTS = false, false
+		for i, line := range lines {
+			if !(hasRange && i >= bIdx && i <= eIdx) && !inTD && !inTS && isTOMLModelProviderHeader(line, tableKey) {
+				return nil, fmt.Errorf("%w: config.toml 已存在未托管的 [model_providers.%s]", ErrUnmanagedConflict, tableKey)
+			}
+			updateMultilineTOML(line, &inTD, &inTS)
+		}
+
+		block := []string{
+			beginMarker,
+			fmt.Sprintf("[model_providers.%s]", tableKey),
+			fmt.Sprintf(`name = "%s"`, escapeTOMLString(displayName)),
+			fmt.Sprintf(`base_url = "%s"`, escapeTOMLString(OpenAIBaseURL(baseURL))),
+			`wire_api = "responses"`,
+			fmt.Sprintf(`env_key = "%s"`, envKey),
+			endMarker,
+		}
+		var updated string
+		if hasRange {
+			outLines := make([]string, 0, len(lines)-((eIdx-bIdx)+1)+len(block))
+			outLines = append(outLines, lines[:bIdx]...)
+			outLines = append(outLines, block...)
+			outLines = append(outLines, lines[eIdx+1:]...)
+			updated = strings.Join(outLines, "\n")
+		} else if strings.TrimSpace(norm) == "" {
+			updated = strings.Join(block, "\n") + "\n"
+		} else {
+			sep := "\n\n"
+			if strings.HasSuffix(norm, "\n\n") {
+				sep = ""
+			} else if strings.HasSuffix(norm, "\n") {
+				sep = "\n"
+			}
+			updated = norm + sep + strings.Join(block, "\n") + "\n"
+		}
+		return []byte(updated), nil
+	})
 }
 
 // SyncCCSwitch performs a zero-CGO WAL-safe SQLite online backup (VACUUM INTO) and BEGIN IMMEDIATE standby write.
@@ -499,16 +483,14 @@ func SyncCCSwitch(
 		providerID,
 	).Scan(&isCurrent, &rawCfg, &category)
 
+	msg := "已新增 CC Switch 待机渠道（官方订阅保持激活）"
 	if rowErr == nil {
 		if isCurrent != 0 || category == "official" {
 			return "", ErrActiveProviderLock
 		}
 		rootObj := map[string]any{}
 		_ = json.Unmarshal([]byte(rawCfg), &rootObj)
-		envObj, _ := rootObj["env"].(map[string]any)
-		if envObj == nil {
-			envObj = map[string]any{}
-		}
+		envObj := ensureMap(rootObj, "env")
 		for k, v := range managedEnv {
 			envObj[k] = v
 		}
@@ -525,34 +507,28 @@ func SyncCCSwitch(
 		if affected, _ := res.RowsAffected(); affected != 1 {
 			return "", ErrActiveProviderLock
 		}
-		if _, err := db.Exec("COMMIT"); err != nil {
-			return "", fmt.Errorf("%w: %v", ErrIO, err)
-		}
-		committed = true
-		return "已安全更新 CC Switch 待机渠道（官方订阅未受影响）", nil
+		msg = "已安全更新 CC Switch 待机渠道（官方订阅未受影响）"
 	} else if !errors.Is(rowErr, sql.ErrNoRows) {
 		return "", fmt.Errorf("%w: %v", ErrIO, rowErr)
-	}
-
-	newBytes, _ := json.Marshal(map[string]any{"env": managedEnv})
-	var maxSort int
-	_ = db.QueryRow("SELECT COALESCE(MAX(sort_index), 0) FROM providers WHERE app_type='claude'").Scan(&maxSort)
-
-	_, err = db.Exec(`
-		INSERT INTO providers (
-			id, app_type, name, settings_config, website_url, category,
-			created_at, sort_index, notes, icon, icon_color, meta,
-			is_current, in_failover_queue, cost_multiplier, provider_type
-		) VALUES (?, 'claude', ?, ?, 'https://colab.research.google.com', 'custom', ?, ?, ?, 'google', '#F59E0B', '{}', 0, 0, '0.0', NULL)
-	`, providerID, providerName, string(newBytes), time.Now().UnixMilli(), maxSort+1, notes)
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrIO, err)
+	} else {
+		newBytes, _ := json.Marshal(map[string]any{"env": managedEnv})
+		var maxSort int
+		_ = db.QueryRow("SELECT COALESCE(MAX(sort_index), 0) FROM providers WHERE app_type='claude'").Scan(&maxSort)
+		if _, err := db.Exec(`
+			INSERT INTO providers (
+				id, app_type, name, settings_config, website_url, category,
+				created_at, sort_index, notes, icon, icon_color, meta,
+				is_current, in_failover_queue, cost_multiplier, provider_type
+			) VALUES (?, 'claude', ?, ?, 'https://colab.research.google.com', 'custom', ?, ?, ?, 'google', '#F59E0B', '{}', 0, 0, '0.0', NULL)
+		`, providerID, providerName, string(newBytes), time.Now().UnixMilli(), maxSort+1, notes); err != nil {
+			return "", fmt.Errorf("%w: %v", ErrIO, err)
+		}
 	}
 	if _, err := db.Exec("COMMIT"); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrIO, err)
 	}
 	committed = true
-	return "已新增 CC Switch 待机渠道（官方订阅保持激活）", nil
+	return msg, nil
 }
 
 func openCCSwitchDB(path string) (*sql.DB, error) {
@@ -588,12 +564,9 @@ func verifyCCSwitchSchema(db *sql.DB) error {
 
 	cols := map[string]bool{}
 	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+		var name string
+		var ignored any
+		if err := rows.Scan(&ignored, &name, &ignored, &ignored, &ignored, &ignored); err != nil {
 			return fmt.Errorf("%w: 解析 CC Switch 表结构失败：%v", ErrMalformedConfig, err)
 		}
 		cols[strings.ToLower(strings.TrimSpace(name))] = true
@@ -620,10 +593,7 @@ func verifyCCSwitchSchema(db *sql.DB) error {
 
 // ExportEnvSnippet builds safe-by-default shell export templates (never leaks raw secret unless includeRawSecret=true).
 func ExportEnvSnippet(kind CopyProtocolKind, baseURL, modelAlias, apiKey, envKey string, includeRawSecret bool) string {
-	safeEnv := envKey
-	if !envRe.MatchString(safeEnv) {
-		safeEnv = "COLAB_TOOLS_API_KEY"
-	}
+	safeEnv := sanitizeEnvKey(envKey)
 	useSecret := includeRawSecret && strings.TrimSpace(apiKey) != ""
 	if runtime.GOOS == "windows" {
 		quote := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
@@ -634,60 +604,34 @@ func ExportEnvSnippet(kind CopyProtocolKind, baseURL, modelAlias, apiKey, envKey
 		if kind == ProtocolOpenAI {
 			return fmt.Sprintf("$env:%s = %s\n$env:OPENAI_BASE_URL = %s\n$env:OPENAI_API_KEY = $env:%s", safeEnv, quote(secret), quote(OpenAIBaseURL(baseURL)), safeEnv)
 		}
-		return fmt.Sprintf("$env:%s = %s\n$env:ANTHROPIC_BASE_URL = %s\n$env:ANTHROPIC_AUTH_TOKEN = $env:%s\n$env:ANTHROPIC_MODEL = %s", safeEnv, quote(secret), quote(strings.TrimRight(strings.TrimSpace(baseURL), "/")), safeEnv, quote(modelAlias))
+		return fmt.Sprintf("$env:%s = %s\n$env:ANTHROPIC_BASE_URL = %s\n$env:ANTHROPIC_AUTH_TOKEN = $env:%s\n$env:ANTHROPIC_MODEL = %s", safeEnv, quote(secret), quote(trimBaseURL(baseURL)), safeEnv, quote(modelAlias))
 	}
-	switch kind {
-	case ProtocolOpenAI:
+	if kind == ProtocolOpenAI {
 		keyLine := fmt.Sprintf("export %s='<your-colab-api-key>'", safeEnv)
 		if useSecret {
 			keyLine = fmt.Sprintf("export %s=%s", safeEnv, runner.ShellEscapePOSIX(apiKey))
 		}
-		return strings.Join([]string{
-			keyLine,
-			fmt.Sprintf("export OPENAI_BASE_URL=%s", runner.ShellEscapePOSIX(OpenAIBaseURL(baseURL))),
-			fmt.Sprintf(`export OPENAI_API_KEY="$%s"`, safeEnv),
-			fmt.Sprintf("# Model: %s", modelAlias),
-		}, "\n")
-	default:
-		cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-		tokLine := fmt.Sprintf(`export ANTHROPIC_AUTH_TOKEN="${%s:-your-colab-api-key}"`, safeEnv)
-		if useSecret {
-			tokLine = fmt.Sprintf("export ANTHROPIC_AUTH_TOKEN=%s", runner.ShellEscapePOSIX(apiKey))
-		}
-		return strings.Join([]string{
-			fmt.Sprintf("export ANTHROPIC_BASE_URL=%s", runner.ShellEscapePOSIX(cleanURL)),
-			tokLine,
-			fmt.Sprintf("export ANTHROPIC_MODEL=%s", runner.ShellEscapePOSIX(modelAlias)),
-		}, "\n")
+		return fmt.Sprintf("%s\nexport OPENAI_BASE_URL=%s\nexport OPENAI_API_KEY=\"$%s\"\n# Model: %s",
+			keyLine, runner.ShellEscapePOSIX(OpenAIBaseURL(baseURL)), safeEnv, modelAlias)
 	}
+	tokLine := fmt.Sprintf(`export ANTHROPIC_AUTH_TOKEN="${%s:-your-colab-api-key}"`, safeEnv)
+	if useSecret {
+		tokLine = fmt.Sprintf("export ANTHROPIC_AUTH_TOKEN=%s", runner.ShellEscapePOSIX(apiKey))
+	}
+	return fmt.Sprintf("export ANTHROPIC_BASE_URL=%s\n%s\nexport ANTHROPIC_MODEL=%s",
+		runner.ShellEscapePOSIX(trimBaseURL(baseURL)), tokLine, runner.ShellEscapePOSIX(modelAlias))
 }
 
 func ExportJSONSnippet(kind CopyProtocolKind, baseURL, modelAlias, apiKey, envKey string, includeRawSecret bool) string {
-	safeEnv := envKey
-	if !envRe.MatchString(safeEnv) {
-		safeEnv = "COLAB_TOOLS_API_KEY"
-	}
-	keyVal := fmt.Sprintf("${%s}", safeEnv)
+	keyVal := fmt.Sprintf("${%s}", sanitizeEnvKey(envKey))
 	if includeRawSecret && strings.TrimSpace(apiKey) != "" {
 		keyVal = apiKey
 	}
-	var obj map[string]any
+	obj := map[string]any{"name": "Colab Tools", "model": modelAlias}
 	if kind == ProtocolOpenAI {
-		obj = map[string]any{
-			"name":    "Colab Tools",
-			"type":    "openai-compatible",
-			"baseURL": OpenAIBaseURL(baseURL),
-			"apiKey":  keyVal,
-			"model":   modelAlias,
-		}
+		obj["type"], obj["baseURL"], obj["apiKey"] = "openai-compatible", OpenAIBaseURL(baseURL), keyVal
 	} else {
-		obj = map[string]any{
-			"name":      "Colab Tools",
-			"type":      "anthropic",
-			"baseURL":   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-			"authToken": keyVal,
-			"model":     modelAlias,
-		}
+		obj["type"], obj["baseURL"], obj["authToken"] = "anthropic", trimBaseURL(baseURL), keyVal
 	}
 	b, err := json.MarshalIndent(obj, "", "  ")
 	if err != nil {
@@ -769,16 +713,12 @@ func writeAtomicallyPreservingMode(data []byte, dst string, mode os.FileMode) er
 	return nil
 }
 
-func createPrivateBackup(src, prefix, ext, backupDir string) error {
+func createPrivateBackup(raw []byte, prefix, ext, backupDir string) error {
 	if err := ensurePrivateBackupDir(backupDir); err != nil {
 		return err
 	}
 	nonce := strings.ToLower(uuid.New().String()[:8])
 	dst := filepath.Join(backupDir, fmt.Sprintf("%s-%s-%s.%s.bak", prefix, time.Now().Format("20060102-150405.000"), nonce, ext))
-	raw, err := os.ReadFile(src)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrIO, err)
-	}
 	f, err := openExclusiveNoFollow(dst)
 	if err != nil {
 		return fmt.Errorf("%w: 无法创建私有备份：%v", ErrUnsafeFilePath, err)

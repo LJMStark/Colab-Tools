@@ -55,16 +55,17 @@ func (p WorkloadStatusPayload) IsWorkloadBusy() (bool, bool) {
 	if p.Busy != nil {
 		return *p.Busy, true
 	}
-	if p.QueueRunning != nil && p.QueuePending != nil {
-		return (*p.QueueRunning + *p.QueuePending) > 0, true
+	if p.QueueRunning == nil && p.QueuePending == nil {
+		return false, false
 	}
+	total := 0
 	if p.QueueRunning != nil {
-		return *p.QueueRunning > 0, true
+		total += *p.QueueRunning
 	}
 	if p.QueuePending != nil {
-		return *p.QueuePending > 0, true
+		total += *p.QueuePending
 	}
-	return false, false
+	return total > 0, true
 }
 
 type ComfyQueueSummary struct {
@@ -72,41 +73,34 @@ type ComfyQueueSummary struct {
 	Pending int
 }
 
-func (c ComfyQueueSummary) IsBusy() bool {
-	return c.Running > 0 || c.Pending > 0
+func (c ComfyQueueSummary) IsBusy() bool { return c.Running > 0 || c.Pending > 0 }
+
+func unmarshalTrimmed[T any](raw string) (*T, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	var v T
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return nil, false
+	}
+	return &v, true
 }
 
 func ParseWorkloadStatusJSON(raw string) (*WorkloadStatusPayload, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, false
-	}
-	var p WorkloadStatusPayload
-	if err := json.Unmarshal([]byte(trimmed), &p); err != nil {
-		return nil, false
-	}
-	return &p, true
+	return unmarshalTrimmed[WorkloadStatusPayload](raw)
 }
 
 func ParseComfyQueueJSON(raw string) (*ComfyQueueSummary, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil, false
-	}
-	var obj struct {
+	type rawComfyQueue struct {
 		QueueRunning []any `json:"queue_running"`
 		QueuePending []any `json:"queue_pending"`
 	}
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+	obj, ok := unmarshalTrimmed[rawComfyQueue](raw)
+	if !ok || obj.QueueRunning == nil || obj.QueuePending == nil {
 		return nil, false
 	}
-	if obj.QueueRunning == nil || obj.QueuePending == nil {
-		return nil, false
-	}
-	return &ComfyQueueSummary{
-		Running: len(obj.QueueRunning),
-		Pending: len(obj.QueuePending),
-	}, true
+	return &ComfyQueueSummary{Running: len(obj.QueueRunning), Pending: len(obj.QueuePending)}, true
 }
 
 // EvaluateHardwareActivity requires BOTH GPU < 5% AND CPU < 25% to count as idle.
@@ -194,43 +188,23 @@ func EvaluateWatchdog(in WatchdogInput) WatchdogAction {
 		maxAge = HardwareSignalMaxAge
 	}
 
-	switch in.ActivitySignal.Kind {
-	case SignalUnknown:
+	if in.ActivitySignal.Kind == SignalUnknown ||
+		((in.ActivitySignal.Kind == SignalBusy || in.ActivitySignal.Kind == SignalIdle) && in.Now.Sub(in.ActivitySignal.ObservedAt) > maxAge) {
 		return WatchdogAction{Kind: WatchdogPausedNoSignal}
-	case SignalBusy:
-		if in.Now.Sub(in.ActivitySignal.ObservedAt) > maxAge {
-			return WatchdogAction{Kind: WatchdogPausedNoSignal}
-		}
+	}
+	if in.ActivitySignal.Kind == SignalBusy {
 		return WatchdogAction{Kind: WatchdogNone}
-	case SignalIdle:
-		if in.Now.Sub(in.ActivitySignal.ObservedAt) > maxAge {
-			return WatchdogAction{Kind: WatchdogPausedNoSignal}
-		}
 	}
 
-	limitMin := in.TimeoutMinutes
-	if limitMin < 5 {
-		limitMin = 5
-	}
-	limitSec := limitMin * 60
-	warnMin := in.WarnBeforeMinutes
-	if warnMin < 0 {
-		warnMin = 0
-	}
-	warnSec := limitSec - warnMin*60
-	if warnSec < 0 {
-		warnSec = 0
-	}
+	limitSec := max(5, in.TimeoutMinutes) * 60
+	warnMin := max(0, in.WarnBeforeMinutes)
+	warnSec := max(0, limitSec-warnMin*60)
 
 	if in.IdleSeconds >= limitSec {
 		return WatchdogAction{Kind: WatchdogShutdown}
 	}
 	if warnMin > 0 && !in.AlreadyWarned && in.IdleSeconds >= warnSec {
-		leftMin := (limitSec - in.IdleSeconds + 59) / 60
-		if leftMin < 1 {
-			leftMin = 1
-		}
-		return WatchdogAction{Kind: WatchdogWarn, RemainingMinutes: leftMin}
+		return WatchdogAction{Kind: WatchdogWarn, RemainingMinutes: max(1, (limitSec-in.IdleSeconds+59)/60)}
 	}
 	return WatchdogAction{Kind: WatchdogNone}
 }

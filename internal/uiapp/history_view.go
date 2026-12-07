@@ -19,6 +19,48 @@ func formatHistoryShortDur(seconds int) string {
 	return core.FormatDuration(seconds)
 }
 
+func historyKPICard(c *ui.Context, pal Palette, dot ui.Color, title string, valueFn func(), foot string) {
+	BentoCard(c, pal, 128, func() {
+		TileHeader(c, pal, dot, title, "", nil)
+		valueFn()
+		ui.Spacer(c)
+		ui.Text(c, foot).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
+	})
+}
+
+func historyStatusBadge(pal Palette, rec core.HistoryRecord) (string, *ui.Color) {
+	if rec.Kind == core.HistoryKindSession {
+		label := rec.ShutdownReason.DisplayName()
+		if label == "" {
+			label = "已结束"
+		}
+		switch rec.ShutdownReason {
+		case core.ShutdownAutoIdle, core.ShutdownBatchStop:
+			return label, &pal.Emerald
+		case core.ShutdownCapReached:
+			return label, &pal.Amber
+		case core.ShutdownExternalOrLost:
+			return label, &pal.Coral
+		default:
+			return label, nil
+		}
+	}
+	label := rec.AllocOutcome.DisplayName()
+	if label == "" {
+		label = "已记录"
+	}
+	switch rec.AllocOutcome {
+	case core.AllocTagSuccess:
+		return label, &pal.Emerald
+	case core.AllocTagShortage:
+		return label, &pal.Amber
+	case core.AllocTagRateLimited, core.AllocTagError:
+		return label, &pal.Coral
+	default:
+		return label, nil
+	}
+}
+
 func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 	days := m.HistoryDaysFilter
 	if days != 0 && days != 7 && days != 30 {
@@ -44,66 +86,43 @@ func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 	records, _ := m.Svc.HistorySnapshot(listFilter)
 
 	// 1. 顶部 1×4 Bento KPI 汇总卡
+	cuFoot := "尚无计费记录"
+	if sum.MeasuredSessions > 0 || sum.EstimatedSessions > 0 {
+		cuFoot = fmt.Sprintf("实测 %d 次 · 估算 %d 次", sum.MeasuredSessions, sum.EstimatedSessions)
+	}
+	durFoot := "尚无开机记录"
+	if sum.SessionCount > 0 {
+		durFoot = fmt.Sprintf("%d 次会话", sum.SessionCount)
+		if sum.TopHardware != "" {
+			durFoot += " · 主力 " + sum.TopHardware
+		}
+	}
+	rateText, rateFoot := "—", "尚无抢卡记录"
+	if sum.AllocAttempts > 0 {
+		pct := int(math.Round(float64(sum.AllocSuccesses) * 100.0 / float64(sum.AllocAttempts)))
+		rateText = fmt.Sprintf("%d%%", pct)
+		rateFoot = fmt.Sprintf("%d/%d 次 · 均耗时 %s", sum.AllocSuccesses, sum.AllocAttempts, formatHistoryShortDur(sum.AvgAllocDurationSec))
+	}
+	wdFoot := "闲置自动关机守护"
+	if sum.LastWatchdogDetail != "" {
+		wdFoot = sum.LastWatchdogDetail
+	}
+	kpiBigText := func(txt string, col ui.Color) func() {
+		return func() {
+			ui.Text(c, txt).FontSize(26).Bold().FontFeatures("tnum").TextColor(col).MaxLines(1)
+		}
+	}
 	ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(14).Children(func() {
-		// 卡 1：累计消耗 CU
-		BentoCard(c, pal, 128, func() {
-			TileHeader(c, pal, pal.Amber, "累计消耗 CU", "", nil)
+		historyKPICard(c, pal, pal.Amber, "累计消耗 CU", func() {
 			ui.Row(c).AlignItems(ui.End).Gap(5).Children(func() {
 				ui.Text(c, core.FormatCU(sum.TotalConsumedCU)).FontSize(26).Bold().FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
 				ui.Text(c, "CU").FontSize(13).FontWeight(500).TextColor(pal.TextMuted).Padding(0, 0, 3, 0)
 			})
-			ui.Spacer(c)
-			foot := "尚无计费记录"
-			if sum.MeasuredSessions > 0 || sum.EstimatedSessions > 0 {
-				foot = fmt.Sprintf("实测 %d 次 · 估算 %d 次", sum.MeasuredSessions, sum.EstimatedSessions)
-			}
-			ui.Text(c, foot).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-		})
-
-		// 卡 2：累计开机时长
-		BentoCard(c, pal, 128, func() {
-			TileHeader(c, pal, pal.Sky, "累计开机时长", "", nil)
-			ui.Text(c, core.FormatDuration(sum.TotalDurationSec)).FontSize(26).Bold().FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
-			ui.Spacer(c)
-			foot := "尚无开机记录"
-			if sum.SessionCount > 0 {
-				if sum.TopHardware != "" {
-					foot = fmt.Sprintf("%d 次会话 · 主力 %s", sum.SessionCount, sum.TopHardware)
-				} else {
-					foot = fmt.Sprintf("%d 次会话", sum.SessionCount)
-				}
-			}
-			ui.Text(c, foot).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-		})
-
-		// 卡 3：抢卡成功率
-		BentoCard(c, pal, 128, func() {
-			TileHeader(c, pal, pal.Violet, "抢卡成功率", "", nil)
-			rateText := "—"
-			if sum.AllocAttempts > 0 {
-				pct := int(math.Round(float64(sum.AllocSuccesses) * 100.0 / float64(sum.AllocAttempts)))
-				rateText = fmt.Sprintf("%d%%", pct)
-			}
-			ui.Text(c, rateText).FontSize(26).Bold().FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
-			ui.Spacer(c)
-			foot := "尚无抢卡记录"
-			if sum.AllocAttempts > 0 {
-				foot = fmt.Sprintf("%d/%d 次 · 均耗时 %s", sum.AllocSuccesses, sum.AllocAttempts, formatHistoryShortDur(sum.AvgAllocDurationSec))
-			}
-			ui.Text(c, foot).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-		})
-
+		}, cuFoot)
+		historyKPICard(c, pal, pal.Sky, "累计开机时长", kpiBigText(core.FormatDuration(sum.TotalDurationSec), pal.TextPrimary), durFoot)
+		historyKPICard(c, pal, pal.Violet, "抢卡成功率", kpiBigText(rateText, pal.TextPrimary), rateFoot)
 		// 卡 4：看门狗止损（纯事实口径，严禁猜测精确省点）
-		BentoCard(c, pal, 128, func() {
-			TileHeader(c, pal, pal.Emerald, "看门狗止损", "", nil)
-			ui.Textf(c, "拦截 %d 次", sum.WatchdogStops).FontSize(26).Bold().FontFeatures("tnum").TextColor(pal.Emerald).MaxLines(1)
-			ui.Spacer(c)
-			foot := "闲置自动关机守护"
-			if sum.LastWatchdogDetail != "" {
-				foot = sum.LastWatchdogDetail
-			}
-			ui.Text(c, foot).FontSize(12).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-		})
+		historyKPICard(c, pal, pal.Emerald, "看门狗止损", kpiBigText(fmt.Sprintf("拦截 %d 次", sum.WatchdogStops), pal.Emerald), wdFoot)
 	})
 
 	// 2. 筛选工具条 + 统一时间线明细表（严禁嵌套 ui.Table / ui.Scroll）
@@ -118,7 +137,7 @@ func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 		// 筛选与导出工具条
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			// 左：类型三态分段
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow).Gap(2).Shrink(0).Children(func() {
+			segmentedBar(c, pal, true, func() {
 				for _, opt := range []struct {
 					kind  core.HistoryEntryKind
 					label string
@@ -127,16 +146,15 @@ func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 					{core.HistoryKindSession, "算力账单"},
 					{core.HistoryKindAllocation, "抢卡记录"},
 				} {
-					k, lbl := opt.kind, opt.label
-					ChipToggle(c, pal, lbl, m.HistoryKindFilter == k, false, func() {
-						m.HistoryKindFilter = k
+					ChipToggle(c, pal, opt.label, m.HistoryKindFilter == opt.kind, false, func() {
+						m.HistoryKindFilter = opt.kind
 						m.HistoryPageLimit = 60
 					})
 				}
 			})
 
 			// 中：时间三态分段
-			ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow).Gap(2).Shrink(0).Children(func() {
+			segmentedBar(c, pal, true, func() {
 				for _, opt := range []struct {
 					days  int
 					label string
@@ -145,9 +163,8 @@ func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 					{30, "近 30 天"},
 					{0, "全部"},
 				} {
-					d, lbl := opt.days, opt.label
-					ChipToggle(c, pal, lbl, days == d, false, func() {
-						m.HistoryDaysFilter = d
+					ChipToggle(c, pal, opt.label, days == opt.days, false, func() {
+						m.HistoryDaysFilter = opt.days
 						m.HistoryPageLimit = 60
 					})
 				}
@@ -261,72 +278,55 @@ func (m *MainUI) renderHistoryRow(c *ui.Context, pal Palette, rec core.HistoryRe
 
 	ui.Row(c).FillWidth().Gap(10).Padding(8, 6).AlignItems(ui.Center).Children(func() {
 		// 左侧主信息列
+		kindLabel, kindTint := "抢卡", &pal.Violet
+		headline := rec.TargetsSummary
+		timePart := rec.StartedAt.Local().Format("01-02 15:04")
+		showLite := false
+		if rec.Kind == core.HistoryKindSession {
+			kindLabel, kindTint = "账单", &pal.Sky
+			hw := core.NormalizeHardwareKey(rec.Hardware)
+			if hw == "" {
+				hw = "云端 GPU"
+			}
+			task := rec.RecipeLabel
+			if task == "" {
+				task = rec.SessionName
+			}
+			headline = hw
+			if task != "" {
+				headline = fmt.Sprintf("%s · %s", hw, task)
+			}
+			showLite = rec.ModelDowngraded
+			if rec.EndedAt != nil && !rec.EndedAt.IsZero() {
+				timePart = fmt.Sprintf("%s → %s", timePart, rec.EndedAt.Local().Format("15:04"))
+			}
+		} else {
+			if headline == "" {
+				headline = core.NormalizeHardwareKey(rec.Hardware)
+			}
+			if headline == "" {
+				headline = "自动抢卡队列"
+			}
+		}
+		sub := timePart
+		if rec.Detail != "" {
+			sub = fmt.Sprintf("%s · %s", timePart, rec.Detail)
+		}
 		ui.Row(c).Grow(1).MinWidth(240).Gap(10).AlignItems(ui.Center).Children(func() {
 			DrawPrecisionLED(c, dotCol, 11)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				if rec.Kind == core.HistoryKindSession {
-					hw := core.NormalizeHardwareKey(rec.Hardware)
-					if hw == "" {
-						hw = "云端 GPU"
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+					Badge(c, pal, kindLabel, kindTint)
+					ui.Text(c, accName).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
+					ui.Text(c, headline).FontSize(13).FontWeight(500).TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
+					if rec.FallbackUsed {
+						Badge(c, pal, "保底", &pal.Amber)
 					}
-					task := rec.RecipeLabel
-					if task == "" {
-						task = rec.SessionName
+					if showLite {
+						Badge(c, pal, "已切轻量", &pal.Sky)
 					}
-					headline := hw
-					if task != "" {
-						headline = fmt.Sprintf("%s · %s", hw, task)
-					}
-
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						skyTint := pal.Sky
-						Badge(c, pal, "账单", &skyTint)
-						ui.Text(c, accName).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
-						ui.Text(c, headline).FontSize(13).FontWeight(500).TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
-						if rec.FallbackUsed {
-							aTint := pal.Amber
-							Badge(c, pal, "保底", &aTint)
-						}
-						if rec.ModelDowngraded {
-							sTint := pal.Sky
-							Badge(c, pal, "已切轻量", &sTint)
-						}
-					})
-
-					timeRange := rec.StartedAt.Local().Format("01-02 15:04")
-					if rec.EndedAt != nil && !rec.EndedAt.IsZero() {
-						timeRange = fmt.Sprintf("%s → %s", rec.StartedAt.Local().Format("01-02 15:04"), rec.EndedAt.Local().Format("15:04"))
-					}
-					sub := timeRange
-					if rec.Detail != "" {
-						sub = fmt.Sprintf("%s · %s", timeRange, rec.Detail)
-					}
-					ui.Text(c, sub).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				} else {
-					targets := rec.TargetsSummary
-					if targets == "" {
-						targets = core.NormalizeHardwareKey(rec.Hardware)
-					}
-					if targets == "" {
-						targets = "自动抢卡队列"
-					}
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-						vTint := pal.Violet
-						Badge(c, pal, "抢卡", &vTint)
-						ui.Text(c, accName).FontSize(13).FontWeight(600).TextColor(pal.TextPrimary).MaxLines(1)
-						ui.Text(c, targets).FontSize(13).FontWeight(500).TextColor(pal.TextPrimary).MaxLines(1).Ellipsis("…")
-						if rec.FallbackUsed {
-							aTint := pal.Amber
-							Badge(c, pal, "保底", &aTint)
-						}
-					})
-
-					sub := rec.StartedAt.Local().Format("01-02 15:04")
-					if rec.Detail != "" {
-						sub = fmt.Sprintf("%s · %s", sub, rec.Detail)
-					}
-					ui.Text(c, sub).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
-				}
+				})
+				ui.Text(c, sub).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
 			})
 		})
 
@@ -345,8 +345,7 @@ func (m *MainUI) renderHistoryRow(c *ui.Context, pal Palette, rec core.HistoryRe
 				if basisLbl := rec.BillingBasis.DisplayName(); basisLbl != "" {
 					var bTint *ui.Color
 					if rec.BillingBasis == core.BillingMeasured {
-						e := pal.Emerald
-						bTint = &e
+						bTint = &pal.Emerald
 					}
 					Badge(c, pal, basisLbl, bTint)
 				}
@@ -362,43 +361,8 @@ func (m *MainUI) renderHistoryRow(c *ui.Context, pal Palette, rec core.HistoryRe
 
 		// 最右：语义徽章
 		ui.Row(c).Width(colStatus).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-			if rec.Kind == core.HistoryKindSession {
-				label := rec.ShutdownReason.DisplayName()
-				if label == "" {
-					label = "已结束"
-				}
-				var tint *ui.Color
-				switch rec.ShutdownReason {
-				case core.ShutdownAutoIdle, core.ShutdownBatchStop:
-					t := pal.Emerald
-					tint = &t
-				case core.ShutdownCapReached:
-					t := pal.Amber
-					tint = &t
-				case core.ShutdownExternalOrLost:
-					t := pal.Coral
-					tint = &t
-				}
-				Badge(c, pal, label, tint)
-			} else {
-				label := rec.AllocOutcome.DisplayName()
-				if label == "" {
-					label = "已记录"
-				}
-				var tint *ui.Color
-				switch rec.AllocOutcome {
-				case core.AllocTagSuccess:
-					t := pal.Emerald
-					tint = &t
-				case core.AllocTagShortage:
-					t := pal.Amber
-					tint = &t
-				case core.AllocTagRateLimited, core.AllocTagError:
-					t := pal.Coral
-					tint = &t
-				}
-				Badge(c, pal, label, tint)
-			}
+			label, tint := historyStatusBadge(pal, rec)
+			Badge(c, pal, label, tint)
 		})
 	})
 }

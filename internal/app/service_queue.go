@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -26,41 +27,30 @@ func (s *Service) SetProvisionProxyURL(raw string) error {
 	prevHasAuth := s.Settings.ProvisionProxyHasAuth
 	s.mu.RUnlock()
 
-	if normalized == "" {
+	targetURL, targetHasAuth := redacted, hasAuth
+	switch {
+	case normalized == "":
 		if s.Vault != nil {
 			if delErr := s.Vault.DeleteProvisionProxyURL(); delErr != nil {
 				return fmt.Errorf("清除钥匙串中的开机代理凭据失败：%w", delErr)
 			}
 		}
-		s.mu.Lock()
-		s.Settings.ProvisionProxyURL = ""
-		s.Settings.ProvisionProxyHasAuth = false
-		s.mu.Unlock()
-		if saveErr := s.saveSettingsSnapshotE(); saveErr != nil {
-			s.mu.Lock()
-			s.Settings.ProvisionProxyURL = prevURL
-			s.Settings.ProvisionProxyHasAuth = prevHasAuth
-			s.mu.Unlock()
-			return fmt.Errorf("保存设置失败：%w", saveErr)
-		}
-		s.notifyUI()
-		return nil
-	}
-	if hasAuth {
+		targetURL, targetHasAuth = "", false
+	case hasAuth:
 		if s.Vault == nil {
 			return fmt.Errorf("系统凭据库不可用，无法安全保存带密码的代理地址")
 		}
 		if err := s.Vault.SaveProvisionProxyURL(normalized); err != nil {
 			return fmt.Errorf("保存代理凭据到钥匙串失败：%w", err)
 		}
-	} else if s.Vault != nil {
+	case s.Vault != nil:
 		if delErr := s.Vault.DeleteProvisionProxyURL(); delErr != nil {
 			return fmt.Errorf("清理旧的钥匙串代理凭据失败：%w", delErr)
 		}
 	}
 	s.mu.Lock()
-	s.Settings.ProvisionProxyURL = redacted
-	s.Settings.ProvisionProxyHasAuth = hasAuth
+	s.Settings.ProvisionProxyURL = targetURL
+	s.Settings.ProvisionProxyHasAuth = targetHasAuth
 	s.mu.Unlock()
 	if saveErr := s.saveSettingsSnapshotE(); saveErr != nil {
 		s.mu.Lock()
@@ -103,10 +93,7 @@ func (s *Service) recordPendingProvision(p core.PendingProvision) error {
 	if s.pendingProvisions == nil {
 		s.pendingProvisions = map[string]core.PendingProvision{}
 	}
-	next := make(map[string]core.PendingProvision, len(s.pendingProvisions)+1)
-	for k, v := range s.pendingProvisions {
-		next[k] = v
-	}
+	next := maps.Clone(s.pendingProvisions)
 	p.BaselineEndpoints = slices.Clone(p.BaselineEndpoints)
 	next[p.AccountID] = p
 	if s.persistChanges && s.pendingProvisionPath != "" {
@@ -130,12 +117,8 @@ func (s *Service) clearPendingProvisionIfToken(accountID, expectedToken string) 
 				s.pendingMu.Unlock()
 				return nil
 			}
-			next := make(map[string]core.PendingProvision, len(s.pendingProvisions))
-			for k, v := range s.pendingProvisions {
-				if k != accountID {
-					next[k] = v
-				}
-			}
+			next := maps.Clone(s.pendingProvisions)
+			delete(next, accountID)
 			if s.persistChanges && s.pendingProvisionPath != "" {
 				writeErr = core.SavePendingProvisions(s.pendingProvisionPath, next)
 			}
@@ -217,6 +200,86 @@ func diffNewEndpoints(sessions []core.ColabSessionItem, baseline []string) []cor
 	return added
 }
 
+func clearLastError(rt *core.AccountRuntimeState) {
+	rt.LastError = ""
+	rt.LastErrorTitle = ""
+	rt.LastErrorAction = ""
+	rt.LastErrorRaw = ""
+}
+
+func (s *Service) setReconcileError(accountID, title, msg string, markPending bool) {
+	s.mutateAndNotify(func() {
+		rt := s.Runtime[accountID]
+		if markPending {
+			rt.PendingProvisionCheck = true
+		}
+		rt.LastErrorTitle = title
+		rt.LastError = msg
+		rt.LastErrorAction = "reconcile"
+		s.Runtime[accountID] = rt
+	})
+}
+
+func (s *Service) storeFetchedSessions(accountID string, sessions []core.ColabSessionItem, now time.Time) {
+	s.mu.Lock()
+	rt := s.Runtime[accountID]
+	rt.Sessions = slices.Clone(sessions)
+	ts := now
+	rt.LastSessionFetchAt = &ts
+	s.Runtime[accountID] = rt
+	s.mu.Unlock()
+}
+
+func isRealRateLimitCooldown(rt core.AccountRuntimeState, now time.Time) bool {
+	return rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(now) &&
+		(rt.LastRateLimitCode == "429" || rt.LastRateLimitCode == "ABUSE_BLOCK")
+}
+
+func remainingCooldownMinutes(until time.Time) int {
+	return max(1, int(time.Until(until).Minutes())+1)
+}
+
+func (s *Service) notifyAllocatedAfterCancel(accountID, hw, actionHint string) {
+	_ = s.refreshAccount(accountID, true)
+	hwLbl := nonEmptyOrDefault(hw, "云端显卡")
+	warn := fmt.Sprintf("取消排队时云端已完成 %s 分配（正在计费），未自动部署；如无需使用%s", hwLbl, actionHint)
+	s.ShowToast(warn)
+	s.SendNotification("排队已取消，但机器已开机计费", warn, true)
+}
+
+func newAllocationHistoryRecord(
+	acc core.AccountProfile,
+	accountID string,
+	startedAt, endedAt time.Time,
+	hw string,
+	usedFallback, usedStdRAM bool,
+	targetsSummary string,
+	rounds int,
+	tag core.AllocationOutcomeTag,
+	detail string,
+) core.HistoryRecord {
+	downgraded := usedFallback && core.ShouldCrossModelDowngrade(acc, hw)
+	return core.HistoryRecord{
+		Kind:            core.HistoryKindAllocation,
+		AccountID:       accountID,
+		AccountName:     acc.DisplayName,
+		AccountColor:    acc.ColorTag,
+		SessionName:     acc.SessionName,
+		StartedAt:       startedAt,
+		EndedAt:         &endedAt,
+		DurationSec:     max(0, int(endedAt.Sub(startedAt).Seconds())),
+		Hardware:        hw,
+		HighMem:         core.EffectiveUseHighMem(acc) && !usedStdRAM,
+		RecipeLabel:     recipeLabelForSession(acc, downgraded),
+		FallbackUsed:    usedFallback,
+		ModelDowngraded: downgraded,
+		TargetsSummary:  targetsSummary,
+		Rounds:          max(1, rounds),
+		AllocOutcome:    tag,
+		Detail:          detail,
+	}
+}
+
 // ReconcilePendingProvision performs a serialized read-only session verification for an account with a pending/uncertain provision.
 func (s *Service) ReconcilePendingProvision(accountID string) {
 	s.reconcilePendingProvision(accountID, true)
@@ -251,28 +314,12 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 	defer cancel()
 	sessions, err := s.Engine.FetchSessions(ctx, acc)
 	if err != nil {
-		s.mu.Lock()
-		rt := s.Runtime[accountID]
-		rt.LastErrorTitle = "核对云端状态失败，暂不允许重新开卡"
-		rt.LastError = fmt.Sprintf("查询云端运行中机器失败（%s），请稍候重试核对以免重复计费。", err.Error())
-		rt.LastErrorAction = "reconcile"
-		if hasPending {
-			rt.PendingProvisionCheck = true
-		}
-		s.Runtime[accountID] = rt
-		s.mu.Unlock()
-		s.notifyUI()
+		s.setReconcileError(accountID, "核对云端状态失败，暂不允许重新开卡",
+			fmt.Sprintf("查询云端运行中机器失败（%s），请稍候重试核对以免重复计费。", err.Error()), hasPending)
 		return
 	}
 
-	now := time.Now()
-	s.mu.Lock()
-	rt := s.Runtime[accountID]
-	rt.Sessions = slices.Clone(sessions)
-	ts := now
-	rt.LastSessionFetchAt = &ts
-	s.Runtime[accountID] = rt
-	s.mu.Unlock()
+	s.storeFetchedSessions(accountID, sessions, time.Now())
 
 	// Inspect BOTH matching target sessions and any additional newly-appeared [?]/unexpected endpoints
 	// so discovering the target never silently hides a co-occurring orphan machine.
@@ -303,15 +350,8 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 		if matchedTarget != nil {
 			_ = s.refreshAccount(accountID, true)
 		}
-		s.mu.Lock()
-		cur := s.Runtime[accountID]
-		cur.PendingProvisionCheck = true
-		cur.LastErrorTitle = "检测到新增未跟踪云端机器（可能正在计费）"
-		cur.LastError = fmt.Sprintf("核对发现 %d 台新增未绑定机器正在运行，为安全起见未自动关机且已暂停新开卡；请前往 Colab 网页核对处理后再点「立即核对状态」。", len(extraAdded))
-		cur.LastErrorAction = "reconcile"
-		s.Runtime[accountID] = cur
-		s.mu.Unlock()
-		s.notifyUI()
+		s.setReconcileError(accountID, "检测到新增未跟踪云端机器（可能正在计费）",
+			fmt.Sprintf("核对发现 %d 台新增未绑定机器正在运行，为安全起见未自动关机且已暂停新开卡；请前往 Colab 网页核对处理后再点「立即核对状态」。", len(extraAdded)), true)
 		s.SendNotification("检测到新增云端机器（可能正在计费）", "请核对云端运行中机器列表或前往 Colab 网页确认", true)
 		return
 	}
@@ -329,39 +369,21 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 	// Startup automatic reconcile right after a crash (<3m since submission) must NOT clear the pending lock
 	// on a single empty listing because Colab backend provisioning can still complete asynchronously.
 	if !manual && hasPending && time.Since(pending.StartedAt) < 3*time.Minute {
-		s.mu.Lock()
-		cur := s.Runtime[accountID]
-		cur.PendingProvisionCheck = true
-		cur.LastErrorTitle = "上次开机申请距今不足 3 分钟，暂待二次核实"
-		cur.LastError = "云端可能仍在异步分配机器；请稍候再点「立即核对状态」确认未产生计费机器后再重新开卡。"
-		cur.LastErrorAction = "reconcile"
-		s.Runtime[accountID] = cur
-		s.mu.Unlock()
-		s.notifyUI()
+		s.setReconcileError(accountID, "上次开机申请距今不足 3 分钟，暂待二次核实",
+			"云端可能仍在异步分配机器；请稍候再点「立即核对状态」确认未产生计费机器后再重新开卡。", true)
 		return
 	}
 
 	if err := s.clearPendingProvisionIfToken(accountID, expectedToken); err != nil {
-		s.mu.Lock()
-		cur := s.Runtime[accountID]
-		cur.PendingProvisionCheck = true
-		cur.LastErrorTitle = "更新本地防重记录失败"
-		cur.LastError = fmt.Sprintf("云端暂未发现新增机器，但清理本地防重记录失败（%s），请稍候重试核对。", err.Error())
-		cur.LastErrorAction = "reconcile"
-		s.Runtime[accountID] = cur
-		s.mu.Unlock()
-		s.notifyUI()
+		s.setReconcileError(accountID, "更新本地防重记录失败",
+			fmt.Sprintf("云端暂未发现新增机器，但清理本地防重记录失败（%s），请稍候重试核对。", err.Error()), true)
 		return
 	}
-	s.mu.Lock()
-	cur := s.Runtime[accountID]
-	cur.LastError = ""
-	cur.LastErrorTitle = ""
-	cur.LastErrorAction = ""
-	cur.LastErrorRaw = ""
-	s.Runtime[accountID] = cur
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		cur := s.Runtime[accountID]
+		clearLastError(&cur)
+		s.Runtime[accountID] = cur
+	})
 	s.ShowToast("核对完成：云端暂无新增开机机器，现在可以安全重新申请")
 }
 
@@ -386,24 +408,13 @@ func (s *Service) OpenColabWebForAccount(accountID string) {
 }
 
 func (s *Service) StartAccountSession(accountID string) {
-	s.startAccountSession(accountID, true)
-}
-
-func (s *Service) startAccountSession(accountID string, interactive bool) {
 	s.mu.Lock()
-	var acc core.AccountProfile
-	accIdx := -1
-	for i, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			acc = a
-			accIdx = i
-			break
-		}
-	}
+	accIdx := s.findAccountIndexLocked(accountID)
 	if accIdx < 0 || !s.CLIInstalled {
 		s.mu.Unlock()
 		return
 	}
+	acc := s.Settings.Accounts[accIdx]
 	rt := s.Runtime[accountID]
 	if rt.Phase.IsBusy() || rt.Phase.IsRunning() || rt.Phase.IsQueuing() {
 		s.mu.Unlock()
@@ -416,7 +427,7 @@ func (s *Service) startAccountSession(accountID string, interactive bool) {
 		return
 	}
 	if rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now()) {
-		remMin := max(1, int(time.Until(*rt.QueueCircuitBreakTill).Minutes())+1)
+		remMin := remainingCooldownMinutes(*rt.QueueCircuitBreakTill)
 		s.mu.Unlock()
 		s.ShowToast(fmt.Sprintf("Google 限流冷静等待中（还剩约 %d 分钟），到期后可继续申请以保护账号", remMin))
 		return
@@ -439,25 +450,22 @@ func (s *Service) startAccountSession(accountID string, interactive bool) {
 	delete(s.skipNextDriveMount, accountID)
 
 	// 开启持续守候时自动补开空闲自动关机，防止半夜抢到后无人看管烧光点数
-	var persistSnap *core.AppSettings
+	needSave := false
 	if acc.QueuePersistentMode && !acc.AutoShutdownEnabled {
 		acc.AutoShutdownEnabled = true
 		if acc.IdleTimeoutMinutes < 5 {
 			acc.IdleTimeoutMinutes = 40
 		}
 		s.Settings.Accounts[accIdx] = acc
-		snap := s.cloneSettingsLocked()
-		persistSnap = &snap
+		needSave = true
 	}
 
-	rt.LastError = ""
-	rt.LastErrorTitle = ""
-	rt.LastErrorAction = ""
-	rt.LastErrorRaw = ""
+	clearLastError(&rt)
 	rt.LastAllocHadShortage = false
 
-	showPreDrivePrompt := interactive && s.needsInteractiveDriveOnStart(acc) && !acc.QueuePersistentMode
-	warnPersistentDrive := interactive && acc.QueuePersistentMode && s.needsInteractiveDriveOnStart(acc)
+	needsDrive := s.needsInteractiveDriveOnStart(acc)
+	showPreDrivePrompt := needsDrive && !acc.QueuePersistentMode
+	warnPersistentDrive := needsDrive && acc.QueuePersistentMode
 
 	token := uuid.New().String()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -489,8 +497,8 @@ func (s *Service) startAccountSession(accountID string, interactive bool) {
 	s.Runtime[accountID] = rt
 	s.mu.Unlock()
 
-	if persistSnap != nil {
-		s.saveSettingsSnapshot(*persistSnap)
+	if needSave {
+		s.saveSettings()
 	}
 	s.notifyUI()
 	if showPreDrivePrompt {
@@ -594,43 +602,30 @@ func (s *Service) reconcileUncertainProvision(
 	defer cancelRec()
 
 	for idx, waitDur := range delays {
+		detail := fmt.Sprintf("正在进行第 %d/%d 次云端核账（确认是否已开机）…", idx+1, len(delays))
 		if waitDur > 0 {
-			s.mu.Lock()
+			detail = fmt.Sprintf("结果暂未确认，%ds 后进行第 %d/%d 次云端核账…", max(1, int(waitDur.Seconds())), idx+1, len(delays))
+		}
+		s.mutateAndNotify(func() {
 			if s.isQueueTokenOwnerLocked(acc.ID, token) {
 				c := s.Runtime[acc.ID]
-				c.Phase.Detail = fmt.Sprintf("结果暂未确认，%ds 后进行第 %d/%d 次云端核账…", max(1, int(waitDur.Seconds())), idx+1, len(delays))
+				c.Phase.Detail = detail
 				s.Runtime[acc.ID] = c
 			}
-			s.mu.Unlock()
-			s.notifyUI()
+		})
+		if waitDur > 0 {
 			select {
 			case <-time.After(waitDur):
 			case <-recCtx.Done():
 				return
 			}
-		} else {
-			s.mu.Lock()
-			if s.isQueueTokenOwnerLocked(acc.ID, token) {
-				c := s.Runtime[acc.ID]
-				c.Phase.Detail = fmt.Sprintf("正在进行第 %d/%d 次云端核账（确认是否已开机）…", idx+1, len(delays))
-				s.Runtime[acc.ID] = c
-			}
-			s.mu.Unlock()
-			s.notifyUI()
 		}
 
 		sessions, err := s.Engine.FetchSessions(recCtx, acc)
 		if err != nil {
 			continue
 		}
-		now := time.Now()
-		s.mu.Lock()
-		cur := s.Runtime[acc.ID]
-		cur.Sessions = slices.Clone(sessions)
-		ts := now
-		cur.LastSessionFetchAt = &ts
-		s.Runtime[acc.ID] = cur
-		s.mu.Unlock()
+		s.storeFetchedSessions(acc.ID, sessions, time.Now())
 
 		added := diffNewEndpoints(sessions, baselineEndpoints)
 		var matchedTargets []core.ColabSessionItem
@@ -655,10 +650,7 @@ func (s *Service) reconcileUncertainProvision(
 			s.mu.RUnlock()
 			if cancelledDuringReconcile {
 				logQueueOnce(hwLbl, false, usedStdRAM, core.AllocTagSuccess, "取消排队时云端已完成开机")
-				_ = s.refreshAccount(acc.ID, true)
-				warn := fmt.Sprintf("取消排队时云端已完成 %s 分配（正在计费），未自动部署；如无需使用请立即关机止损", hwLbl)
-				s.ShowToast(warn)
-				s.SendNotification("排队已取消，但机器已开机计费", warn, true)
+				s.notifyAllocatedAfterCancel(acc.ID, hwLbl, "请立即关机止损")
 				return
 			}
 			usedFallback := isFallbackAllocation(hwLbl, allocatedOpt, attempt, primaryTargets, fbEnabled, fbAfter, fbTarget)
@@ -747,26 +739,30 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 		if !canLog {
 			return
 		}
-		endedAt := time.Now()
-		s.recordHistory(core.HistoryRecord{
-			Kind:            core.HistoryKindAllocation,
-			AccountID:       acc.ID,
-			AccountName:     acc.DisplayName,
-			AccountColor:    acc.ColorTag,
-			SessionName:     acc.SessionName,
-			StartedAt:       startedAt,
-			EndedAt:         &endedAt,
-			DurationSec:     max(0, int(endedAt.Sub(startedAt).Seconds())),
-			Hardware:        hw,
-			HighMem:         core.EffectiveUseHighMem(acc) && !usedStdRAM,
-			RecipeLabel:     recipeLabelForSession(acc, usedFallback && core.ShouldCrossModelDowngrade(acc, hw)),
-			FallbackUsed:    usedFallback,
-			ModelDowngraded: usedFallback && core.ShouldCrossModelDowngrade(acc, hw),
-			TargetsSummary:  lastTargetsSummary,
-			Rounds:          max(1, roundsCompleted),
-			AllocOutcome:    tag,
-			Detail:          detail,
-		})
+		s.recordHistory(newAllocationHistoryRecord(acc, acc.ID, startedAt, time.Now(), hw, usedFallback, usedStdRAM, lastTargetsSummary, roundsCompleted, tag, detail))
+	}
+
+	failQueue := func(outcome core.ProvisionOutcome, tag core.AllocationOutcomeTag) {
+		logQueueOnce(outcome.Hardware, false, false, tag, outcome.Message)
+		s.handleProvisionFailure(acc, outcome)
+	}
+
+	claimRunningSession := func(sessions []core.ColabSessionItem) bool {
+		for _, sess := range sessions {
+			if !sess.IsOrphan && sess.Name == acc.SessionName {
+				s.mu.RLock()
+				stillOwned := s.isQueueTokenOwnerLocked(acc.ID, token) && !s.isQueueCancellingLocked(acc.ID, token)
+				s.mu.RUnlock()
+				if !stillOwned || ctx.Err() != nil {
+					go s.refreshAccount(acc.ID, true)
+					return true
+				}
+				logQueueOnce(sess.Hardware, false, false, core.AllocTagSuccess, "检测到目标会话已在线")
+				s.handlePostAllocation(acc, sess.Hardware, false, false, "")
+				return true
+			}
+		}
+		return false
 	}
 
 	defer func() {
@@ -843,14 +839,12 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				return
 			}
 			if sessErr != nil {
-				outcome := core.ProvisionOutcome{
+				failQueue(core.ProvisionOutcome{
 					Kind:      core.OutcomeUncertain,
 					Code:      "PREFLIGHT_SESSIONS_FAILED",
 					Message:   "开卡前无法确认云端运行中机器列表，为避免重复计费已暂停申请；请检查网络或重新授权后再试",
 					RawDetail: sessErr.Error(),
-				}
-				logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
-				s.handleProvisionFailure(acc, outcome)
+				}, core.AllocTagError)
 				return
 			}
 			effectiveActiveAssignments := cachedActiveAssignments
@@ -858,35 +852,20 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				effectiveActiveAssignments = preUsage.ActiveAssignments
 			}
 			if effectiveActiveAssignments > 0 && len(sessions) == 0 {
-				outcome := core.ProvisionOutcome{
+				failQueue(core.ProvisionOutcome{
 					Kind:    core.OutcomeUncertain,
 					Code:    "SESSION_COUNT_MISMATCH",
 					Message: fmt.Sprintf("云端用量显示已有 %d 台活跃机器，但会话列表为空；为防重复开卡已暂停，请先刷新核实", effectiveActiveAssignments),
-				}
-				logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
-				s.handleProvisionFailure(acc, outcome)
+				}, core.AllocTagError)
 				return
 			}
 
 			recordBaseline(sessions)
-
-			for _, sess := range sessions {
-				if !sess.IsOrphan && sess.Name == acc.SessionName {
-					s.mu.RLock()
-					stillOwned := s.isQueueTokenOwnerLocked(acc.ID, token) && !s.isQueueCancellingLocked(acc.ID, token)
-					s.mu.RUnlock()
-					if !stillOwned || ctx.Err() != nil {
-						go s.refreshAccount(acc.ID, true)
-						return
-					}
-					logQueueOnce(sess.Hardware, false, false, core.AllocTagSuccess, "检测到目标会话已在线")
-					s.handlePostAllocation(acc, sess.Hardware, false, false, "")
-					return
-				}
+			if claimRunningSession(sessions) {
+				return
 			}
 
 			now := time.Now()
-			var eligSnap *core.AppSettings
 			s.mu.Lock()
 			if cur, ok := s.Runtime[acc.ID]; ok && !cur.Phase.IsRunning() {
 				cur.Sessions = slices.Clone(sessions)
@@ -901,38 +880,19 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				}
 				s.Runtime[acc.ID] = cur
 			}
-			if preUsage != nil && preUsage.EligibleKnown {
-				for i := range s.Settings.Accounts {
-					if s.Settings.Accounts[i].ID == acc.ID && !slices.Equal(s.Settings.Accounts[i].EligibleAccelerators, preUsage.EligibleAccelerators) {
-						s.Settings.Accounts[i].EligibleAccelerators = slices.Clone(preUsage.EligibleAccelerators)
-						s.Settings.Accounts[i].Sanitize()
-						acc = s.Settings.Accounts[i]
-						cp := s.cloneSettingsLocked()
-						eligSnap = &cp
-						break
-					}
-				}
+			updatedAcc, needSave := s.syncEligibleAcceleratorsLocked(acc.ID, preUsage)
+			if needSave {
+				acc = updatedAcc
 			}
 			s.mu.Unlock()
-			if eligSnap != nil {
-				s.saveSettingsSnapshot(*eligSnap)
+			if needSave {
+				s.saveSettings()
 			}
 		} else {
 			// Reusing fresh session snapshot: still check if a background refresh already spotted our live target session!
 			recordBaseline(cachedSessions)
-			for _, sess := range cachedSessions {
-				if !sess.IsOrphan && sess.Name == acc.SessionName {
-					s.mu.RLock()
-					stillOwned := s.isQueueTokenOwnerLocked(acc.ID, token) && !s.isQueueCancellingLocked(acc.ID, token)
-					s.mu.RUnlock()
-					if !stillOwned || ctx.Err() != nil {
-						go s.refreshAccount(acc.ID, true)
-						return
-					}
-					logQueueOnce(sess.Hardware, false, false, core.AllocTagSuccess, "检测到目标会话已在线")
-					s.handlePostAllocation(acc, sess.Hardware, false, false, "")
-					return
-				}
+			if claimRunningSession(cachedSessions) {
+				return
 			}
 		}
 
@@ -941,26 +901,22 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 			owned := s.isQueueTokenOwnerLocked(acc.ID, token)
 			s.mu.RUnlock()
 			if owned {
-				outcome := core.ProvisionOutcome{
+				failQueue(core.ProvisionOutcome{
 					Kind:    core.OutcomeUnsupportedTier400,
 					Code:    "INCOMPATIBLE_HARDWARE",
 					Message: compatErr.Error(),
-				}
-				logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
-				s.handleProvisionFailure(acc, outcome)
+				}, core.AllocTagError)
 			}
 			return
 		}
 
 		proxyURL, proxyErr := s.resolveProvisionProxyURL()
 		if proxyErr != nil {
-			outcome := core.ProvisionOutcome{
+			failQueue(core.ProvisionOutcome{
 				Kind:    core.OutcomePreSubmitError,
 				Code:    "PROXY_ERROR",
 				Message: proxyErr.Error(),
-			}
-			logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
-			s.handleProvisionFailure(acc, outcome)
+			}, core.AllocTagError)
 			return
 		}
 
@@ -982,13 +938,11 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 			owned := s.isQueueTokenOwnerLocked(acc.ID, token)
 			s.mu.RUnlock()
 			if owned {
-				outcome := core.ProvisionOutcome{
+				failQueue(core.ProvisionOutcome{
 					Kind:    core.OutcomeUnsupportedTier400,
 					Code:    "NO_SUPPORTED_TARGET",
 					Message: "当前顺位里的显卡均暂无配额，可切换到「省点模式 (L4)」或「智能挑卡」再试",
-				}
-				logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
-				s.handleProvisionFailure(acc, outcome)
+				}, core.AllocTagError)
 			}
 			return
 		}
@@ -1086,11 +1040,7 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 			if !owned || wasCancelling || ctx.Err() != nil {
 				// Queue was cancelled while `colab new` was in flight: sync live instance so billing is visible, but skip auto-deploy.
 				logQueueOnce(res.Outcome.Hardware, false, res.UsedStandardRAM, core.AllocTagSuccess, "取消排队时云端已完成开机")
-				_ = s.refreshAccount(acc.ID, true)
-				hwLbl := nonEmptyOrDefault(res.Outcome.Hardware, "云端显卡")
-				warn := fmt.Sprintf("取消排队时云端已完成 %s 分配（正在计费），未自动部署；如无需使用请点击关机止损", hwLbl)
-				s.ShowToast(warn)
-				s.SendNotification("排队已取消，但机器已开机计费", warn, true)
+				s.notifyAllocatedAfterCancel(acc.ID, res.Outcome.Hardware, "请点击关机止损")
 				return
 			}
 			usedFallback := isFallbackAllocation(res.Outcome.Hardware, res.AllocatedOption, attempt, primaryTargets, fbEnabled, fbAfter, fbTarget)
@@ -1122,8 +1072,7 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 		// 遇 429 / abusive / 401 / 403 / 真多机 412 / 代理或提交前故障 / 预算耗尽立即停手
 		if res.Outcome.Kind != core.OutcomeCapacity503 {
 			lastAttemptWasDefinite503 = false
-			logQueueOnce(res.Outcome.Hardware, false, false, mapAllocOutcomeTag(res.Outcome), res.Outcome.Message)
-			s.handleProvisionFailure(acc, res.Outcome)
+			failQueue(res.Outcome, mapAllocOutcomeTag(res.Outcome))
 			return
 		}
 
@@ -1144,9 +1093,7 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 			if acc.QueuePersistentMode {
 				msg = fmt.Sprintf("已达 %d 小时持续守候上限（共试 %d 轮），暂未拿到目标卡", maxHours, attempt)
 			}
-			outcome := core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: msg}
-			logQueueOnce("", false, false, core.AllocTagShortage, outcome.Message)
-			s.handleProvisionFailure(acc, outcome)
+			failQueue(core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: msg}, core.AllocTagShortage)
 			return
 		}
 		nextAt := time.Now().Add(delay)
@@ -1205,11 +1152,8 @@ func (s *Service) CancelQueue(accountID string) {
 	if hasHandle && !h.allocLogged {
 		h.allocLogged = true
 		var acc core.AccountProfile
-		for _, a := range s.Settings.Accounts {
-			if a.ID == accountID {
-				acc = a
-				break
-			}
+		if idx := s.findAccountIndexLocked(accountID); idx >= 0 {
+			acc = s.Settings.Accounts[idx]
 		}
 		endedAt := time.Now()
 		startedAt := h.startedAt
@@ -1220,22 +1164,8 @@ func (s *Service) CancelQueue(accountID string) {
 		if targetsSummary == "" && acc.ID != "" {
 			targetsSummary = core.QueueTargetsSummary(core.EffectiveQueueTargets(acc))
 		}
-		cancelRec = &core.HistoryRecord{
-			Kind:           core.HistoryKindAllocation,
-			AccountID:      accountID,
-			AccountName:    acc.DisplayName,
-			AccountColor:   acc.ColorTag,
-			SessionName:    acc.SessionName,
-			StartedAt:      startedAt,
-			EndedAt:        &endedAt,
-			DurationSec:    max(0, int(endedAt.Sub(startedAt).Seconds())),
-			HighMem:        core.EffectiveUseHighMem(acc),
-			RecipeLabel:    recipeLabelForSession(acc, false),
-			TargetsSummary: targetsSummary,
-			Rounds:         max(1, h.rounds),
-			AllocOutcome:   core.AllocTagCancelled,
-			Detail:         "用户手动取消排队",
-		}
+		rec := newAllocationHistoryRecord(acc, accountID, startedAt, endedAt, "", false, false, targetsSummary, h.rounds, core.AllocTagCancelled, "用户手动取消排队")
+		cancelRec = &rec
 	}
 	delete(s.queueCancels, accountID)
 	if s.ActiveQueueAccountID == accountID {
@@ -1262,52 +1192,29 @@ func (s *Service) CancelQueue(accountID string) {
 	s.ShowToast("已取消排队")
 }
 
+type provisionFailureMeta struct{ title, notifyTitle, action string }
+
+var provisionFailureTable = map[core.ProvisionOutcomeKind]provisionFailureMeta{
+	core.OutcomeRateLimited:        {"Google 提示请求偏频繁，已自动冷静等待", "请求偏频繁，已暂停自动申请", "rate_limited"},
+	core.OutcomePrecondition412:    {"已有运行中机器，达到同时开机上限", "开机未成功：已有旧机在运行", "stop_existing"},
+	core.OutcomeAuthError:          {"Google 账号需要重新授权", "开机未成功：Google 授权已过期", "reauth"},
+	core.OutcomeUnsupportedTier400: {"当前账号暂不支持所选显卡", "开机未成功：暂不支持所选显卡", "retry"},
+	core.OutcomeBudgetExhausted:    {"没抢到卡，排队已结束", "没抢到卡，排队已结束", "retry"},
+	core.OutcomeCapacity503:        {"热门显卡暂时没货", "没抢到卡，热门显卡暂时没货", "retry"},
+	core.OutcomeUncertain:          {"本次申请结果待核实（已防重复开卡）", "开机结果待核实", "reconcile"},
+	core.OutcomePreSubmitError:     {"提交申请前网络连接失败", "开机未成功：网络连接失败", "retry"},
+}
+
 func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.ProvisionOutcome) {
 	if outcome.Code == "CANCELLED" {
 		return
 	}
-	title := "本次申请未成功，可直接重试"
-	notifyTitle := "开机未成功"
-	action := "retry"
-	switch outcome.Kind {
-	case core.OutcomeRateLimited:
-		title = "Google 提示请求偏频繁，已自动冷静等待"
-		notifyTitle = "请求偏频繁，已暂停自动申请"
-		action = "rate_limited"
-	case core.OutcomePrecondition412:
-		title = "已有运行中机器，达到同时开机上限"
-		notifyTitle = "开机未成功：已有旧机在运行"
-		action = "stop_existing"
-	case core.OutcomeAuthError:
-		title = "Google 账号需要重新授权"
-		notifyTitle = "开机未成功：Google 授权已过期"
-		action = "reauth"
-	case core.OutcomeUnsupportedTier400:
-		title = "当前账号暂不支持所选显卡"
-		notifyTitle = "开机未成功：暂不支持所选显卡"
-		action = "retry"
-	case core.OutcomeBudgetExhausted:
-		title = "没抢到卡，排队已结束"
-		notifyTitle = "没抢到卡，排队已结束"
-		action = "retry"
-	case core.OutcomeCapacity503:
-		title = "热门显卡暂时没货"
-		notifyTitle = "没抢到卡，热门显卡暂时没货"
-		action = "retry"
-	case core.OutcomeUncertain:
-		title = "本次申请结果待核实（已防重复开卡）"
-		notifyTitle = "开机结果待核实"
-		action = "reconcile"
-	case core.OutcomePreSubmitError:
-		if outcome.Code == "PROXY_ERROR" {
-			title = "开机请求代理连接失败"
-			notifyTitle = "开机代理连接失败"
-			action = "open_settings"
-		} else {
-			title = "提交申请前网络连接失败"
-			notifyTitle = "开机未成功：网络连接失败"
-			action = "retry"
-		}
+	meta := provisionFailureMeta{"本次申请未成功，可直接重试", "开机未成功", "retry"}
+	if mapped, ok := provisionFailureTable[outcome.Kind]; ok {
+		meta = mapped
+	}
+	if outcome.Kind == core.OutcomePreSubmitError && outcome.Code == "PROXY_ERROR" {
+		meta = provisionFailureMeta{"开机请求代理连接失败", "开机代理连接失败", "open_settings"}
 	}
 
 	_, hasPending := s.getPendingProvision(acc.ID)
@@ -1316,23 +1223,17 @@ func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.P
 	rt := s.Runtime[acc.ID]
 	rt.Phase = core.InstancePhase{Kind: core.PhaseOffline}
 	rt.LastError = outcome.Message
-	rt.LastErrorTitle = title
-	rt.LastErrorAction = action
+	rt.LastErrorTitle = meta.title
+	rt.LastErrorAction = meta.action
 	rt.LastErrorRaw = outcome.RawDetail
 	rt.LastAllocHadShortage = outcome.Kind == core.OutcomeCapacity503 || outcome.Kind == core.OutcomeBudgetExhausted
 	if outcome.Kind == core.OutcomeUncertain && hasPending {
 		rt.PendingProvisionCheck = true
 		rt.PendingProvisionNote = "本次开机申请结果尚未确认，已停止自动续抢以防重复计费；请稍候点「立即核对状态」或在 Colab 网页确认。"
 	}
-	var persistSnap *core.AppSettings
+	needSave := false
 	if outcome.Kind == core.OutcomeRateLimited {
-		coolDur := core.QueueCircuitBreakerCooldown
-		if outcome.RetryAfter > coolDur {
-			coolDur = outcome.RetryAfter
-		}
-		if coolDur > core.QueueMaxRetryAfterCooldown {
-			coolDur = core.QueueMaxRetryAfterCooldown
-		}
+		coolDur := min(core.QueueMaxRetryAfterCooldown, max(core.QueueCircuitBreakerCooldown, outcome.RetryAfter))
 		until := time.Now().Add(coolDur)
 		rt.QueueCircuitBreakTill = &until
 		rt.LastRateLimitCode = outcome.Code
@@ -1340,15 +1241,14 @@ func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.P
 			s.Settings.QueueCooldownsByAccount = map[string]time.Time{}
 		}
 		s.Settings.QueueCooldownsByAccount[acc.ID] = until
-		snap := s.cloneSettingsLocked()
-		persistSnap = &snap
+		needSave = true
 	}
 	s.Runtime[acc.ID] = rt
 	delete(s.skipNextDriveMount, acc.ID)
 	s.clearDriveAuthPromptLocked(acc.ID)
 	s.mu.Unlock()
-	if persistSnap != nil {
-		s.saveSettingsSnapshot(*persistSnap)
+	if needSave {
+		s.saveSettings()
 	}
 	s.notifyUI()
 
@@ -1357,61 +1257,48 @@ func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.P
 	}
 
 	s.ShowToast(outcome.Message)
-	notifyBody := outcome.Message
-	if strings.TrimSpace(notifyBody) == "" {
-		notifyBody = "请打开主控制台查看详细原因"
-	}
-	s.SendNotification(notifyTitle, notifyBody, true)
+	s.SendNotification(meta.notifyTitle, nonEmptyOrDefault(outcome.Message, "请打开主控制台查看详细原因"), true)
 }
 
 func (s *Service) ClearCooldown(accountID string) {
 	s.mu.Lock()
 	rt := s.Runtime[accountID]
-	if rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now()) && (rt.LastRateLimitCode == "429" || rt.LastRateLimitCode == "ABUSE_BLOCK") {
-		remMin := max(1, int(time.Until(*rt.QueueCircuitBreakTill).Minutes())+1)
+	if isRealRateLimitCooldown(rt, time.Now()) {
+		remMin := remainingCooldownMinutes(*rt.QueueCircuitBreakTill)
 		s.mu.Unlock()
 		s.ShowToast(fmt.Sprintf("为保护账号不被封禁，真实限流冷静期不可提前跳过（还剩约 %d 分钟）", remMin))
 		return
 	}
 	rt.QueueCircuitBreakTill = nil
 	rt.LastRateLimitCode = ""
-	rt.LastError = ""
-	rt.LastErrorTitle = ""
-	rt.LastErrorAction = ""
-	rt.LastErrorRaw = ""
+	clearLastError(&rt)
 	rt.LastAllocHadShortage = false
 	s.Runtime[accountID] = rt
 	if s.Settings.QueueCooldownsByAccount != nil {
 		delete(s.Settings.QueueCooldownsByAccount, accountID)
 	}
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.notifyUI()
 	s.ShowToast("已解除等待状态，现在可以直接重试")
 }
 
 func (s *Service) ClearAccountError(accountID string) {
-	s.mu.Lock()
-	rt := s.Runtime[accountID]
-	rt.LastError = ""
-	rt.LastErrorTitle = ""
-	rt.LastErrorAction = ""
-	rt.LastErrorRaw = ""
-	rt.LastAllocHadShortage = false
-	rt.LastUnexpectedStopMsg = ""
-	s.Runtime[accountID] = rt
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		rt := s.Runtime[accountID]
+		clearLastError(&rt)
+		rt.LastAllocHadShortage = false
+		rt.LastUnexpectedStopMsg = ""
+		s.Runtime[accountID] = rt
+	})
 }
 
 func (s *Service) ClearUnexpectedStopNotice(accountID string) {
-	s.mu.Lock()
-	rt := s.Runtime[accountID]
-	rt.LastUnexpectedStopMsg = ""
-	s.Runtime[accountID] = rt
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		rt := s.Runtime[accountID]
+		rt.LastUnexpectedStopMsg = ""
+		s.Runtime[accountID] = rt
+	})
 }
 
 func (s *Service) ResetAccountToRecommendedDefaults(accountID string) {
@@ -1428,8 +1315,7 @@ func (s *Service) ResetAccountToRecommendedDefaults(accountID string) {
 	s.UpdateAccount(fresh)
 	// Do NOT bypass active real 429 / abuse cooldown when resetting account defaults.
 	s.mu.RLock()
-	rt := s.Runtime[accountID]
-	inRealRateLimit := rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now()) && (rt.LastRateLimitCode == "429" || rt.LastRateLimitCode == "ABUSE_BLOCK")
+	inRealRateLimit := isRealRateLimitCooldown(s.Runtime[accountID], time.Now())
 	s.mu.RUnlock()
 	if !inRealRateLimit {
 		s.ClearCooldown(accountID)

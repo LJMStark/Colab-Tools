@@ -84,13 +84,8 @@ type boundedBuffer struct {
 func (b *boundedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	rem := b.limit - b.buf.Len()
-	if rem > 0 {
-		if len(p) <= rem {
-			_, _ = b.buf.Write(p)
-		} else {
-			_, _ = b.buf.Write(p[:rem])
-		}
+	if rem := b.limit - b.buf.Len(); rem > 0 {
+		_, _ = b.buf.Write(p[:min(len(p), rem)])
 	}
 	return len(p), nil
 }
@@ -99,6 +94,49 @@ func (b *boundedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return StripCR(b.buf.String())
+}
+
+func waitProcessGroup(parentCtx, ctx context.Context, cmd *exec.Cmd, afterWait, onCancel func()) Result {
+	waitDone := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		if afterWait != nil {
+			afterWait()
+		}
+		waitDone <- err
+	}()
+
+	var waitErr error
+	var timedOut, canceled bool
+	select {
+	case waitErr = <-waitDone:
+	case <-ctx.Done():
+		canceled = errors.Is(parentCtx.Err(), context.Canceled)
+		timedOut = !canceled
+		KillProcessGroup(cmd)
+		if onCancel != nil {
+			onCancel()
+		}
+		select {
+		case waitErr = <-waitDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	exitCode := 0
+	if canceled {
+		exitCode = -2
+	} else if timedOut {
+		exitCode = -15
+	} else if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return Result{ExitCode: exitCode, TimedOut: timedOut, Canceled: canceled}
 }
 
 func runProcessGroup(parentCtx context.Context, name string, args []string, opts RunOptions) Result {
@@ -119,54 +157,13 @@ func runProcessGroup(parentCtx context.Context, name string, args []string, opts
 	if opts.Stdin != "" {
 		cmd.Stdin = strings.NewReader(opts.Stdin)
 	}
-
 	if err := cmd.Start(); err != nil {
 		return Result{ExitCode: -1, Stderr: err.Error()}
 	}
-
-	waitDone := make(chan error, 1)
-	go func() {
-		waitDone <- cmd.Wait()
-	}()
-
-	var waitErr error
-	var timedOut, canceled bool
-
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		if errors.Is(parentCtx.Err(), context.Canceled) {
-			canceled = true
-		} else {
-			timedOut = true
-		}
-		killProcessGroup(cmd)
-		select {
-		case waitErr = <-waitDone:
-		case <-time.After(3 * time.Second):
-		}
-	}
-
-	exitCode := 0
-	if canceled {
-		exitCode = -2
-	} else if timedOut {
-		exitCode = -15
-	} else if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	return Result{
-		ExitCode: exitCode,
-		Stdout:   outBuf.String(),
-		Stderr:   errBuf.String(),
-		TimedOut: timedOut,
-		Canceled: canceled,
-	}
+	res := waitProcessGroup(parentCtx, ctx, cmd, nil, nil)
+	res.Stdout = outBuf.String()
+	res.Stderr = errBuf.String()
+	return res
 }
 
 func runStreamingProcessGroup(parentCtx context.Context, name string, args []string, timeout time.Duration, onLine func(string)) Result {
@@ -182,7 +179,6 @@ func runStreamingProcessGroup(parentCtx context.Context, name string, args []str
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
-
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 		_ = pr.Close()
@@ -196,7 +192,7 @@ func runStreamingProcessGroup(parentCtx context.Context, name string, args []str
 	go func() {
 		defer close(readDone)
 		const maxLineBytes = 64 * 1024
-		br := bufio.NewReaderSize(pr, 64*1024)
+		br := bufio.NewReaderSize(pr, maxLineBytes)
 		var lineBuf []byte
 		truncated := false
 		flushLine := func() {
@@ -208,84 +204,33 @@ func runStreamingProcessGroup(parentCtx context.Context, name string, args []str
 			if truncated {
 				text += "…[truncated]"
 			}
-			lineBuf = lineBuf[:0]
-			truncated = false
-			line := strings.TrimSpace(strings.ReplaceAll(text, "\r", ""))
-			if line != "" && onLine != nil {
+			lineBuf, truncated = lineBuf[:0], false
+			if line := strings.TrimSpace(strings.ReplaceAll(text, "\r", "")); line != "" && onLine != nil {
 				onLine(line)
 			}
 		}
 		for {
 			chunk, isPrefix, err := br.ReadLine()
-			if len(chunk) > 0 {
-				if !truncated {
-					remain := maxLineBytes - len(lineBuf)
-					if len(chunk) <= remain {
-						lineBuf = append(lineBuf, chunk...)
-					} else {
-						lineBuf = append(lineBuf, chunk[:remain]...)
-						truncated = true
-					}
-				}
+			if len(chunk) > 0 && !truncated {
+				remain := maxLineBytes - len(lineBuf)
+				lineBuf = append(lineBuf, chunk[:min(len(chunk), remain)]...)
+				truncated = len(chunk) > remain
 			}
-			if !isPrefix {
+			if !isPrefix || err != nil {
 				flushLine()
 			}
 			if err != nil {
-				flushLine()
 				break
 			}
 		}
 	}()
 
-	waitDone := make(chan error, 1)
-	go func() {
-		err := cmd.Wait()
-		_ = pw.Close()
-		waitDone <- err
-	}()
-
-	var waitErr error
-	var timedOut, canceled bool
-
-	select {
-	case waitErr = <-waitDone:
-	case <-ctx.Done():
-		if errors.Is(parentCtx.Err(), context.Canceled) {
-			canceled = true
-		} else {
-			timedOut = true
-		}
-		killProcessGroup(cmd)
-		_ = pw.Close()
-		select {
-		case waitErr = <-waitDone:
-		case <-time.After(3 * time.Second):
-		}
-	}
-
+	closePW := func() { _ = pw.Close() }
+	res := waitProcessGroup(parentCtx, ctx, cmd, closePW, closePW)
 	_ = pr.Close()
 	select {
 	case <-readDone:
-	case <-time.After(1 * time.Second):
+	case <-time.After(time.Second):
 	}
-
-	exitCode := 0
-	if canceled {
-		exitCode = -2
-	} else if timedOut {
-		exitCode = -15
-	} else if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	return Result{
-		ExitCode: exitCode,
-		TimedOut: timedOut,
-		Canceled: canceled,
-	}
+	return res
 }

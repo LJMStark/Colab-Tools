@@ -73,6 +73,7 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 	ids := integrations.IdentifiersForAccount(accountID)
 	var synced []string
 	var errs []string
+	var ccSynced, ocSynced, cxSynced bool
 
 	if acc.AutoSyncCCSwitch {
 		if keyErr != nil || strings.TrimSpace(apiKey) == "" {
@@ -80,11 +81,7 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 		} else if _, err := integrations.SyncCCSwitch(acc.CCSwitchProviderID, acc.CCSwitchName, rt.PublicURL, apiKey, rt.ModelAlias, rt.ContextLimit, rt.ShortGPUName(), acc.DisplayName, "", ""); err != nil {
 			errs = append(errs, "CC Switch: "+err.Error())
 		} else {
-			s.mu.Lock()
-			c := s.Runtime[accountID]
-			c.CCSwitchSynced = true
-			s.Runtime[accountID] = c
-			s.mu.Unlock()
+			ccSynced = true
 			synced = append(synced, "CC Switch")
 		}
 	}
@@ -92,11 +89,7 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 		if _, err := integrations.SyncOpenCode(rt.PublicURL, rt.ModelAlias, ids.OpenCodeProviderKey, ids.EnvKey, fmt.Sprintf("Colab (%s)", acc.DisplayName), "", ""); err != nil {
 			errs = append(errs, "OpenCode: "+err.Error())
 		} else {
-			s.mu.Lock()
-			c := s.Runtime[accountID]
-			c.OpenCodeSynced = true
-			s.Runtime[accountID] = c
-			s.mu.Unlock()
+			ocSynced = true
 			synced = append(synced, "OpenCode")
 		}
 	}
@@ -104,13 +97,18 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 		if _, err := integrations.SyncCodexCLI(rt.PublicURL, rt.ModelAlias, ids.CodexTableKey, ids.EnvKey, fmt.Sprintf("Colab (%s)", acc.DisplayName), "", ""); err != nil {
 			errs = append(errs, "Codex: "+err.Error())
 		} else {
-			s.mu.Lock()
-			c := s.Runtime[accountID]
-			c.CodexSynced = true
-			s.Runtime[accountID] = c
-			s.mu.Unlock()
+			cxSynced = true
 			synced = append(synced, "Codex CLI")
 		}
+	}
+	if ccSynced || ocSynced || cxSynced {
+		s.mu.Lock()
+		c := s.Runtime[accountID]
+		c.CCSwitchSynced = c.CCSwitchSynced || ccSynced
+		c.OpenCodeSynced = c.OpenCodeSynced || ocSynced
+		c.CodexSynced = c.CodexSynced || cxSynced
+		s.Runtime[accountID] = c
+		s.mu.Unlock()
 	}
 	s.notifyUI()
 	if !silent {
@@ -148,6 +146,77 @@ func (s *Service) LaunchClaudeTerminal(accountID string) {
 	}()
 }
 
+func (s *Service) writeEphemeralADC(acc core.AccountProfile, prefix, loadErrMsg, writeErrMsg string, strictMode bool) (string, error) {
+	switch acc.AuthMode {
+	case core.AuthIsolatedVaultADC:
+		raw, err := s.Vault.LoadADCCredentials(acc.ID)
+		if err != nil || strings.TrimSpace(raw) == "" {
+			return "", errors.New(loadErrMsg)
+		}
+		p, err := s.Vault.WriteEphemeralFile(prefix, "json", []byte(raw))
+		if err != nil || p == "" {
+			return "", errors.New(writeErrMsg)
+		}
+		return p, nil
+	case core.AuthSystemDefaultOAuth2, "":
+		return "", nil
+	default:
+		if strictMode {
+			return "", errors.New("无法识别账号认证模式，已拒绝打开终端")
+		}
+		return "", nil
+	}
+}
+
+func (s *Service) comfyTunnelTimeoutsLocked() (time.Duration, time.Duration) {
+	waitTimeout := s.comfyTunnelWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = 22 * time.Second
+	}
+	retryPause := s.comfyRetryPause
+	if retryPause <= 0 {
+		retryPause = 4 * time.Second
+	}
+	return waitTimeout, retryPause
+}
+
+func (s *Service) comfyTunnelTimeouts() (time.Duration, time.Duration) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.comfyTunnelTimeoutsLocked()
+}
+
+func isSSH429Hint(errText string) bool {
+	return strings.Contains(strings.ToLower(errText), "already-active ssh session") || strings.Contains(errText, "429")
+}
+
+func (s *Service) tryBeginRuntimeOp(
+	accountID string,
+	check func(core.AccountRuntimeState) string,
+	set func(*core.AccountRuntimeState, bool),
+) (core.AccountRuntimeState, func(), bool) {
+	s.mu.Lock()
+	rt := s.Runtime[accountID]
+	if msg := check(rt); msg != "" {
+		s.mu.Unlock()
+		s.ShowToast(msg)
+		return core.AccountRuntimeState{}, nil, false
+	}
+	set(&rt, true)
+	s.Runtime[accountID] = rt
+	s.mu.Unlock()
+	s.notifyUI()
+	done := func() {
+		s.mutateAndNotify(func() {
+			if cur, exists := s.Runtime[accountID]; exists {
+				set(&cur, false)
+				s.Runtime[accountID] = cur
+			}
+		})
+	}
+	return rt, done, true
+}
+
 func (s *Service) OpenCloudTerminal(accountID string) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
@@ -171,22 +240,14 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 	}
 	adcPath := ""
 	if !reuseSock {
-		switch acc.AuthMode {
-		case core.AuthSystemDefaultOAuth2, "":
-		case core.AuthIsolatedVaultADC:
-			raw, err := s.Vault.LoadADCCredentials(acc.ID)
-			if err != nil || strings.TrimSpace(raw) == "" {
-				s.ShowToast("无法读取该隔离账号的凭据，已取消打开终端以防跨账号连接")
-				return
-			}
-			p, err := s.Vault.WriteEphemeralFile("term-adc", "json", []byte(raw))
-			if err != nil || p == "" {
-				s.ShowToast("无法创建临时凭据文件，已取消打开终端")
-				return
-			}
-			adcPath = p
-		default:
-			s.ShowToast("无法识别账号认证模式，已拒绝打开终端")
+		var err error
+		adcPath, err = s.writeEphemeralADC(acc, "term-adc",
+			"无法读取该隔离账号的凭据，已取消打开终端以防跨账号连接",
+			"无法创建临时凭据文件，已取消打开终端",
+			true,
+		)
+		if err != nil {
+			s.ShowToast(err.Error())
 			return
 		}
 	}
@@ -245,10 +306,6 @@ func pickAvailableLocalPort(preferred int, used map[int]bool) int {
 		return addr.Port
 	}
 	return preferred
-}
-
-func (s *Service) startSSHTunnelInternal(accountID string) (int, *tunnelStderrBuffer, error) {
-	return s.startSSHTunnelInternalWithPreferredPort(accountID, "", 0)
 }
 
 func (s *Service) startSSHTunnelInternalWithPreferredPort(accountID, expectedEndpoint string, preferredPort int) (int, *tunnelStderrBuffer, error) {
@@ -312,17 +369,13 @@ func (s *Service) startSSHTunnelInternalWithPreferredPort(accountID, expectedEnd
 		targetLocalPort = preferredPort
 	}
 	localPort := pickAvailableLocalPort(targetLocalPort, usedPorts)
-	adcPath := ""
-	if acc.AuthMode == core.AuthIsolatedVaultADC {
-		raw, err := s.Vault.LoadADCCredentials(acc.ID)
-		if err != nil || strings.TrimSpace(raw) == "" {
-			return 0, nil, fmt.Errorf("无法读取该账号的隔离凭据（请去「账号」页重新授权）")
-		}
-		p, err := s.Vault.WriteEphemeralFile("ssh-adc", "json", []byte(raw))
-		if err != nil || p == "" {
-			return 0, nil, fmt.Errorf("无法创建临时凭据文件，已取消建立通道")
-		}
-		adcPath = p
+	adcPath, adcErr := s.writeEphemeralADC(acc, "ssh-adc",
+		"无法读取该账号的隔离凭据（请去「账号」页重新授权）",
+		"无法创建临时凭据文件，已取消建立通道",
+		false,
+	)
+	if adcErr != nil {
+		return 0, nil, adcErr
 	}
 	proc, errBuf, err := starter(s.OSRunner, acc, localPort, remotePort, adcPath)
 	if err != nil {
@@ -331,80 +384,45 @@ func (s *Service) startSSHTunnelInternalWithPreferredPort(accountID, expectedEnd
 		}
 		return 0, errBuf, err
 	}
-	s.mu.Lock()
-	s.sshTunnels[accountID] = proc
-	if adcPath != "" {
-		s.sshADCPaths[accountID] = adcPath
-	}
-	if errBuf != nil {
-		s.sshStderrs[accountID] = errBuf
-	}
-	cur := s.Runtime[accountID]
-	cur.SSHTunnelActive = true
-	p := localPort
-	cur.ActiveSSHTunnelPort = &p
-	s.Runtime[accountID] = cur
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		s.sshTunnels[accountID] = proc
+		if adcPath != "" {
+			s.sshADCPaths[accountID] = adcPath
+		}
+		cur := s.Runtime[accountID]
+		cur.SSHTunnelActive = true
+		p := localPort
+		cur.ActiveSSHTunnelPort = &p
+		s.Runtime[accountID] = cur
+	})
 
 	if proc != nil {
 		go func() {
 			_ = proc.Wait()
-			s.stopSSHTunnelIfMatches(accountID, proc)
+			s.stopSSHTunnel(accountID, proc)
 		}()
 	}
 	return localPort, errBuf, nil
 }
 
-func (s *Service) stopSSHTunnelIfMatches(accountID string, proc *exec.Cmd) {
+func (s *Service) StopSSHTunnel(accountID string) {
+	s.stopSSHTunnel(accountID, nil)
+}
+
+func (s *Service) stopSSHTunnel(accountID string, onlyMatch *exec.Cmd) {
 	s.mu.Lock()
-	if s.sshTunnels[accountID] != proc {
+	proc := s.sshTunnels[accountID]
+	if onlyMatch != nil && proc != onlyMatch {
 		s.mu.Unlock()
 		return
 	}
 	var accSessionName string
-	for _, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			accSessionName = a.SessionName
-			break
-		}
+	if idx := s.findAccountIndexLocked(accountID); idx >= 0 {
+		accSessionName = s.Settings.Accounts[idx].SessionName
 	}
 	adc := s.sshADCPaths[accountID]
 	delete(s.sshTunnels, accountID)
 	delete(s.sshADCPaths, accountID)
-	delete(s.sshStderrs, accountID)
-	if cur, ok := s.Runtime[accountID]; ok {
-		cur.SSHTunnelActive = false
-		cur.ActiveSSHTunnelPort = nil
-		s.Runtime[accountID] = cur
-	}
-	s.mu.Unlock()
-	if proc != nil {
-		runner.KillProcessGroup(proc)
-	}
-	if accSessionName != "" {
-		removeSSHControlSocket(accountID, accSessionName)
-	}
-	if adc != "" {
-		vault.ShredAndRemove(adc)
-	}
-	s.notifyUI()
-}
-
-func (s *Service) StopSSHTunnel(accountID string) {
-	s.mu.Lock()
-	var accSessionName string
-	for _, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			accSessionName = a.SessionName
-			break
-		}
-	}
-	proc := s.sshTunnels[accountID]
-	adc := s.sshADCPaths[accountID]
-	delete(s.sshTunnels, accountID)
-	delete(s.sshADCPaths, accountID)
-	delete(s.sshStderrs, accountID)
 	if cur, ok := s.Runtime[accountID]; ok {
 		cur.SSHTunnelActive = false
 		cur.ActiveSSHTunnelPort = nil
@@ -437,17 +455,7 @@ func probeLocalComfyHTTP(port int) bool {
 	return false
 }
 
-// establishLocalSSHTunnel unifies SSH tunnel launch, readiness probing, cleanup, and retries across ComfyUI and general WebUIs.
-func (s *Service) establishLocalSSHTunnel(
-	accountID string,
-	maxAttempts int,
-	waitTimeout time.Duration,
-	retryPause time.Duration,
-	requireHTTP bool,
-) (int, string, error) {
-	return s.establishLocalSSHTunnelOpts(accountID, "", 0, maxAttempts, waitTimeout, retryPause, requireHTTP, false)
-}
-
+// establishLocalSSHTunnelOpts unifies SSH tunnel launch, readiness probing, cleanup, and retries across ComfyUI and general WebUIs.
 func (s *Service) establishLocalSSHTunnelOpts(
 	accountID string,
 	expectedEndpoint string,
@@ -517,7 +525,7 @@ func (s *Service) establishLocalSSHTunnelOpts(
 		}
 		if attempt < maxAttempts {
 			if !silent {
-				if strings.Contains(strings.ToLower(lastErrText), "already-active ssh session") || strings.Contains(lastErrText, "429") {
+				if isSSH429Hint(lastErrText) {
 					s.ShowToast("检测到旧 SSH 连接占坑，正在自动清理并在几秒后重连…")
 				} else {
 					s.ShowToast("本机加密通道暂未连通，正在清理旧连接并自动重试…")
@@ -550,16 +558,8 @@ func (s *Service) ReconnectSSHTunnelSilently(accountID, expectedEndpoint string,
 		s.mu.Unlock()
 		return true
 	}
-	waitTimeout := s.comfyTunnelWaitTimeout
-	retryPause := s.comfyRetryPause
+	waitTimeout, retryPause := s.comfyTunnelTimeoutsLocked()
 	s.mu.Unlock()
-
-	if waitTimeout <= 0 {
-		waitTimeout = 22 * time.Second
-	}
-	if retryPause <= 0 {
-		retryPause = 4 * time.Second
-	}
 
 	port, _, err := s.establishLocalSSHTunnelOpts(accountID, expectedEndpoint, preferredPort, 2, waitTimeout, retryPause, true, true)
 	if err != nil {
@@ -576,36 +576,21 @@ func (s *Service) OpenComfyUI(accountID string) {
 		return
 	}
 
-	s.mu.Lock()
-	rt := s.Runtime[accountID]
-	if rt.ComfyOpening {
-		s.mu.Unlock()
-		s.ShowToast("正在为你连接 ComfyUI，请稍等几秒…")
+	rt, finishOpen, started := s.tryBeginRuntimeOp(
+		accountID,
+		func(st core.AccountRuntimeState) string {
+			if st.ComfyOpening {
+				return "正在为你连接 ComfyUI，请稍等几秒…"
+			}
+			return ""
+		},
+		func(st *core.AccountRuntimeState, v bool) { st.ComfyOpening = v },
+	)
+	if !started {
 		return
 	}
-	rt.ComfyOpening = true
-	s.Runtime[accountID] = rt
-	waitTimeout := s.comfyTunnelWaitTimeout
-	retryPause := s.comfyRetryPause
-	s.mu.Unlock()
-	s.notifyUI()
-
-	if waitTimeout <= 0 {
-		waitTimeout = 22 * time.Second
-	}
-	if retryPause <= 0 {
-		retryPause = 4 * time.Second
-	}
-
-	defer func() {
-		s.mu.Lock()
-		if cur, exists := s.Runtime[accountID]; exists {
-			cur.ComfyOpening = false
-			s.Runtime[accountID] = cur
-		}
-		s.mu.Unlock()
-		s.notifyUI()
-	}()
+	defer finishOpen()
+	waitTimeout, retryPause := s.comfyTunnelTimeouts()
 
 	if !rt.Phase.IsRunning() {
 		s.DeployNow(accountID)
@@ -651,19 +636,15 @@ func (s *Service) OpenComfyUI(accountID string) {
 	if rt.SSHTunnelActive && rt.ActiveSSHTunnelPort != nil {
 		existingPort := *rt.ActiveSSHTunnelPort
 		if probeLocalComfyHTTP(existingPort) {
-			if s.URLOpener != nil {
-				s.URLOpener(fmt.Sprintf("http://127.0.0.1:%d", existingPort))
-			}
+			s.openURL(fmt.Sprintf("http://127.0.0.1:%d", existingPort))
 			return
 		}
 		s.StopSSHTunnel(accountID)
 	}
 
-	port, lastErrText, err := s.establishLocalSSHTunnel(accountID, 2, waitTimeout, retryPause, true)
+	port, lastErrText, err := s.establishLocalSSHTunnelOpts(accountID, "", 0, 2, waitTimeout, retryPause, true, false)
 	if err == nil {
-		if s.URLOpener != nil {
-			s.URLOpener(fmt.Sprintf("http://127.0.0.1:%d", port))
-		}
+		s.openURL(fmt.Sprintf("http://127.0.0.1:%d", port))
 		return
 	}
 	if errors.Is(err, errSSHTunnelStarting) {
@@ -678,7 +659,7 @@ func (s *Service) OpenComfyUI(accountID string) {
 	defer cancelSvcCtx()
 	colabURL := s.Engine.ResolveColabURL(svcCtx, acc, acc.SessionName)
 	reasonHint := "本机加密通道两次尝试均未连通。"
-	if strings.Contains(strings.ToLower(lastErrText), "already-active ssh session") || strings.Contains(lastErrText, "429") {
+	if isSSH429Hint(lastErrText) {
 		reasonHint = "Google 检测到云端还有一个没关干净的旧 SSH 连接（通常等十几秒会自动释放）。"
 	}
 	s.PresentActionPrompt(&core.UserActionPrompt{
@@ -702,9 +683,7 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if rt.DisplayUIURL != "" {
-		if s.URLOpener != nil {
-			s.URLOpener(rt.DisplayUIURL)
-		}
+		s.openURL(rt.DisplayUIURL)
 		return
 	}
 	if rt.ActiveSSHTunnelPort != nil && rt.SSHTunnelActive {
@@ -712,16 +691,12 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 		addr := fmt.Sprintf("127.0.0.1:%d", port)
 		if conn, err := net.DialTimeout("tcp", addr, 350*time.Millisecond); err == nil {
 			_ = conn.Close()
-			if s.URLOpener != nil {
-				s.URLOpener("http://" + addr)
-			}
+			s.openURL("http://" + addr)
 			return
 		}
 		s.StopSSHTunnel(accountID)
 	} else if rt.ActiveSSHTunnelPort != nil {
-		if s.URLOpener != nil {
-			s.URLOpener(fmt.Sprintf("http://127.0.0.1:%d", *rt.ActiveSSHTunnelPort))
-		}
+		s.openURL(fmt.Sprintf("http://127.0.0.1:%d", *rt.ActiveSSHTunnelPort))
 		return
 	}
 	if !rt.Phase.IsRunning() {
@@ -742,39 +717,28 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 		return
 	}
 
-	s.mu.Lock()
-	cur := s.Runtime[accountID]
-	if cur.ComfyOpening {
-		s.mu.Unlock()
-		s.ShowToast("正在为你建立本机加密通道，请稍等几秒…")
+	_, finishOpen, started := s.tryBeginRuntimeOp(
+		accountID,
+		func(st core.AccountRuntimeState) string {
+			if st.ComfyOpening {
+				return "正在为你建立本机加密通道，请稍等几秒…"
+			}
+			return ""
+		},
+		func(st *core.AccountRuntimeState, v bool) { st.ComfyOpening = v },
+	)
+	if !started {
 		return
 	}
-	cur.ComfyOpening = true
-	s.Runtime[accountID] = cur
-	waitTimeout := s.comfyTunnelWaitTimeout
-	s.mu.Unlock()
-	s.notifyUI()
-	if waitTimeout <= 0 {
-		waitTimeout = 22 * time.Second
-	}
+	waitTimeout, _ := s.comfyTunnelTimeouts()
 
 	s.ShowToast("正在自动建立本机加密通道并打开 WebUI…")
 	go func() {
-		defer func() {
-			s.mu.Lock()
-			if st, exists := s.Runtime[accountID]; exists {
-				st.ComfyOpening = false
-				s.Runtime[accountID] = st
-			}
-			s.mu.Unlock()
-			s.notifyUI()
-		}()
+		defer finishOpen()
 
-		port, errText, err := s.establishLocalSSHTunnel(accountID, 1, waitTimeout, 0, false)
+		port, errText, err := s.establishLocalSSHTunnelOpts(accountID, "", 0, 1, waitTimeout, 0, false, false)
 		if err == nil {
-			if s.URLOpener != nil {
-				s.URLOpener(fmt.Sprintf("http://127.0.0.1:%d", port))
-			}
+			s.openURL(fmt.Sprintf("http://127.0.0.1:%d", port))
 			return
 		}
 		if errors.Is(err, errSSHTunnelStarting) {
@@ -784,7 +748,7 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 		if errors.Is(err, context.Canceled) {
 			return
 		}
-		if strings.Contains(strings.ToLower(errText), "already-active ssh session") || strings.Contains(errText, "429") {
+		if isSSH429Hint(errText) {
 			s.ShowToast("检测到旧 SSH 连接占坑，已清理旧连接，请稍等十几秒后再点一次「打开 WebUI」")
 		} else if errText != "" {
 			s.ShowToast("WebUI 本机通道暂未连通：" + errText)
@@ -878,18 +842,14 @@ func publishUniqueTempFile(tmpPath, destDir, safeName string) (string, error) {
 }
 
 func (s *Service) resolveLocalDownloadDir() (string, error) {
-	if strings.TrimSpace(s.downloadBaseDir) != "" {
-		if err := os.MkdirAll(s.downloadBaseDir, 0o755); err != nil {
+	dir := s.downloadBaseDir
+	if strings.TrimSpace(dir) == "" {
+		downloads, err := localDownloadsDir()
+		if err != nil {
 			return "", err
 		}
-		return s.downloadBaseDir, nil
+		dir = filepath.Join(downloads, "ColabTools")
 	}
-	downloads, err := localDownloadsDir()
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(downloads, "ColabTools")
-
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -903,15 +863,8 @@ func (s *Service) ensureLocalComfyPort(accountID string, acc core.AccountProfile
 	if rt.IsFreeRuntimeRestricted(acc) {
 		return 0, errors.New("免费版不支持本机加密通道")
 	}
-	waitTimeout := s.comfyTunnelWaitTimeout
-	if waitTimeout <= 0 {
-		waitTimeout = 22 * time.Second
-	}
-	retryPause := s.comfyRetryPause
-	if retryPause <= 0 {
-		retryPause = 4 * time.Second
-	}
-	port, _, err := s.establishLocalSSHTunnel(accountID, 2, waitTimeout, retryPause, true)
+	waitTimeout, retryPause := s.comfyTunnelTimeouts()
+	port, _, err := s.establishLocalSSHTunnelOpts(accountID, "", 0, 2, waitTimeout, retryPause, true, false)
 	return port, err
 }
 
@@ -935,9 +888,7 @@ func (s *Service) PreviewLatestSessionVideo(accountID string) {
 		s.ShowToast("本机加密通道暂未连通，请先点「开 ComfyUI」再试")
 		return
 	}
-	if s.URLOpener != nil {
-		s.URLOpener(buildComfyViewURL(port, rt.SessionOutputs[0]))
-	}
+	s.openURL(buildComfyViewURL(port, rt.SessionOutputs[0]))
 }
 
 // DownloadLatestSessionVideo downloads the newest video produced in the current session to ~/Downloads/ColabTools/.
@@ -984,37 +935,99 @@ func (s *Service) DownloadAllTempVideos(accountID string) {
 	s.downloadSessionOutputs(accountID, targets, listErr != nil)
 }
 
+func publishOrRemoveTempFile(tmpPath, destDir, safeName string) (string, error) {
+	pub, err := publishUniqueTempFile(tmpPath, destDir, safeName)
+	if err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return pub, nil
+}
+
+func downloadOutputViaHTTP(client *http.Client, port int, item core.SessionVideoOutput, destDir, safeName string) (string, error) {
+	resp, err := client.Get(buildComfyViewURL(port, item))
+	if err != nil {
+		return "", errors.New("本机通道读取失败")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.Contains(ct, "text/html") {
+		return "", fmt.Errorf("云端返回异常状态 (%d)", resp.StatusCode)
+	}
+	tmpF, err := os.CreateTemp(destDir, ".colab-dl-*.part")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpF.Name()
+	written, cpErr := io.Copy(tmpF, resp.Body)
+	closeErr := tmpF.Close()
+	if cpErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", cpErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return "", closeErr
+	}
+	if written <= 0 {
+		_ = os.Remove(tmpPath)
+		return "", errors.New("云端返回空文件")
+	}
+	return publishOrRemoveTempFile(tmpPath, destDir, safeName)
+}
+
+func (s *Service) downloadOutputViaCLI(acc core.AccountProfile, rt core.AccountRuntimeState, item core.SessionVideoOutput, isExplicitRoot bool, destDir, safeName string) (string, error) {
+	outBase := rt.EffectiveOutputDir
+	if isExplicitRoot {
+		outBase = item.Type
+	} else if outBase == "" {
+		if acc.UseGoogleDrive && rt.DriveActuallyMounted && acc.DriveOutputDir != "" {
+			outBase = acc.DriveOutputDir
+		} else {
+			outBase = "/content/output"
+		}
+	}
+	remotePath := path.Join(outBase, item.Subfolder, item.Filename)
+	tmpF, err := os.CreateTemp(destDir, ".colab-cli-dl-*.part")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpF.Name()
+	_ = tmpF.Close()
+	if err := s.Engine.DownloadRemoteFile(context.Background(), acc, remotePath, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	st, err := os.Stat(tmpPath)
+	if err != nil || st.Size() <= 0 {
+		_ = os.Remove(tmpPath)
+		return "", errors.New("下载文件为空")
+	}
+	return publishOrRemoveTempFile(tmpPath, destDir, safeName)
+}
+
 func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionVideoOutput, incompleteInventory bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok || len(items) == 0 {
 		return
 	}
-	s.mu.Lock()
-	rt := s.Runtime[accountID]
-	if !rt.Phase.IsRunning() {
-		s.mu.Unlock()
-		s.ShowToast("云端机器已停机，无法从临时盘下载")
+	rt, finishDownload, started := s.tryBeginRuntimeOp(
+		accountID,
+		func(st core.AccountRuntimeState) string {
+			if !st.Phase.IsRunning() {
+				return "云端机器已停机，无法从临时盘下载"
+			}
+			if st.DownloadingOutput {
+				return "正在下载成片到本机，请稍候…"
+			}
+			return ""
+		},
+		func(st *core.AccountRuntimeState, v bool) { st.DownloadingOutput = v },
+	)
+	if !started {
 		return
 	}
-	if rt.DownloadingOutput {
-		s.mu.Unlock()
-		s.ShowToast("正在下载成片到本机，请稍候…")
-		return
-	}
-	rt.DownloadingOutput = true
-	s.Runtime[accountID] = rt
-	s.mu.Unlock()
-	s.notifyUI()
-
-	defer func() {
-		s.mu.Lock()
-		if cur, exists := s.Runtime[accountID]; exists {
-			cur.DownloadingOutput = false
-			s.Runtime[accountID] = cur
-		}
-		s.mu.Unlock()
-		s.notifyUI()
-	}()
+	defer finishDownload()
 
 	destDir, err := s.resolveLocalDownloadDir()
 	if err != nil {
@@ -1035,92 +1048,28 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 			lastErr = errors.New("无法识别成片文件名")
 			continue
 		}
-		downloaded := false
 		var publishedPath string
 
 		// 1. Prefer local encrypted SSH tunnel when item belongs to ComfyUI's active output directory
 		isExplicitRoot := strings.HasPrefix(item.Type, "/")
 		if !isExplicitRoot && tunnelErr == nil && port > 0 {
-			viewURL := buildComfyViewURL(port, item)
-			resp, err := httpClient.Get(viewURL)
-			if err == nil {
-				ct := strings.ToLower(resp.Header.Get("Content-Type"))
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 && !strings.Contains(ct, "text/html") {
-					tmpF, fErr := os.CreateTemp(destDir, ".colab-dl-*.part")
-					if fErr == nil {
-						tmpPath := tmpF.Name()
-						written, cpErr := io.Copy(tmpF, resp.Body)
-						closeErr := tmpF.Close()
-						if cpErr == nil && closeErr == nil && written > 0 {
-							if pub, pubErr := publishUniqueTempFile(tmpPath, destDir, safeName); pubErr == nil {
-								downloaded = true
-								publishedPath = pub
-							} else {
-								_ = os.Remove(tmpPath)
-								lastErr = pubErr
-							}
-						} else {
-							_ = os.Remove(tmpPath)
-							if cpErr != nil {
-								lastErr = cpErr
-							} else if closeErr != nil {
-								lastErr = closeErr
-							} else {
-								lastErr = errors.New("云端返回空文件")
-							}
-						}
-					} else {
-						lastErr = fErr
-					}
-				} else {
-					lastErr = fmt.Errorf("云端返回异常状态 (%d)", resp.StatusCode)
-				}
-				_ = resp.Body.Close()
+			if pub, err := downloadOutputViaHTTP(httpClient, port, item, destDir, safeName); err == nil {
+				publishedPath = pub
 			} else {
-				lastErr = errors.New("本机通道读取失败")
+				lastErr = err
 			}
 		}
 
 		// 2. Reliable fallback via official `colab download` into an exclusive 0600 temp file
-		if !downloaded {
-			outBase := rt.EffectiveOutputDir
-			if isExplicitRoot {
-				outBase = item.Type
-			} else if outBase == "" {
-				if acc.UseGoogleDrive && rt.DriveActuallyMounted && acc.DriveOutputDir != "" {
-					outBase = acc.DriveOutputDir
-				} else {
-					outBase = "/content/output"
-				}
-			}
-			remotePath := path.Join(outBase, item.Subfolder, item.Filename)
-			tmpF, tErr := os.CreateTemp(destDir, ".colab-cli-dl-*.part")
-			if tErr != nil {
-				lastErr = tErr
+		if publishedPath == "" {
+			if pub, err := s.downloadOutputViaCLI(acc, rt, item, isExplicitRoot, destDir, safeName); err == nil {
+				publishedPath = pub
 			} else {
-				tmpPath := tmpF.Name()
-				_ = tmpF.Close()
-				if dlErr := s.Engine.DownloadRemoteFile(context.Background(), acc, remotePath, tmpPath); dlErr == nil {
-					if st, stErr := os.Stat(tmpPath); stErr == nil && st.Size() > 0 {
-						if pub, pubErr := publishUniqueTempFile(tmpPath, destDir, safeName); pubErr == nil {
-							downloaded = true
-							publishedPath = pub
-						} else {
-							_ = os.Remove(tmpPath)
-							lastErr = pubErr
-						}
-					} else {
-						_ = os.Remove(tmpPath)
-						lastErr = errors.New("下载文件为空")
-					}
-				} else {
-					_ = os.Remove(tmpPath)
-					lastErr = dlErr
-				}
+				lastErr = err
 			}
 		}
 
-		if downloaded && publishedPath != "" {
+		if publishedPath != "" {
 			savedPaths = append(savedPaths, publishedPath)
 		} else {
 			failedNames = append(failedNames, safeName)
@@ -1154,9 +1103,6 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 }
 
 func (s *Service) OpenDriveOutputs(accountID ...string) {
-	if s.URLOpener == nil {
-		return
-	}
 	var acc core.AccountProfile
 	hasAcc := false
 	if len(accountID) > 0 && strings.TrimSpace(accountID[0]) != "" {
@@ -1193,7 +1139,7 @@ func (s *Service) OpenDriveOutputs(accountID ...string) {
 	if authEmail != "" {
 		target += "&authuser=" + url.QueryEscape(authEmail)
 	}
-	s.URLOpener(target)
+	s.openURL(target)
 }
 
 func (s *Service) OpenColabWebHome(accountID string) {
@@ -1205,12 +1151,7 @@ func (s *Service) OpenColabWebHome(accountID string) {
 	if email := strings.TrimSpace(acc.Email); email != "" {
 		target += "?authuser=" + url.QueryEscape(email)
 	}
-	s.mu.RLock()
-	opener := s.URLOpener
-	s.mu.RUnlock()
-	if opener != nil {
-		opener(target)
-	}
+	s.openURL(target)
 }
 
 func (s *Service) OpenColabInBrowser(accountID string) {
@@ -1219,21 +1160,13 @@ func (s *Service) OpenColabInBrowser(accountID string) {
 		return
 	}
 	go func() {
-		if u := s.Engine.ResolveColabURL(context.Background(), acc, acc.SessionName); u != "" {
-			s.mu.RLock()
-			opener := s.URLOpener
-			s.mu.RUnlock()
-			if opener != nil {
-				opener(u)
-				return
-			}
+		if u := s.Engine.ResolveColabURL(context.Background(), acc, acc.SessionName); u != "" && s.openURL(u) {
+			return
 		}
 		s.OpenColabWebHome(accountID)
 	}()
 }
 
 func (s *Service) OpenColabPayPage() {
-	if s.URLOpener != nil {
-		s.URLOpener("https://colab.research.google.com/signup")
-	}
+	s.openURL("https://colab.research.google.com/signup")
 }

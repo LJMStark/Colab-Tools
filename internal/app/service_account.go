@@ -17,19 +17,17 @@ import (
 // Navigation, Environment Doctor, Account Import & OAuth
 
 func (s *Service) SetSection(sec MainSection) {
-	s.mu.Lock()
-	s.SelectedSection = sec
-	s.ShowingOnboarding = false
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		s.SelectedSection = sec
+		s.ShowingOnboarding = false
+	})
 }
 
 func (s *Service) ReopenOnboarding() {
-	s.mu.Lock()
-	s.ShowingOnboarding = true
-	s.OnboardingStep = 1
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		s.ShowingOnboarding = true
+		s.OnboardingStep = 1
+	})
 	go s.RefreshEnvironmentCheck()
 }
 
@@ -38,18 +36,14 @@ func (s *Service) CompleteOnboarding() {
 	s.Settings.HasCompletedOnboarding = true
 	s.ShowingOnboarding = false
 	s.SelectedSection = SectionHome
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 	s.notifyUI()
 }
 
 func (s *Service) RefreshClientDetection() {
 	snap := integrations.DetectInstalledTools()
-	s.mu.Lock()
-	s.ClientDetection = snap
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() { s.ClientDetection = snap })
 }
 
 func (s *Service) RefreshEnvironmentCheck() {
@@ -153,31 +147,62 @@ func inferInitialTierNote(usage *colab.UsageSnapshot) core.SubscriptionTier {
 	if usage == nil {
 		return core.TierAIPro
 	}
-	if len(usage.EligibleAccelerators) > 0 {
-		hasHigh := slices.Contains(usage.EligibleAccelerators, core.AccG4) || slices.Contains(usage.EligibleAccelerators, core.AccH100)
-		hasPaid := hasHigh ||
-			slices.Contains(usage.EligibleAccelerators, core.AccA100High) ||
-			slices.Contains(usage.EligibleAccelerators, core.AccA100Std) ||
-			slices.Contains(usage.EligibleAccelerators, core.AccA100) ||
-			slices.Contains(usage.EligibleAccelerators, core.AccL4)
-		if hasHigh {
-			if usage.Balance > 700 {
-				return core.TierAIUltra
-			}
-			return core.TierColabProPlus
+	elig := usage.EligibleAccelerators
+	if slices.Contains(elig, core.AccG4) || slices.Contains(elig, core.AccH100) {
+		if usage.Balance > 700 {
+			return core.TierAIUltra
 		}
-		if hasPaid {
-			return core.TierAIPro
-		}
-		if usage.Balance <= 0.01 {
-			return core.TierFree
-		}
+		return core.TierColabProPlus
+	}
+	if slices.ContainsFunc(elig, func(a core.AcceleratorOption) bool {
+		return a == core.AccA100High || a == core.AccA100Std || a == core.AccA100 || a == core.AccL4
+	}) {
 		return core.TierAIPro
 	}
 	if usage.Balance <= 0.01 {
 		return core.TierFree
 	}
 	return core.TierAIPro
+}
+
+func applyInitialEligibility(acc *core.AccountProfile, usage *colab.UsageSnapshot) bool {
+	if usage == nil || !usage.EligibleKnown {
+		return false
+	}
+	acc.EligibleAccelerators = slices.Clone(usage.EligibleAccelerators)
+	switch {
+	case acc.HasHighTierGPU():
+		acc.PreferredAccelerator = core.AccAutoBest
+	case acc.IsFreeOnly():
+		acc.PreferredAccelerator = core.AccT4
+	default:
+		acc.PreferredAccelerator = core.AccAutoPro
+	}
+	acc.HighMem = acc.SupportsHighMem()
+	return true
+}
+
+func (s *Service) selectExistingAccountByEmailLocked(normEmail string, matchEmptyDefault bool) (string, bool) {
+	for _, existing := range s.Settings.Accounts {
+		if strings.ToLower(strings.TrimSpace(existing.Email)) == normEmail ||
+			(matchEmptyDefault && existing.AuthMode == core.AuthSystemDefaultOAuth2 && existing.Email == "") {
+			s.Settings.SelectedAccountID = existing.ID
+			return existing.ID, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) selectExistingAccountByEmail(normEmail string) bool {
+	s.mu.Lock()
+	id, ok := s.selectExistingAccountByEmailLocked(normEmail, false)
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	s.saveSettings()
+	s.RefreshAccount(id, true, true)
+	return true
 }
 
 func seedInitialRuntimeFromUsage(usage *colab.UsageSnapshot, sessions []core.ColabSessionItem, now time.Time) core.AccountRuntimeState {
@@ -218,18 +243,9 @@ func (s *Service) TryImportSystemDefaultAccount() bool {
 	}
 	normEmail := strings.ToLower(strings.TrimSpace(who.Email))
 
-	s.mu.Lock()
-	for _, existing := range s.Settings.Accounts {
-		if strings.ToLower(strings.TrimSpace(existing.Email)) == normEmail {
-			s.Settings.SelectedAccountID = existing.ID
-			snap := s.cloneSettingsLocked()
-			s.mu.Unlock()
-			s.saveSettingsSnapshot(snap)
-			s.RefreshAccount(existing.ID, true, true)
-			return true
-		}
+	if s.selectExistingAccountByEmail(normEmail) {
+		return true
 	}
-	s.mu.Unlock()
 
 	usage, sessions, sessErr := s.Engine.FetchUsageAndSessions(context.Background(), probe)
 	if sessErr != nil {
@@ -242,16 +258,7 @@ func (s *Service) TryImportSystemDefaultAccount() bool {
 	}
 	detected := core.NewDefaultAccountProfile(name, who.Email, tier, core.AuthSystemDefaultOAuth2)
 	detected.TierUserConfirmed = false
-	if usage != nil && usage.EligibleKnown {
-		detected.EligibleAccelerators = slices.Clone(usage.EligibleAccelerators)
-		if detected.HasHighTierGPU() {
-			detected.PreferredAccelerator = core.AccAutoBest
-		} else if detected.IsFreeOnly() {
-			detected.PreferredAccelerator = core.AccT4
-		} else {
-			detected.PreferredAccelerator = core.AccAutoPro
-		}
-		detected.HighMem = detected.SupportsHighMem()
+	if applyInitialEligibility(&detected, usage) {
 		detected.Sanitize()
 	}
 	for _, sess := range sessions {
@@ -262,23 +269,17 @@ func (s *Service) TryImportSystemDefaultAccount() bool {
 	}
 
 	s.mu.Lock()
-	for _, existing := range s.Settings.Accounts {
-		if strings.ToLower(strings.TrimSpace(existing.Email)) == normEmail ||
-			(existing.AuthMode == core.AuthSystemDefaultOAuth2 && existing.Email == "") {
-			s.Settings.SelectedAccountID = existing.ID
-			snap := s.cloneSettingsLocked()
-			s.mu.Unlock()
-			s.saveSettingsSnapshot(snap)
-			s.RefreshAccount(existing.ID, true, true)
-			return true
-		}
+	if existingID, ok := s.selectExistingAccountByEmailLocked(normEmail, true); ok {
+		s.mu.Unlock()
+		s.saveSettings()
+		s.RefreshAccount(existingID, true, true)
+		return true
 	}
 	s.Settings.Accounts = append(s.Settings.Accounts, detected)
 	s.Settings.SelectedAccountID = detected.ID
 	s.Runtime[detected.ID] = seedInitialRuntimeFromUsage(usage, sessions, time.Now())
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 
 	s.RefreshAccount(detected.ID, true, true)
 	s.ShowToast("已导入默认账号：" + detected.DisplayName)
@@ -295,9 +296,7 @@ func (s *Service) BeginOAuthFlow() (string, error) {
 	s.mu.Lock()
 	s.pendingOAuth = ticket
 	s.mu.Unlock()
-	if s.URLOpener != nil {
-		s.URLOpener(ticket.AuthURL)
-	}
+	s.openURL(ticket.AuthURL)
 	return ticket.AuthURL, nil
 }
 
@@ -334,17 +333,7 @@ func (s *Service) CompleteOAuthFlow(displayName string, tier core.SubscriptionTi
 	if usage, sessions, uErr := s.Engine.FetchUsageAndSessions(context.Background(), acc); uErr == nil && usage != nil {
 		initUsage = usage
 		initSessions = sessions
-		if usage.EligibleKnown {
-			acc.EligibleAccelerators = slices.Clone(usage.EligibleAccelerators)
-			if acc.HasHighTierGPU() {
-				acc.PreferredAccelerator = core.AccAutoBest
-			} else if acc.IsFreeOnly() {
-				acc.PreferredAccelerator = core.AccT4
-			} else {
-				acc.PreferredAccelerator = core.AccAutoPro
-			}
-			acc.HighMem = acc.SupportsHighMem()
-		}
+		applyInitialEligibility(&acc, usage)
 		if !userPickedTier {
 			acc.Tier = inferInitialTierNote(usage)
 		}
@@ -356,9 +345,8 @@ func (s *Service) CompleteOAuthFlow(displayName string, tier core.SubscriptionTi
 	s.Settings.Accounts = append(s.Settings.Accounts, acc)
 	s.Settings.SelectedAccountID = acc.ID
 	s.Runtime[acc.ID] = seedInitialRuntimeFromUsage(initUsage, initSessions, time.Now())
-	snap := s.cloneSettingsLocked()
 	s.mu.Unlock()
-	s.saveSettingsSnapshot(snap)
+	s.saveSettings()
 
 	go s.RefreshAccount(acc.ID, true, true)
 	s.ShowToast("账号已安全绑定：" + acc.DisplayName)
@@ -378,8 +366,7 @@ func (s *Service) RefreshAllAccounts(force, silent bool) {
 		return
 	}
 	s.lastManualFetch = time.Now()
-	accounts := make([]core.AccountProfile, len(s.Settings.Accounts))
-	copy(accounts, s.Settings.Accounts)
+	accounts := s.cloneAccountsLocked()
 	s.mu.Unlock()
 
 	for i, acc := range accounts {
@@ -403,28 +390,15 @@ func (s *Service) refreshAccount(accountID string, settleBusy bool) bool {
 		s.mu.Unlock()
 		return false
 	}
-	var acc core.AccountProfile
-	found := false
-	for _, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			acc = a
-			found = true
-			break
-		}
-	}
-	if !found {
+	idx := s.findAccountIndexLocked(accountID)
+	if idx < 0 {
 		s.mu.Unlock()
 		return false
 	}
+	acc := s.Settings.Accounts[idx]
 	s.refreshing[accountID] = true
-	firstFetch := false
-	rtInit := s.Runtime[accountID]
-	if rtInit.ContextLimit == 0 {
-		rtInit = core.NewAccountRuntimeState()
-	}
-	if rtInit.LastUsageFetchAt == nil {
-		firstFetch = true
-	}
+	rtInit := s.ensureRuntimeLocked(accountID)
+	firstFetch := rtInit.LastUsageFetchAt == nil
 	rtInit.UsageFetching = true
 	s.Runtime[accountID] = rtInit
 	s.mu.Unlock()
@@ -432,76 +406,39 @@ func (s *Service) refreshAccount(accountID string, settleBusy bool) bool {
 		s.notifyUI()
 	}
 	defer func() {
-		s.mu.Lock()
-		delete(s.refreshing, accountID)
-		if cur, ok := s.Runtime[accountID]; ok {
-			cur.UsageFetching = false
-			s.Runtime[accountID] = cur
-		}
-		s.mu.Unlock()
-		s.notifyUI()
+		s.mutateAndNotify(func() {
+			delete(s.refreshing, accountID)
+			if cur, ok := s.Runtime[accountID]; ok {
+				cur.UsageFetching = false
+				s.Runtime[accountID] = cur
+			}
+		})
 	}()
 
 	usage, sessions, err := s.Engine.FetchUsageAndSessions(context.Background(), acc)
 	now := time.Now()
+	inFlight := s.inFlightForAccount(accountID)
 
-	var inFlight *core.HistoryRecord
-	if s.History != nil {
-		if rec, ok := s.History.InFlightByAccount()[accountID]; ok {
-			cp := rec
-			inFlight = &cp
-		}
-	}
-
-	var updatedSnap *core.AppSettings
 	s.mu.Lock()
 	if err != nil {
-		rt := s.Runtime[accountID]
-		if rt.ContextLimit == 0 {
-			rt = core.NewAccountRuntimeState()
-		}
+		rt := s.ensureRuntimeLocked(accountID)
 		rt.UsageFetching = false
 		rt.LastError = err.Error()
 		s.Runtime[accountID] = rt
 		s.mu.Unlock()
 		return false
 	}
-	if usage != nil && usage.EligibleKnown {
-		for i := range s.Settings.Accounts {
-			if s.Settings.Accounts[i].ID == accountID {
-				if !slices.Equal(s.Settings.Accounts[i].EligibleAccelerators, usage.EligibleAccelerators) {
-					s.Settings.Accounts[i].EligibleAccelerators = slices.Clone(usage.EligibleAccelerators)
-					// Preserve user's explicit HighMem and legacy/confirmed Tier preferences;
-					// only refresh hardware eligibility and re-sanitize legal targets.
-					s.Settings.Accounts[i].Sanitize()
-					acc = s.Settings.Accounts[i]
-					snap := s.cloneSettingsLocked()
-					updatedSnap = &snap
-				}
-				break
-			}
-		}
+	updatedAcc, needSave := s.syncEligibleAcceleratorsLocked(accountID, usage)
+	if needSave {
+		acc = updatedAcc
 	}
 	primaryEndpoint, isRunning, closedRec, nextInFlight := s.applyServerSnapshotLocked(accountID, acc, usage, sessions, inFlight, now, settleBusy, "")
 	s.mu.Unlock()
-	if updatedSnap != nil {
-		s.saveSettingsSnapshot(*updatedSnap)
+	if needSave {
+		s.saveSettings()
 	}
 
-	if closedRec != nil {
-		s.recordHistory(*closedRec)
-		if closedRec.ShutdownReason == core.ShutdownExternalOrLost || closedRec.ShutdownReason == core.ShutdownCapReached {
-			hwLbl := strings.TrimSpace(closedRec.Hardware)
-			if hwLbl == "" {
-				hwLbl = "云端机器"
-			}
-			s.SendNotification("云端机器已被 Google 回收停机", fmt.Sprintf("%s 的 %s 已停止运行（非本软件关机），可在「记录」查看详情", acc.DisplayName, hwLbl), true)
-		}
-	}
-	if nextInFlight != nil {
-		s.upsertInFlight(*nextInFlight)
-	}
-	s.notifyUI()
+	s.commitSnapshotHistory(acc, closedRec, nextInFlight, true)
 
 	if isRunning {
 		s.fetchAndApplyTelemetry(acc, primaryEndpoint)

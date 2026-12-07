@@ -14,45 +14,33 @@ import (
 	"time"
 )
 
-func configureProcessGroup(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-}
-
 // DetachControllingTTY places cmd in a new POSIX session with no controlling TTY
 // so interactive CLIs (e.g. `colab drivemount`) that probe /dev/tty fall back to stdin.
 func DetachControllingTTY(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
 
-// KillProcessGroup terminates the POSIX process group headed by cmd.Process.Pid.
+// KillProcessGroup terminates the POSIX process group headed by cmd.Process.Pid
+// via SIGTERM followed by SIGKILL until ESRCH confirms no members remain alive.
 func KillProcessGroup(cmd *exec.Cmd) {
-	killProcessGroup(cmd)
-}
-
-// killProcessGroup sends SIGTERM to the entire POSIX process group, waits briefly,
-// then escalates to SIGKILL and confirms no members remain alive (ESRCH).
-func killProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return
 	}
 	pgid := cmd.Process.Pid
-	_ = syscall.Kill(-pgid, syscall.SIGTERM)
-
-	termDeadline := time.Now().Add(1200 * time.Millisecond)
-	for time.Now().Before(termDeadline) {
-		if err := syscall.Kill(-pgid, 0); err == syscall.ESRCH {
-			return
+	for _, step := range []struct {
+		sig  syscall.Signal
+		wait time.Duration
+	}{
+		{syscall.SIGTERM, 1200 * time.Millisecond},
+		{syscall.SIGKILL, 1500 * time.Millisecond},
+	} {
+		_ = syscall.Kill(-pgid, step.sig)
+		for deadline := time.Now().Add(step.wait); time.Now().Before(deadline); {
+			if syscall.Kill(-pgid, 0) == syscall.ESRCH {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
 		}
-		time.Sleep(40 * time.Millisecond)
-	}
-
-	_ = syscall.Kill(-pgid, syscall.SIGKILL)
-	killDeadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(killDeadline) {
-		if err := syscall.Kill(-pgid, 0); err == syscall.ESRCH {
-			return
-		}
-		time.Sleep(40 * time.Millisecond)
 	}
 }
 
@@ -63,8 +51,8 @@ func CLIPath(_ context.Context, path string) (string, error) { return path, nil 
 func CommandContext(ctx context.Context, name string, args []string, extra map[string]string) (*exec.Cmd, func()) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Env = BaseEnvironment(extra)
-	configureProcessGroup(cmd)
-	cmd.Cancel = func() error { killProcessGroup(cmd); return nil }
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { KillProcessGroup(cmd); return nil }
 	return cmd, func() {}
 }
 

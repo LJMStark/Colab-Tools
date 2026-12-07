@@ -144,19 +144,17 @@ if [ ! -x "$BIN_DIR/llama-server" ] || [ ! -x "$BIN_DIR/cloudflared" ]; then
   else
     echo "[boot] Downloading llama.cpp ${LLAMA_TAG} CUDA 12.8 & cloudflared ${CLOUDFLARED_VER}..."
     mkdir -p "$WORK_TMP/extract"
-    curl -fSL --retry 3 -o "$WORK_TMP/llama.tar.gz" \
-      "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-    curl -fSL --retry 3 -o "$WORK_TMP/cudart.tar.gz" \
-      "https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    LLAMA_BASE="https://github.com/ggml-org/llama.cpp/releases/download/${LLAMA_TAG}"
+    curl -fSL --retry 3 -o "$WORK_TMP/llama.tar.gz" "${LLAMA_BASE}/llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    curl -fSL --retry 3 -o "$WORK_TMP/cudart.tar.gz" "${LLAMA_BASE}/cudart-llama-${LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz"
     tar -xzf "$WORK_TMP/llama.tar.gz" -C "$WORK_TMP/extract"
     tar -xzf "$WORK_TMP/cudart.tar.gz" -C "$WORK_TMP/extract"
     cp -a "$WORK_TMP/extract/llama-${LLAMA_TAG}/"* "$BIN_DIR/"
     cp -a "$WORK_TMP/extract/cudart-"*/* "$BIN_DIR/"
     curl -fSL --retry 3 -o "$WORK_TMP/cloudflared" \
-      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VER}/cloudflared-linux-amd64"
-    mv "$WORK_TMP/cloudflared" "$BIN_DIR/cloudflared"
-    chmod +x "$BIN_DIR/llama-server" "$BIN_DIR/cloudflared"
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VER}/cloudflared-linux-amd64" && mv "$WORK_TMP/cloudflared" "$BIN_DIR/cloudflared"
     if [ "$DRIVE_AVAILABLE" = "1" ]; then
+      chmod +x "$BIN_DIR/llama-server" "$BIN_DIR/cloudflared"
       tar -czf "$WORK_TMP/bundle.tar.gz" -C "$BIN_DIR" .
       tar -tzf "$WORK_TMP/bundle.tar.gz" >/dev/null
       mv "$WORK_TMP/bundle.tar.gz" "${BUNDLE}.tmp" && mv "${BUNDLE}.tmp" "$BUNDLE"
@@ -208,15 +206,7 @@ elif vram >= 20000:
     prefs = ("q6_k", "q5_k_m", "q4_k_xl", "q4_k_m", "q4_k_s", "iq4_xs")
 else:
     prefs = ("q4_k_m", "iq4_xs", "q4_k_s", "q3_k_m")
-chosen = ""
-for p in prefs:
-    for f in files:
-        if p in f.lower():
-            chosen = f
-            break
-    if chosen:
-        break
-print(chosen or files[0])
+print(next((f for p in prefs for f in files if p in f.lower()), files[0]))
 PY
 )"
 fi
@@ -250,22 +240,17 @@ if [ ! -f "$LOCAL_MODEL" ]; then
 fi
 
 # Generate or reuse bearer API key (persisted on Drive when mounted, mirrored to /tmp with 0600 for fast local fetch)
+ensure_key_file() {
+  [ -s "$1" ] && return 0
+  generate_api_key > "${1}.tmp" && mv "${1}.tmp" "$1" && chmod 600 "$1"
+}
 umask 077
 if [ "$DRIVE_AVAILABLE" = "1" ]; then
   KEY_FILE="$DRIVE_ROOT/api_key.txt"
-  if [ ! -s "$KEY_FILE" ]; then
-    generate_api_key > "${KEY_FILE}.tmp"
-    mv "${KEY_FILE}.tmp" "$KEY_FILE"
-    chmod 600 "$KEY_FILE"
-  fi
-  cp "$KEY_FILE" "${LOCAL_KEY_FILE}.tmp" && mv "${LOCAL_KEY_FILE}.tmp" "$LOCAL_KEY_FILE"
-  chmod 600 "$LOCAL_KEY_FILE"
+  ensure_key_file "$KEY_FILE"
+  cp "$KEY_FILE" "${LOCAL_KEY_FILE}.tmp" && mv "${LOCAL_KEY_FILE}.tmp" "$LOCAL_KEY_FILE" && chmod 600 "$LOCAL_KEY_FILE"
 else
-  if [ ! -s "$LOCAL_KEY_FILE" ]; then
-    generate_api_key > "${LOCAL_KEY_FILE}.tmp"
-    mv "${LOCAL_KEY_FILE}.tmp" "$LOCAL_KEY_FILE"
-    chmod 600 "$LOCAL_KEY_FILE"
-  fi
+  ensure_key_file "$LOCAL_KEY_FILE"
 fi
 API_KEY="$(tr -d '[:space:]' < "$LOCAL_KEY_FILE")"
 if [ "${#API_KEY}" -lt 24 ]; then
@@ -321,11 +306,15 @@ for SPEC in $CTX_CANDIDATES; do
   LAUNCHED_LLAMA_PID=""
 done
 
-if [ "$READY" -ne 1 ]; then
-  echo "[ERROR] llama-server failed to start" >&2
-  tail -n 25 /tmp/llama-server.log >&2
-  write_status "部署中断" "失败" "llama-server" "0.0" "false" "模型启动失败，请查看日志" ""
+fail_start() {
+  echo "[ERROR] $1" >&2
+  [ -n "${4:-}" ] && tail -n 25 "$4" >&2
+  write_status "部署中断" "失败" "$2" "0.0" "false" "$3" ""
   exit 1
+}
+
+if [ "$READY" -ne 1 ]; then
+  fail_start "llama-server failed to start" "llama-server" "模型启动失败，请查看日志" /tmp/llama-server.log
 fi
 
 # Persist sanitized metadata for telemetry using json.dumps (never includes API_KEY)
@@ -355,9 +344,7 @@ for _ in $(seq 1 25); do
 done
 
 if [ -z "$PUBLIC_URL" ]; then
-  echo "[ERROR] cloudflared failed to issue a public HTTPS URL" >&2
-  write_status "部署中断" "失败" "代理隧道" "0.0" "false" "未能生成公网 HTTPS 代理地址" ""
-  exit 1
+  fail_start "cloudflared failed to issue a public HTTPS URL" "代理隧道" "未能生成公网 HTTPS 代理地址"
 fi
 
 CLEANUP_ON_FAIL=0

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,14 +20,21 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func wslCommand(ctx context.Context, argv ...string) *exec.Cmd {
+func wslExeCmd(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(ctx, filepath.Join(system, "wsl.exe"), args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd, nil
+}
+
+func wslCommand(ctx context.Context, argv ...string) *exec.Cmd {
+	cmd, err := wslExeCmd(ctx, append([]string{"--distribution", WSLDistro, "--cd", "~", "--exec"}, argv...)...)
 	if err != nil {
 		return &exec.Cmd{Err: err}
 	}
-	args := append([]string{"--distribution", WSLDistro, "--cd", "~", "--exec"}, argv...)
-	cmd := exec.CommandContext(ctx, filepath.Join(system, "wsl.exe"), args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd
 }
 
@@ -122,9 +130,14 @@ rm -f -- "$dir/pid"; rmdir -- "$dir" 2>/dev/null || :
 func wslEnvironment(extra map[string]string, tokenPath string) ([]string, error) {
 	values := make(map[string]string)
 	names := make(map[string]string)
-	managed := map[string]string{"COLAB_TOOLS_RUN_TOKEN": "COLAB_TOOLS_RUN_TOKEN/p", "COLAB_TOOLS_EXPLICIT_PROXY": "COLAB_TOOLS_EXPLICIT_PROXY", "GOOGLE_APPLICATION_CREDENTIALS": "GOOGLE_APPLICATION_CREDENTIALS/p"}
-	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} {
-		managed[key] = key
+	managed := map[string]string{
+		"COLAB_TOOLS_RUN_TOKEN":          "COLAB_TOOLS_RUN_TOKEN/p",
+		"COLAB_TOOLS_EXPLICIT_PROXY":     "COLAB_TOOLS_EXPLICIT_PROXY",
+		"GOOGLE_APPLICATION_CREDENTIALS": "GOOGLE_APPLICATION_CREDENTIALS/p",
+		"HTTP_PROXY":                     "HTTP_PROXY",
+		"HTTPS_PROXY":                    "HTTPS_PROXY",
+		"ALL_PROXY":                      "ALL_PROXY",
+		"NO_PROXY":                       "NO_PROXY",
 	}
 	var inherited string
 	for _, item := range os.Environ() {
@@ -183,12 +196,7 @@ func wslEnvironment(extra map[string]string, tokenPath string) ([]string, error)
 			}
 		}
 	}
-	var keys []string
-	for key := range managed {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(managed)) {
 		if _, ok := values[key]; ok {
 			entries = append(entries, managed[key])
 		}
@@ -248,14 +256,12 @@ func InspectWSLDistro(ctx context.Context) (WSLDistroStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return WSLDistroStatus{}, err
 	}
-	system, err := windows.GetSystemDirectory()
+	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd, err := wslExeCmd(listCtx, "--list", "--verbose")
 	if err != nil {
 		return WSLDistroStatus{}, err
 	}
-	listCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(listCtx, filepath.Join(system, "wsl.exe"), "--list", "--verbose")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if listCtx.Err() != nil {
 		return WSLDistroStatus{}, fmt.Errorf("查询 WSL 运行版本失败：%w", listCtx.Err())
@@ -288,9 +294,7 @@ func DetachControllingTTY(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }
 
-func KillProcessGroup(cmd *exec.Cmd) { killProcessGroup(cmd) }
-
-func killProcessGroup(cmd *exec.Cmd) {
+func KillProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}

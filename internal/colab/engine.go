@@ -143,6 +143,90 @@ func (e *Engine) cachedColabPath(ctx context.Context, r runner.Runner) (string, 
 	return found, nil
 }
 
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if strings.Contains(s, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseIntPtr(s string) *int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+func sanitizedCLIError(r runner.Result, fallback string) error {
+	for _, s := range []string{r.Stderr, r.Stdout} {
+		if txt := SanitizeCLIErrorOutput(s); txt != "" {
+			return errors.New(txt)
+		}
+	}
+	return errors.New(fallback)
+}
+
+func rawCLIError(r runner.Result, fallback string) error {
+	for _, s := range []string{r.Stderr, r.Stdout} {
+		if txt := strings.TrimSpace(runner.StripCR(s)); txt != "" {
+			return errors.New(txt)
+		}
+	}
+	return errors.New(fallback)
+}
+
+func isSafeRemoteVideoOutput(it core.SessionVideoOutput) (fn, sub string, ok bool) {
+	fn = strings.TrimSpace(it.Filename)
+	if fn == "" || containsAny(fn, "/", `\`, "..") || strings.HasPrefix(fn, ".") {
+		return "", "", false
+	}
+	sub = strings.TrimSpace(it.Subfolder)
+	if sub != "" {
+		if strings.HasPrefix(sub, "/") || strings.Contains(sub, `\`) {
+			return "", "", false
+		}
+		for _, seg := range strings.Split(sub, "/") {
+			if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+				return "", "", false
+			}
+		}
+	}
+	return fn, sub, true
+}
+
+func resolveSessionName(profile core.AccountProfile, override string) (string, bool) {
+	target := override
+	if target == "" {
+		target = profile.SessionName
+	}
+	return target, core.IsValidSessionName(target)
+}
+
+func (e *Engine) withOptionalADC(profile core.AccountProfile, fn func(adcPath string)) error {
+	if profile.AuthMode != core.AuthIsolatedVaultADC {
+		fn("")
+		return nil
+	}
+	return e.Vault.WithEphemeralADCFile(profile.ID, func(adcPath string) error {
+		fn(adcPath)
+		return nil
+	})
+}
+
+const driveMountedCheckPy = "import os\nprint('DRIVE_MOUNTED=1' if os.path.isdir('/content/drive/MyDrive') else 'DRIVE_MOUNTED=0')\n"
+
+func (e *Engine) isRemoteDriveMounted(ctx context.Context, profile core.AccountProfile) bool {
+	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, driveMountedCheckPy, 20*time.Second)
+	return r.ExitCode == 0 && strings.Contains(r.Stdout, "DRIVE_MOUNTED=1")
+}
+
 func NewEngine(r runner.Runner, v *vault.Vault) *Engine {
 	if r == nil {
 		r = runner.NewOSRunner()
@@ -236,15 +320,10 @@ func (e *Engine) RunColabWithEnv(ctx context.Context, profile core.AccountProfil
 		return merged
 	}
 
-	if profile.AuthMode != core.AuthIsolatedVaultADC {
-		return execWithEnv(mergeEnv(""))
-	}
 	var res runner.Result
-	err = e.Vault.WithEphemeralADCFile(profile.ID, func(adcPath string) error {
+	if err := e.withOptionalADC(profile, func(adcPath string) {
 		res = execWithEnv(mergeEnv(adcPath))
-		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return runner.Result{ExitCode: -1, Stderr: err.Error()}
 	}
 	return res
@@ -262,18 +341,13 @@ func BuildProvisionEnv(proxyURL string) map[string]string {
 	if p == "" {
 		return env
 	}
-	env["HTTP_PROXY"] = p
-	env["HTTPS_PROXY"] = p
-	env["http_proxy"] = p
-	env["https_proxy"] = p
-	env["ALL_PROXY"] = p
-	env["all_proxy"] = p
-
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		env[k] = p
+	}
 	// Strictly bypass only loopback so host NO_PROXY wildcards (e.g. `.google.com` or `*`)
 	// cannot silently override the user's explicit provision proxy.
 	const loopbackOnly = "localhost,127.0.0.1,::1"
-	env["NO_PROXY"] = loopbackOnly
-	env["no_proxy"] = loopbackOnly
+	env["NO_PROXY"], env["no_proxy"] = loopbackOnly, loopbackOnly
 	return env
 }
 
@@ -282,14 +356,18 @@ func BuildProvisionEnv(proxyURL string) map[string]string {
 func ParseWhoami(stdout string) (*WhoamiInfo, bool) {
 	var provider, email, expires string
 	for _, raw := range strings.Split(runner.StripCR(stdout), "\n") {
-		line := strings.TrimSpace(raw)
-		switch {
-		case strings.HasPrefix(line, "Auth provider:"):
-			provider = strings.TrimSpace(strings.TrimPrefix(line, "Auth provider:"))
-		case strings.HasPrefix(line, "Email:"):
-			email = strings.TrimSpace(strings.TrimPrefix(line, "Email:"))
-		case strings.HasPrefix(line, "Expires in:"):
-			expires = strings.TrimSpace(strings.TrimPrefix(line, "Expires in:"))
+		k, v, ok := strings.Cut(strings.TrimSpace(raw), ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "Auth provider":
+			provider = v
+		case "Email":
+			email = v
+		case "Expires in":
+			expires = v
 		}
 	}
 	if email == "" || !strings.Contains(email, "@") {
@@ -302,22 +380,22 @@ func ParseUsage(stdout string) (*UsageSnapshot, bool) {
 	var bal, rate *float64
 	var active *int
 	for _, raw := range strings.Split(runner.StripCR(stdout), "\n") {
-		line := strings.TrimSpace(raw)
-		switch {
-		case strings.HasPrefix(line, "Current balance:"):
-			num := strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(line, "Current balance:"), "compute units", ""))
-			if v, err := strconv.ParseFloat(num, 64); err == nil {
-				bal = &v
+		k, v, ok := strings.Cut(strings.TrimSpace(raw), ":")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "Current balance":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(strings.ReplaceAll(v, "compute units", "")), 64); err == nil {
+				bal = &f
 			}
-		case strings.HasPrefix(line, "Usage rate:"):
-			num := strings.TrimSpace(strings.ReplaceAll(strings.TrimPrefix(line, "Usage rate:"), "/hr", ""))
-			if v, err := strconv.ParseFloat(num, 64); err == nil {
-				rate = &v
+		case "Usage rate":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(strings.ReplaceAll(v, "/hr", "")), 64); err == nil {
+				rate = &f
 			}
-		case strings.HasPrefix(line, "Active assignments:"):
-			num := strings.TrimSpace(strings.TrimPrefix(line, "Active assignments:"))
-			if v, err := strconv.Atoi(num); err == nil {
-				active = &v
+		case "Active assignments":
+			if n := parseIntPtr(v); n != nil {
+				active = n
 			}
 		}
 	}
@@ -328,27 +406,20 @@ func ParseUsage(stdout string) (*UsageSnapshot, bool) {
 }
 
 func isExplicitEmptySessionsLine(lower string) bool {
-	if strings.Contains(lower, "no active sessions") || strings.Contains(lower, "no sessions") {
-		return true
-	}
-	return lower == "0 active sessions" ||
-		strings.HasPrefix(lower, "0 active ") ||
-		strings.Contains(lower, ": 0 active") ||
-		strings.Contains(lower, "(0 active")
+	return lower == "0 active sessions" || strings.HasPrefix(lower, "0 active ") ||
+		containsAny(lower, "no active sessions", "no sessions", ": 0 active", "(0 active")
 }
 
 func isSessionHeaderOrDecorLine(lower string) bool {
-	if lower == "" {
+	if lower == "" || strings.Trim(lower, "-=_ ") == "" {
 		return true
 	}
-	if strings.HasPrefix(lower, "active sessions:") ||
-		strings.HasPrefix(lower, "sessions:") ||
-		strings.HasPrefix(lower, "hint:") ||
-		strings.HasPrefix(lower, "tip:") ||
-		(strings.HasPrefix(lower, "[colab] pruned ") && !strings.Contains(lower, "|")) {
-		return true
+	for _, p := range []string{"active sessions:", "sessions:", "hint:", "tip:"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
 	}
-	return strings.Trim(lower, "-=_ ") == ""
+	return strings.HasPrefix(lower, "[colab] pruned ") && !strings.Contains(lower, "|")
 }
 
 // ParseSessionsStrict parses `colab sessions` output and returns ErrSessionParseFailed if any
@@ -357,6 +428,12 @@ func ParseSessionsStrict(stdout string) ([]core.ColabSessionItem, error) {
 	var items []core.ColabSessionItem
 	unrecognized := 0
 	firstUnrecognized := ""
+	markBad := func(line string) {
+		unrecognized++
+		if firstUnrecognized == "" {
+			firstUnrecognized = line
+		}
+	}
 
 	for _, raw := range strings.Split(runner.StripCR(stdout), "\n") {
 		line := strings.TrimSpace(raw)
@@ -368,66 +445,47 @@ func ParseSessionsStrict(stdout string) ([]core.ColabSessionItem, error) {
 			continue
 		}
 		if !strings.HasPrefix(line, "[") || !strings.Contains(line, "| Hardware:") {
-			unrecognized++
-			if firstUnrecognized == "" {
-				firstUnrecognized = line
-			}
+			markBad(line)
 			continue
 		}
 		closeIdx := strings.Index(line, "]")
 		if closeIdx <= 1 {
-			unrecognized++
-			if firstUnrecognized == "" {
-				firstUnrecognized = line
-			}
+			markBad(line)
 			continue
 		}
 		name := line[1:closeIdx]
-		rest := strings.TrimSpace(line[closeIdx+1:])
-		parts := strings.Split(rest, "|")
+		parts := strings.Split(strings.TrimSpace(line[closeIdx+1:]), "|")
 		if len(parts) < 2 {
-			unrecognized++
-			if firstUnrecognized == "" {
-				firstUnrecognized = line
-			}
+			markBad(line)
 			continue
 		}
 		endpoint := strings.TrimSpace(parts[0])
 		if endpoint == "" {
-			unrecognized++
-			if firstUnrecognized == "" {
-				firstUnrecognized = line
-			}
+			markBad(line)
 			continue
 		}
-		hw := ""
-		shape := "Standard"
-		variant := "DEFAULT"
+		hw, shape, variant := "", "Standard", "DEFAULT"
 		for _, p := range parts[1:] {
-			p = strings.TrimSpace(p)
-			switch {
-			case strings.HasPrefix(p, "Hardware:"):
-				hw = strings.TrimSpace(strings.TrimPrefix(p, "Hardware:"))
-			case strings.HasPrefix(p, "Shape:"):
-				shape = strings.TrimSpace(strings.TrimPrefix(p, "Shape:"))
-			case strings.HasPrefix(p, "Variant:"):
-				variant = strings.TrimSpace(strings.TrimPrefix(p, "Variant:"))
+			k, v, ok := strings.Cut(strings.TrimSpace(p), ":")
+			if !ok {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			switch k {
+			case "Hardware":
+				hw = v
+			case "Shape":
+				shape = v
+			case "Variant":
+				variant = v
 			}
 		}
 		if hw == "" {
-			unrecognized++
-			if firstUnrecognized == "" {
-				firstUnrecognized = line
-			}
+			markBad(line)
 			continue
 		}
 		items = append(items, core.ColabSessionItem{
-			Name:     name,
-			Endpoint: endpoint,
-			Hardware: hw,
-			Shape:    shape,
-			Variant:  variant,
-			IsOrphan: name == "?",
+			Name: name, Endpoint: endpoint, Hardware: hw, Shape: shape, Variant: variant, IsOrphan: name == "?",
 		})
 	}
 	if unrecognized > 0 {
@@ -509,21 +567,12 @@ func SanitizeCLIErrorOutput(raw string) string {
 		if trimmed == "" {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		if strings.Contains(lower, "authorization") ||
-			strings.Contains(lower, "bearer ") ||
-			strings.Contains(lower, "request headers:") ||
-			strings.Contains(lower, "response headers:") ||
-			strings.Contains(lower, "x-goog-") ||
-			strings.Contains(lower, "cookie") ||
-			strings.Contains(lower, "colab-runtime-proxy-token") ||
-			strings.Contains(trimmed, " - DEBUG - ") ||
-			strings.Contains(trimmed, " - INFO - ") ||
+		if containsAny(strings.ToLower(trimmed), "authorization", "bearer ", "request headers:", "response headers:", "x-goog-", "cookie", "colab-runtime-proxy-token") ||
+			containsAny(trimmed, " - DEBUG - ", " - INFO - ") ||
 			strings.HasPrefix(trimmed, ")]}'") {
 			continue
 		}
-		trimmed = sensitiveQueryRegex.ReplaceAllString(trimmed, "")
-		if trimmed != "" {
+		if trimmed = sensitiveQueryRegex.ReplaceAllString(trimmed, ""); trimmed != "" {
 			clean = append(clean, trimmed)
 		}
 	}
@@ -532,40 +581,23 @@ func SanitizeCLIErrorOutput(raw string) string {
 
 func hasExplicitEmptySessionsOutput(stdout string) bool {
 	for _, raw := range strings.Split(runner.StripCR(stdout), "\n") {
-		lower := strings.ToLower(strings.TrimSpace(raw))
-		if lower != "" && isExplicitEmptySessionsLine(lower) {
+		if lower := strings.ToLower(strings.TrimSpace(raw)); lower != "" && isExplicitEmptySessionsLine(lower) {
 			return true
 		}
 	}
 	return false
 }
 
+var sessionAuthOrFatalKeywords = []string{
+	"to authorize colab-cli", "could not read the oauth token", "no valid default credentials",
+	"could not automatically determine credentials", "default credentials were not found",
+	"failed to refresh", "refresherror", "token has been expired", "authentication failed",
+	"unable to authenticate", "invalid_grant", "reauthenticate", "unauthorized",
+	"401 ", "403 ", "forbidden", "traceback (most recent call last)",
+}
+
 func hasSessionAuthOrFatalHint(stdout, stderr string) bool {
-	combined := strings.ToLower(stderr + "\n" + stdout)
-	for _, kw := range []string{
-		"to authorize colab-cli",
-		"could not read the oauth token",
-		"no valid default credentials",
-		"could not automatically determine credentials",
-		"default credentials were not found",
-		"failed to refresh",
-		"refresherror",
-		"token has been expired",
-		"authentication failed",
-		"unable to authenticate",
-		"invalid_grant",
-		"reauthenticate",
-		"unauthorized",
-		"401 ",
-		"403 ",
-		"forbidden",
-		"traceback (most recent call last)",
-	} {
-		if strings.Contains(combined, kw) {
-			return true
-		}
-	}
-	return false
+	return containsAny(strings.ToLower(stderr+"\n"+stdout), sessionAuthOrFatalKeywords...)
 }
 
 // FetchSessions strictly queries `colab sessions` independently from `colab usage`.
@@ -579,24 +611,10 @@ func (e *Engine) FetchSessions(ctx context.Context, profile core.AccountProfile)
 		return nil, errors.New("查询云端运行中机器超时")
 	}
 	if s.ExitCode != 0 {
-		errTxt := SanitizeCLIErrorOutput(s.Stderr)
-		if errTxt == "" {
-			errTxt = SanitizeCLIErrorOutput(s.Stdout)
-		}
-		if errTxt == "" {
-			errTxt = "colab sessions 查询失败"
-		}
-		return nil, errors.New(errTxt)
+		return nil, sanitizedCLIError(s, "colab sessions 查询失败")
 	}
 	if hasSessionAuthOrFatalHint(s.Stdout, s.Stderr) {
-		errTxt := SanitizeCLIErrorOutput(s.Stderr)
-		if errTxt == "" {
-			errTxt = SanitizeCLIErrorOutput(s.Stdout)
-		}
-		if errTxt == "" {
-			errTxt = "账号授权异常，无法确认云端会话列表"
-		}
-		return nil, errors.New(errTxt)
+		return nil, sanitizedCLIError(s, "账号授权异常，无法确认云端会话列表")
 	}
 	sessions, parseErr := ParseSessionsStrict(s.Stdout)
 	if parseErr != nil {
@@ -616,14 +634,7 @@ func (e *Engine) FetchUsageAndSessions(ctx context.Context, profile core.Account
 		usage, ok = ParseUsage(u.Stdout)
 	}
 	if u.ExitCode != 0 || !ok {
-		errTxt := SanitizeCLIErrorOutput(u.Stderr)
-		if errTxt == "" {
-			errTxt = SanitizeCLIErrorOutput(u.Stdout)
-		}
-		if errTxt == "" {
-			errTxt = "查询账号点数失败"
-		}
-		return nil, nil, errors.New(errTxt)
+		return nil, nil, sanitizedCLIError(u, "查询账号点数失败")
 	}
 	if elig, known := ParseUsageEligibleAcceleratorsWithKnown(u.Stderr); known {
 		usage.EligibleAccelerators = elig
@@ -637,23 +648,20 @@ func (e *Engine) FetchUsageAndSessions(ctx context.Context, profile core.Account
 }
 
 func (e *Engine) FetchRemoteTelemetry(ctx context.Context, profile core.AccountProfile) *RemoteTelemetry {
-	port := profile.RemoteServicePort
 	py := fmt.Sprintf(`import os, subprocess, json, pathlib, time, urllib.request, re
+port = %d
 def sh(cmd):
-    r = subprocess.run(["bash", "-c", cmd], text=True, capture_output=True)
-    return r.stdout.strip()
+    return subprocess.run(["bash", "-c", cmd], text=True, capture_output=True).stdout.strip()
 def read_cpu():
     def sample():
-        parts = pathlib.Path("/proc/stat").read_text().splitlines()[0].split()[1:]
-        vals = [int(x) for x in parts[:8]]
+        vals = [int(x) for x in pathlib.Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
         return vals[3] + vals[4], sum(vals)
     try:
         i1, t1 = sample()
         time.sleep(0.35)
         i2, t2 = sample()
         dt = t2 - t1
-        if dt <= 0: return ""
-        return str(max(0, min(100, int(round(100.0 * (dt - (i2 - i1)) / dt)))))
+        return "" if dt <= 0 else str(max(0, min(100, int(round(100.0 * (dt - (i2 - i1)) / dt)))))
     except Exception:
         return ""
 def http_get(url, timeout=2.0, max_bytes=32768):
@@ -669,16 +677,11 @@ print("CUDA_PROCS=" + sh("nvidia-smi --query-compute-apps=pid --format=csv,nohea
 print("CPU=" + read_cpu())
 def read_mem():
     try:
-        info = {}
-        for ln in pathlib.Path("/proc/meminfo").read_text().splitlines():
-            p = ln.split()
-            if len(p) >= 2:
-                info[p[0].rstrip(":")] = int(p[1])
+        info = {p[0].rstrip(":"): int(p[1]) for ln in pathlib.Path("/proc/meminfo").read_text().splitlines() if len(p := ln.split()) >= 2}
         tot = info.get("MemTotal", 0)
-        avail = info.get("MemAvailable", info.get("MemFree", 0))
         if tot > 0:
-            used = max(0, tot - avail)
-            return f"{used // 1024},{tot // 1024}"
+            avail = info.get("MemAvailable", info.get("MemFree", 0))
+            return f"{max(0, tot - avail) // 1024},{tot // 1024}"
     except Exception:
         pass
     return ""
@@ -694,20 +697,17 @@ if status_p.exists():
     raw_s = status_p.read_text(errors="ignore").strip().replace("\n", " ")
     if raw_s:
         print("STATUS_JSON=" + raw_s)
-health_ok = False
+health_ok = bool(http_get(f"http://127.0.0.1:{port}/health"))
 comfy_port = 0
-if http_get("http://127.0.0.1:%d/health"):
-    health_ok = True
-for cp in ([%d] if %d == 8188 else [%d, 8188]):
+for cp in ([port] if port == 8188 else [port, 8188]):
     cq = http_get(f"http://127.0.0.1:{cp}/queue")
     if cq and "queue_running" in cq:
         print("COMFY_QUEUE=" + cq.replace("\n", " "))
         print(f"WEB_PORT={cp}")
-        comfy_port = cp
-        health_ok = True
+        comfy_port, health_ok = cp, True
         break
 if not health_ok:
-    for wp in ([%d] + [p for p in (7860, 8188) if p != %d]):
+    for wp in ([port] + [p for p in (7860, 8188) if p != port]):
         if http_get(f"http://127.0.0.1:{wp}/", timeout=1.2):
             print(f"WEB_PORT={wp}")
             health_ok = True
@@ -721,8 +721,7 @@ if pid_p.exists():
         cmd_p = pathlib.Path(f"/proc/{dpid}/cmdline")
         stat_p = pathlib.Path(f"/proc/{dpid}/stat")
         if cmd_p.exists() and "colab-tools-deploy.sh" in cmd_p.read_bytes().decode("utf-8", errors="ignore"):
-            st_txt = stat_p.read_text(errors="ignore") if stat_p.exists() else ""
-            if ") Z " not in st_txt:
+            if ") Z " not in (stat_p.read_text(errors="ignore") if stat_p.exists() else ""):
                 deploy_alive = True
     except Exception:
         pass
@@ -730,63 +729,32 @@ print("DEPLOY_ALIVE=" + ("1" if deploy_alive else "0"))
 drive_mounted = pathlib.Path("/content/drive/MyDrive").is_dir()
 print("DRIVE_MOUNTED=" + ("1" if drive_mounted else "0"))
 video_exts = (".mp4", ".webm", ".mov", ".mkv", ".gif")
-def scan_temp_videos(roots, max_files=2000):
-    cnt = 0
+def iter_videos(roots, max_files=0, max_depth=0, on_err=None, state=None):
     seen = 0
-    had_err = False
-    truncated = False
     for r in roots:
         rp = pathlib.Path(r)
         if not rp.is_dir():
             continue
-        def _on_err(_e):
-            nonlocal had_err
-            had_err = True
-        for cur_root, dirs, files in os.walk(rp, topdown=True, onerror=_on_err, followlinks=False):
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
+        base_parts = len(rp.parts)
+        for cur_root, dirs, files in os.walk(rp, topdown=True, onerror=on_err, followlinks=False):
+            if max_depth and len(pathlib.Path(cur_root).parts) - base_parts >= max_depth:
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if not d.startswith(".")]
             for fn in files:
                 seen += 1
-                if seen > max_files:
-                    truncated = True
-                    break
-                if fn.startswith("."):
-                    continue
-                if fn.lower().endswith(video_exts):
-                    cnt += 1
-            if truncated:
-                break
-        if truncated:
-            break
-    if cnt > 0:
-        return str(cnt)
-    if had_err or truncated:
-        return "unknown"
-    return "0"
-def count_videos_display(root_p, max_entries=400, max_depth=2):
-    if not root_p.is_dir():
-        return 0
-    cnt = 0
-    seen = 0
-    base_parts = len(root_p.parts)
-    for cur_root, dirs, files in os.walk(root_p, topdown=True, followlinks=False):
-        depth = len(pathlib.Path(cur_root).parts) - base_parts
-        if depth >= max_depth:
-            dirs[:] = []
-        else:
-            dirs[:] = [d for d in dirs if not d.startswith(".")]
-        for fn in files:
-            seen += 1
-            if seen > max_entries:
-                return cnt
-            if fn.startswith("."):
-                continue
-            if fn.lower().endswith(video_exts):
-                cnt += 1
-    return cnt
-temp_out_val = scan_temp_videos(["/content/output", "/content/ComfyUI/output"])
-print(f"TEMP_OUT_VIDEOS={temp_out_val}")
-out_count = 0
-eff_out_dir = ""
+                if max_files and seen > max_files:
+                    if state is not None:
+                        state["truncated"] = True
+                    return
+                if not fn.startswith(".") and fn.lower().endswith(video_exts):
+                    yield rp, pathlib.Path(cur_root), fn
+def count_videos_display(root_p):
+    return sum(1 for _ in iter_videos([root_p], max_files=400, max_depth=2))
+t_st = {"err": False, "truncated": False}
+temp_cnt = sum(1 for _ in iter_videos(["/content/output", "/content/ComfyUI/output"], max_files=2000, on_err=lambda _e: t_st.__setitem__("err", True), state=t_st))
+print(f"TEMP_OUT_VIDEOS={temp_cnt if temp_cnt > 0 else ('unknown' if t_st['err'] or t_st['truncated'] else '0')}")
+out_count, eff_out_dir = 0, ""
 active_out_p = pathlib.Path("/tmp/colab-tools-output-dir.txt")
 if active_out_p.is_file():
     try:
@@ -799,17 +767,14 @@ if active_out_p.is_file():
 if not eff_out_dir:
     cand_dirs = [%q, "/content/drive/MyDrive/ColabTools/outputs", "/content/output"] if drive_mounted else ["/content/output"]
     for odir in cand_dirs:
-        if not odir:
+        if not odir or not pathlib.Path(odir).is_dir():
             continue
-        op = pathlib.Path(odir)
-        if op.is_dir():
-            if not eff_out_dir:
-                eff_out_dir = odir
-            c_num = count_videos_display(op)
-            if c_num > 0:
-                out_count = c_num
-                eff_out_dir = odir
-                break
+        if not eff_out_dir:
+            eff_out_dir = odir
+        c_num = count_videos_display(pathlib.Path(odir))
+        if c_num > 0:
+            out_count, eff_out_dir = c_num, odir
+            break
 print("EFFECTIVE_OUT_DIR=" + eff_out_dir)
 print(f"OUT_VIDEOS={out_count}")
 def is_file_saved_in_drive(fn, sub):
@@ -821,9 +786,7 @@ def is_file_saved_in_drive(fn, sub):
         return fp.is_file() and fp.stat().st_size > 0
     except Exception:
         return False
-session_outputs = []
-session_total_new = 0
-seen_out_keys = set()
+session_outputs, session_total_new, seen_out_keys = [], 0, set()
 if comfy_port:
     hist_raw = http_get(f"http://127.0.0.1:{comfy_port}/history?max_items=50", timeout=2.5, max_bytes=524288)
     if hist_raw:
@@ -831,13 +794,11 @@ if comfy_port:
             hist_data = json.loads(hist_raw)
             if isinstance(hist_data, dict):
                 collected = []
-                for _pid, entry in hist_data.items():
-                    if not isinstance(entry, dict):
-                        continue
-                    outs = entry.get("outputs") or {}
+                for entry in hist_data.values():
+                    outs = entry.get("outputs") if isinstance(entry, dict) else None
                     if not isinstance(outs, dict):
                         continue
-                    for _nid, node_out in outs.items():
+                    for node_out in outs.values():
                         if not isinstance(node_out, dict):
                             continue
                         for key in ("videos", "gifs", "images"):
@@ -850,9 +811,7 @@ if comfy_port:
                                 fn = str(it.get("filename") or "").strip()
                                 ftype = str(it.get("type") or "output").strip()
                                 sub = str(it.get("subfolder") or "").strip()
-                                if not fn or ftype != "output":
-                                    continue
-                                if fn.lower().endswith(video_exts):
+                                if fn and ftype == "output" and fn.lower().endswith(video_exts):
                                     collected.append((fn, sub, ftype))
                 for fn, sub, ftype in reversed(collected):
                     k = (sub, fn)
@@ -861,53 +820,28 @@ if comfy_port:
                     seen_out_keys.add(k)
                     session_total_new += 1
                     if len(session_outputs) < 50:
-                        session_outputs.append({
-                            "filename": fn,
-                            "subfolder": sub,
-                            "type": ftype,
-                            "savedToDrive": is_file_saved_in_drive(fn, sub),
-                        })
+                        session_outputs.append({"filename": fn, "subfolder": sub, "type": ftype, "savedToDrive": is_file_saved_in_drive(fn, sub)})
         except Exception:
             pass
-if session_total_new == 0 and eff_out_dir:
-    ts_p = pathlib.Path("/tmp/colab-tools-session-start.ts")
-    if ts_p.exists():
-        try:
-            start_ts = float(ts_p.read_text().strip())
-            op = pathlib.Path(eff_out_dir)
-            if op.is_dir():
-                cands = []
-                for cur_root, dirs, files in os.walk(op, topdown=True, followlinks=False):
-                    depth = len(pathlib.Path(cur_root).parts) - len(op.parts)
-                    if depth >= 3:
-                        dirs[:] = []
-                    else:
-                        dirs[:] = [d for d in dirs if not d.startswith(".")]
-                    for fn in files:
-                        if fn.startswith(".") or not fn.lower().endswith(video_exts):
-                            continue
-                        fp = pathlib.Path(cur_root) / fn
-                        try:
-                            st = fp.stat()
-                        except Exception:
-                            continue
-                        if st.st_mtime >= start_ts and st.st_size > 0:
-                            rel_sub = str(pathlib.Path(cur_root).relative_to(op))
-                            if rel_sub == ".":
-                                rel_sub = ""
-                            cands.append((st.st_mtime, fn, rel_sub))
-                cands.sort(key=lambda x: x[0], reverse=True)
-                session_total_new = len(cands)
-                for _mt, fn, rel_sub in cands[:50]:
-                    session_outputs.append({
-                        "filename": fn,
-                        "subfolder": rel_sub,
-                        "type": "output",
-                        "savedToDrive": is_file_saved_in_drive(fn, rel_sub),
-                    })
-        except Exception:
-            pass
-if comfy_port or pathlib.Path("/tmp/colab-tools-session-start.ts").exists():
+ts_p = pathlib.Path("/tmp/colab-tools-session-start.ts")
+if session_total_new == 0 and eff_out_dir and ts_p.exists():
+    try:
+        start_ts = float(ts_p.read_text().strip())
+        cands = []
+        for op, cur_p, fn in iter_videos([eff_out_dir], max_depth=3):
+            try:
+                st = (cur_p / fn).stat()
+            except Exception:
+                continue
+            if st.st_mtime >= start_ts and st.st_size > 0:
+                cands.append((st.st_mtime, fn, "" if cur_p == op else str(cur_p.relative_to(op))))
+        cands.sort(key=lambda x: x[0], reverse=True)
+        session_total_new = len(cands)
+        for _mt, fn, rel_sub in cands[:50]:
+            session_outputs.append({"filename": fn, "subfolder": rel_sub, "type": "output", "savedToDrive": is_file_saved_in_drive(fn, rel_sub)})
+    except Exception:
+        pass
+if comfy_port or ts_p.exists():
     print(f"SESSION_NEW_VIDEOS={session_total_new}")
     print("SESSION_OUTPUTS_JSON=" + json.dumps(session_outputs, ensure_ascii=False))
 meta_p = pathlib.Path("/tmp/llama-server.meta")
@@ -915,17 +849,9 @@ if meta_p.exists():
     print("META=" + meta_p.read_text(errors="ignore").strip())
 else:
     cmd = sh("ps -eo args | grep '[l]lama-server' | head -1 || true")
-    m = re.search(r'-m\s+(\S+)', cmd)
-    c = re.search(r'-c\s+(\d+)', cmd)
-    kv = re.search(r'-ctk\s+(\S+)', cmd)
-    al = re.search(r'--alias\s+(\S+)', cmd)
-    print("META=" + json.dumps({
-        "model": pathlib.Path(m.group(1)).name if m else "",
-        "ctx": int(c.group(1)) if c else 262144,
-        "kv": kv.group(1) if kv else "q4_0",
-        "alias": al.group(1) if al else ""
-    }))
-`, port, port, port, port, port, port, profile.DriveOutputDir)
+    m, c, kv, al = re.search(r'-m\s+(\S+)', cmd), re.search(r'-c\s+(\d+)', cmd), re.search(r'-ctk\s+(\S+)', cmd), re.search(r'--alias\s+(\S+)', cmd)
+    print("META=" + json.dumps({"model": pathlib.Path(m.group(1)).name if m else "", "ctx": int(c.group(1)) if c else 262144, "kv": kv.group(1) if kv else "q4_0", "alias": al.group(1) if al else ""}))
+`, profile.RemoteServicePort, profile.DriveOutputDir)
 
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 30*time.Second)
 	if r.ExitCode != 0 {
@@ -933,105 +859,87 @@ else:
 	}
 	t := &RemoteTelemetry{ContextLimit: 262144, KVQuant: "q4_0"}
 	for _, raw := range strings.Split(runner.StripCR(r.Stdout), "\n") {
-		switch {
-		case strings.HasPrefix(raw, "NV="):
-			parts := strings.Split(strings.TrimPrefix(raw, "NV="), ",")
+		key, val, ok := strings.Cut(raw, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "NV":
+			parts := strings.Split(val, ",")
 			if len(parts) >= 4 {
 				t.GPUName = strings.TrimSpace(parts[0])
 				t.VRAMUsedMB, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
 				t.VRAMTotalMB, _ = strconv.Atoi(strings.TrimSpace(parts[2]))
-				if g, err := strconv.Atoi(strings.TrimSpace(parts[3])); err == nil {
-					t.GPUUtil = &g
+				if g := parseIntPtr(parts[3]); g != nil {
+					t.GPUUtil = g
 				}
 			}
-		case strings.HasPrefix(raw, "CUDA_PROCS="):
-			t.CUDAProcessCount, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "CUDA_PROCS=")))
-		case strings.HasPrefix(raw, "CPU="):
-			s := strings.TrimSpace(strings.TrimPrefix(raw, "CPU="))
-			if s != "" {
-				if c, err := strconv.Atoi(s); err == nil {
-					t.CPUUtil = &c
-				}
+		case "CUDA_PROCS":
+			t.CUDAProcessCount, _ = strconv.Atoi(strings.TrimSpace(val))
+		case "CPU":
+			if c := parseIntPtr(val); c != nil {
+				t.CPUUtil = c
 			}
-		case strings.HasPrefix(raw, "MEM="):
-			parts := strings.Split(strings.TrimPrefix(raw, "MEM="), ",")
-			if len(parts) >= 2 {
+		case "MEM":
+			if parts := strings.Split(val, ","); len(parts) >= 2 {
 				t.RAMUsedMB, _ = strconv.Atoi(strings.TrimSpace(parts[0]))
 				t.RAMTotalMB, _ = strconv.Atoi(strings.TrimSpace(parts[1]))
 			}
-		case strings.HasPrefix(raw, "URL="):
-			u := strings.TrimSpace(strings.TrimPrefix(raw, "URL="))
-			if core.IsValidEndpointURL(u) {
+		case "URL":
+			if u := strings.TrimSpace(val); core.IsValidEndpointURL(u) {
 				t.PublicURL = u
 			}
-		case strings.HasPrefix(raw, "HEALTH="):
-			t.Healthy = strings.Contains(raw, "ok")
-		case strings.HasPrefix(raw, "DEPLOY_ALIVE="):
-			t.DeployAlive = strings.TrimSpace(strings.TrimPrefix(raw, "DEPLOY_ALIVE=")) == "1"
-		case strings.HasPrefix(raw, "DRIVE_MOUNTED="):
-			val := strings.TrimSpace(strings.TrimPrefix(raw, "DRIVE_MOUNTED=")) == "1"
-			t.DriveMounted = &val
-		case strings.HasPrefix(raw, "EFFECTIVE_OUT_DIR="):
-			t.EffectiveOutputDir = strings.TrimSpace(strings.TrimPrefix(raw, "EFFECTIVE_OUT_DIR="))
-		case strings.HasPrefix(raw, "TEMP_OUT_VIDEOS="):
-			valStr := strings.TrimSpace(strings.TrimPrefix(raw, "TEMP_OUT_VIDEOS="))
-			if valStr == "unknown" {
+		case "HEALTH":
+			t.Healthy = strings.Contains(val, "ok")
+		case "DEPLOY_ALIVE":
+			t.DeployAlive = strings.TrimSpace(val) == "1"
+		case "DRIVE_MOUNTED":
+			mounted := strings.TrimSpace(val) == "1"
+			t.DriveMounted = &mounted
+		case "EFFECTIVE_OUT_DIR":
+			t.EffectiveOutputDir = strings.TrimSpace(val)
+		case "TEMP_OUT_VIDEOS":
+			if strings.TrimSpace(val) == "unknown" {
 				neg := -1
 				t.TempOutputVideos = &neg
-			} else if v, err := strconv.Atoi(valStr); err == nil {
-				t.TempOutputVideos = &v
+			} else if v := parseIntPtr(val); v != nil {
+				t.TempOutputVideos = v
 			}
-		case strings.HasPrefix(raw, "OUT_VIDEOS="):
-			t.RenderedVideoCount, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "OUT_VIDEOS=")))
-		case strings.HasPrefix(raw, "SESSION_NEW_VIDEOS="):
-			if v, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "SESSION_NEW_VIDEOS="))); err == nil && v >= 0 {
-				t.SessionNewVideos = &v
+		case "OUT_VIDEOS":
+			t.RenderedVideoCount, _ = strconv.Atoi(strings.TrimSpace(val))
+		case "SESSION_NEW_VIDEOS":
+			if v := parseIntPtr(val); v != nil && *v >= 0 {
+				t.SessionNewVideos = v
 			}
-		case strings.HasPrefix(raw, "SESSION_OUTPUTS_JSON="):
+		case "SESSION_OUTPUTS_JSON":
 			var items []core.SessionVideoOutput
-			if json.Unmarshal([]byte(strings.TrimPrefix(raw, "SESSION_OUTPUTS_JSON=")), &items) == nil {
+			if json.Unmarshal([]byte(val), &items) == nil {
 				valid := make([]core.SessionVideoOutput, 0, len(items))
 				for _, it := range items {
-					fn := strings.TrimSpace(it.Filename)
-					if fn == "" || strings.Contains(fn, "/") || strings.Contains(fn, `\`) || strings.Contains(fn, "..") || strings.HasPrefix(fn, ".") {
+					fn, sub, safe := isSafeRemoteVideoOutput(it)
+					if !safe {
 						continue
-					}
-					sub := strings.TrimSpace(it.Subfolder)
-					if sub != "" {
-						badSub := strings.HasPrefix(sub, "/") || strings.Contains(sub, `\`)
-						if !badSub {
-							for _, seg := range strings.Split(sub, "/") {
-								if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
-									badSub = true
-									break
-								}
-							}
-						}
-						if badSub {
-							continue
-						}
 					}
 					if it.Type == "" {
 						it.Type = "output"
 					}
-					it.Filename = fn
-					it.Subfolder = sub
+					it.Filename, it.Subfolder = fn, sub
 					valid = append(valid, it)
 				}
 				t.SessionOutputs = valid
 			}
-		case strings.HasPrefix(raw, "UPTIME="):
-			t.UptimeSeconds, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "UPTIME=")))
-		case strings.HasPrefix(raw, "WEB_PORT="):
-			if wp, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "WEB_PORT="))); err == nil {
-				t.DetectedWebPort = &wp
+		case "UPTIME":
+			t.UptimeSeconds, _ = strconv.Atoi(strings.TrimSpace(val))
+		case "WEB_PORT":
+			if wp := parseIntPtr(val); wp != nil {
+				t.DetectedWebPort = wp
 			}
-		case strings.HasPrefix(raw, "STATUS_AGE="):
-			if age, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(raw, "STATUS_AGE="))); err == nil {
-				t.StatusAgeSeconds = &age
+		case "STATUS_AGE":
+			if age := parseIntPtr(val); age != nil {
+				t.StatusAgeSeconds = age
 			}
-		case strings.HasPrefix(raw, "STATUS_JSON="):
-			if payload, ok := core.ParseWorkloadStatusJSON(strings.TrimPrefix(raw, "STATUS_JSON=")); ok {
+		case "STATUS_JSON":
+			if payload, ok := core.ParseWorkloadStatusJSON(val); ok {
 				t.StatusPayload = payload
 				if payload.UIURL != "" && core.IsValidEndpointURL(payload.UIURL) {
 					t.DisplayUIURL = payload.UIURL
@@ -1041,19 +949,19 @@ else:
 					t.DetectedWebPort = &p
 				}
 			}
-		case strings.HasPrefix(raw, "COMFY_QUEUE="):
-			if cq, ok := core.ParseComfyQueueJSON(strings.TrimPrefix(raw, "COMFY_QUEUE=")); ok {
+		case "COMFY_QUEUE":
+			if cq, ok := core.ParseComfyQueueJSON(val); ok {
 				t.ComfyQueue = cq
 				t.Healthy = true
 			}
-		case strings.HasPrefix(raw, "META="):
+		case "META":
 			var obj struct {
 				Model string `json:"model"`
 				Ctx   int    `json:"ctx"`
 				KV    string `json:"kv"`
 				Alias string `json:"alias"`
 			}
-			if json.Unmarshal([]byte(strings.TrimPrefix(raw, "META=")), &obj) == nil {
+			if json.Unmarshal([]byte(val), &obj) == nil {
 				t.ModelFile = obj.Model
 				if obj.Ctx > 0 {
 					t.ContextLimit = obj.Ctx
@@ -1070,20 +978,24 @@ else:
 	return t
 }
 
+var downloadErrorRules = []struct {
+	keywords []string
+	msg      string
+}{
+	{[]string{"401", "403", "unauthorized", "forbidden"}, "云端下载授权已过期或无权限，请刷新或重连后再试"},
+	{[]string{"404", "not found", "no such file"}, "云端未找到对应成片文件（可能已移动或清空）"},
+	{[]string{"timeout", "timed out"}, "下载超时，请稍后重试"},
+	{[]string{"500", "502", "503", "504"}, "云端文件服务暂时异常，请稍后重试"},
+}
+
 func classifySafeDownloadError(stdout, stderr string) string {
 	combined := strings.ToLower(stderr + "\n" + stdout)
-	switch {
-	case strings.Contains(combined, "401") || strings.Contains(combined, "403") || strings.Contains(combined, "unauthorized") || strings.Contains(combined, "forbidden"):
-		return "云端下载授权已过期或无权限，请刷新或重连后再试"
-	case strings.Contains(combined, "404") || strings.Contains(combined, "not found") || strings.Contains(combined, "no such file"):
-		return "云端未找到对应成片文件（可能已移动或清空）"
-	case strings.Contains(combined, "timeout") || strings.Contains(combined, "timed out"):
-		return "下载超时，请稍后重试"
-	case strings.Contains(combined, "500") || strings.Contains(combined, "502") || strings.Contains(combined, "503") || strings.Contains(combined, "504"):
-		return "云端文件服务暂时异常，请稍后重试"
-	default:
-		return "从云端下载文件失败，请确认机器仍在运行后重试"
+	for _, r := range downloadErrorRules {
+		if containsAny(combined, r.keywords...) {
+			return r.msg
+		}
 	}
+	return "从云端下载文件失败，请确认机器仍在运行后重试"
 }
 
 // DownloadRemoteFile downloads a file from the running Colab session using official `colab download`.
@@ -1175,26 +1087,9 @@ print("TEMP_LIST_JSON=" + json.dumps({"files": out, "complete": complete}, ensur
 		}
 		valid := make([]core.SessionVideoOutput, 0, len(listing.Files))
 		for _, it := range listing.Files {
-			fn := strings.TrimSpace(it.Filename)
-			if fn == "" || strings.Contains(fn, "/") || strings.Contains(fn, `\`) || strings.Contains(fn, "..") || strings.HasPrefix(fn, ".") {
-				continue
+			if _, _, safe := isSafeRemoteVideoOutput(it); safe {
+				valid = append(valid, it)
 			}
-			sub := strings.TrimSpace(it.Subfolder)
-			if sub != "" {
-				bad := strings.HasPrefix(sub, "/") || strings.Contains(sub, `\`)
-				if !bad {
-					for _, seg := range strings.Split(sub, "/") {
-						if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
-							bad = true
-							break
-						}
-					}
-				}
-				if bad {
-					continue
-				}
-			}
-			valid = append(valid, it)
 		}
 		if !listing.Complete || listing.Files == nil || len(valid) != len(listing.Files) {
 			return valid, errors.New("云端临时盘文件列表不完整")
@@ -1417,6 +1312,16 @@ func (e *Engine) ProvisionSessionWithOptions(
 		}
 	}
 
+	checkCancelOrBudget := func() (bool, core.ProvisionOutcome) {
+		if ctx.Err() != nil {
+			return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
+		}
+		if opts.Deadline != nil && time.Until(*opts.Deadline) < minBudget {
+			return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
+		}
+		return true, core.ProvisionOutcome{}
+	}
+
 	// runSingleAttempt executes one deduplicated (accelerator, system RAM shape) provision attempt,
 	// applying full budget guard, pending persistence, proxy-scoped env, and bounded pre-submit retries.
 	runSingleAttempt := func(target core.ProbeTarget, targetUseHighMem bool, isStdFallback bool) (skipped bool, out core.ProvisionOutcome) {
@@ -1424,17 +1329,15 @@ func (e *Engine) ProvisionSessionWithOptions(
 		if attempted[dedupKey] {
 			return true, core.ProvisionOutcome{}
 		}
-		if ctx.Err() != nil {
-			return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
-		}
-		if opts.Deadline != nil && time.Until(*opts.Deadline) < minBudget {
-			return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
+		if ok, stopOut := checkCancelOrBudget(); !ok {
+			return false, stopOut
 		}
 		if attemptsExecuted > 0 && opts.InterTargetDelay != nil {
 			pause := opts.InterTargetDelay()
-			label := fmt.Sprintf("自动改试 %s（间隔 %ds）…", target.Display, max(1, int(math.Round(pause.Seconds()))))
+			secs := max(1, int(math.Round(pause.Seconds())))
+			label := fmt.Sprintf("自动改试 %s（间隔 %ds）…", target.Display, secs)
 			if isStdFallback {
-				label = fmt.Sprintf("%s 高内存暂缺，%ds 后改试标准系统内存…", target.Display, max(1, int(math.Round(pause.Seconds()))))
+				label = fmt.Sprintf("%s 高内存暂缺，%ds 后改试标准系统内存…", target.Display, secs)
 			}
 			if ok, stopOut := sleepWithBudget(pause, label); !ok {
 				return false, stopOut
@@ -1451,11 +1354,8 @@ func (e *Engine) ProvisionSessionWithOptions(
 		}
 
 		for preRetry := 0; ; preRetry++ {
-			if ctx.Err() != nil {
-				return false, core.ProvisionOutcome{Kind: core.OutcomeTransientError, Code: "CANCELLED", Message: "已取消申请"}
-			}
-			if opts.Deadline != nil && time.Until(*opts.Deadline) < minBudget {
-				return false, core.ProvisionOutcome{Kind: core.OutcomeBudgetExhausted, Message: "剩余排队预算不足一次完整申请"}
+			if ok, stopOut := checkCancelOrBudget(); !ok {
+				return false, stopOut
 			}
 			if opts.OnProgress != nil {
 				if isStdFallback {
@@ -1467,20 +1367,15 @@ func (e *Engine) ProvisionSessionWithOptions(
 			if opts.BeforeAttempt != nil {
 				if err := opts.BeforeAttempt(target, targetUseHighMem); err != nil {
 					return false, core.ProvisionOutcome{
-						Kind:      core.OutcomeTransientError,
-						Hardware:  target.Display,
-						Code:      "PENDING_WRITE_FAILED",
-						Message:   "写入开机防重记录失败，已取消本次申请以防重复计费",
-						RawDetail: err.Error(),
+						Kind: core.OutcomeTransientError, Hardware: target.Display, Code: "PENDING_WRITE_FAILED",
+						Message: "写入开机防重记录失败，已取消本次申请以防重复计费", RawDetail: err.Error(),
 					}
 				}
 			}
 			attemptsExecuted++
 			r := e.RunColabWithEnv(ctx, profile, args, "", stepTimeout, provEnv)
 			if r.ExitCode == 0 {
-				if isStdFallback || target.Option == core.AccA100Std || !targetUseHighMem {
-					res.UsedStandardRAM = isStdFallback || target.Option == core.AccA100Std
-				}
+				res.UsedStandardRAM = isStdFallback || target.Option == core.AccA100Std
 				res.AllocatedOption = target.Option
 				return false, core.ProvisionOutcome{Kind: core.OutcomeAllocated, Hardware: target.Display}
 			}
@@ -1515,52 +1410,44 @@ func (e *Engine) ProvisionSessionWithOptions(
 		}
 	}
 
-	handle412 := func(target core.ProbeTarget, preOutcome core.ProvisionOutcome) (done bool, shouldContinue bool) {
+	handle412 := func(target core.ProbeTarget, preOutcome core.ProvisionOutcome) bool {
 		// Official google-colab-cli 0.8.x uses HTTP 412 for BOTH "too many active sessions"
 		// AND "temporary usage/capacity limit for the requested accelerator".
 		// Only proceed to the next card when FetchSessions succeeds AND confirms 0 active sessions.
 		activeSessions, checkErr := e.FetchSessions(ctx, profile)
 		if checkErr != nil {
 			res.Outcome = core.ProvisionOutcome{
-				Kind:      core.OutcomeUncertain,
-				Hardware:  target.Display,
-				Code:      "412_VERIFY_FAILED",
+				Kind: core.OutcomeUncertain, Hardware: target.Display, Code: "412_VERIFY_FAILED",
 				Message:   fmt.Sprintf("申请 %s 被暂时拒绝，且核对云端机器列表失败；已暂停继续切换以防重复开卡，请先刷新核实", target.Display),
 				RawDetail: checkErr.Error(),
 			}
-			return true, false
+			return true
 		}
 		if len(activeSessions) == 0 {
 			sawCapacity = true
 			lastOutcome = core.ProvisionOutcome{
-				Kind:      core.OutcomeCapacity503,
-				Hardware:  target.Display,
-				Code:      "412_CAPACITY",
-				Message:   fmt.Sprintf("%s 暂时受限或满载，将自动改试下一张卡", target.Display),
-				RawDetail: preOutcome.RawDetail,
+				Kind: core.OutcomeCapacity503, Hardware: target.Display, Code: "412_CAPACITY",
+				Message: fmt.Sprintf("%s 暂时受限或满载，将自动改试下一张卡", target.Display), RawDetail: preOutcome.RawDetail,
 			}
 			if opts.OnProgress != nil {
 				opts.OnProgress(fmt.Sprintf("%s 暂时受限，自动切换下一张卡…", target.Display))
 			}
-			return false, true
+			return false
 		}
 		preOutcome.Message = fmt.Sprintf("账号里已有 %d 个运行中的机器，达到同时开机上限，请先关掉旧机器", len(activeSessions))
 		res.Outcome = preOutcome
-		return true, false
+		return true
 	}
 
-	handleOutcome := func(target core.ProbeTarget, outcome core.ProvisionOutcome, allowStdFallback bool) (stopRound bool) {
+	var handleOutcome func(target core.ProbeTarget, outcome core.ProvisionOutcome, allowStdFallback bool) bool
+	handleOutcome = func(target core.ProbeTarget, outcome core.ProvisionOutcome, allowStdFallback bool) bool {
 		switch outcome.Kind {
 		case core.OutcomeAllocated:
 			res.AllocatedOption = target.Option
 			res.Outcome = outcome
 			return true
-		case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted, core.OutcomeUncertain, core.OutcomePreSubmitError:
-			res.Outcome = outcome
-			return true
 		case core.OutcomePrecondition412:
-			done, _ := handle412(target, outcome)
-			return done
+			return handle412(target, outcome)
 		case core.OutcomeUnsupportedTier400:
 			if target.Value != "" {
 				res.UnsupportedValues[strings.ToUpper(target.Value)] = true
@@ -1576,34 +1463,8 @@ func (e *Engine) ProvisionSessionWithOptions(
 			sawCapacity = true
 			lastOutcome = outcome
 			if allowStdFallback {
-				skipped, stdOut := runSingleAttempt(target, false, true)
-				if !skipped {
-					switch stdOut.Kind {
-					case core.OutcomeAllocated:
-						res.UsedStandardRAM = true
-						res.AllocatedOption = target.Option
-						res.Outcome = stdOut
-						return true
-					case core.OutcomeRateLimited, core.OutcomeAuthError, core.OutcomeBudgetExhausted, core.OutcomeUncertain, core.OutcomePreSubmitError:
-						res.Outcome = stdOut
-						return true
-					case core.OutcomePrecondition412:
-						done, _ := handle412(target, stdOut)
-						return done
-					case core.OutcomeUnsupportedTier400:
-						if target.Value != "" {
-							res.UnsupportedValues[strings.ToUpper(target.Value)] = true
-						}
-						if opts.OnProgress != nil {
-							opts.OnProgress(fmt.Sprintf("当前账号无 %s 配额，自动跳过…", target.Display))
-						}
-						return false
-					case core.OutcomeCapacity503:
-						lastOutcome = stdOut
-					default:
-						res.Outcome = stdOut
-						return true
-					}
+				if skipped, stdOut := runSingleAttempt(target, false, true); !skipped {
+					return handleOutcome(target, stdOut, false)
 				}
 			}
 			if opts.OnProgress != nil {
@@ -1611,7 +1472,8 @@ func (e *Engine) ProvisionSessionWithOptions(
 			}
 			return false
 		default:
-			// Includes CANCELLED and unknown non-capacity transient errors: stop cleanly instead of firing blind retries.
+			// Includes RateLimited, AuthError, BudgetExhausted, Uncertain, PreSubmitError, CANCELLED,
+			// and unknown non-capacity transient errors: stop cleanly instead of firing blind retries.
 			res.Outcome = outcome
 			return true
 		}
@@ -1641,39 +1503,11 @@ func (e *Engine) ProvisionSessionWithOptions(
 }
 
 func (e *Engine) StopSession(ctx context.Context, profile core.AccountProfile, sessionName string) runner.Result {
-	target := sessionName
-	if target == "" {
-		target = profile.SessionName
-	}
-	if !core.IsValidSessionName(target) {
+	target, ok := resolveSessionName(profile, sessionName)
+	if !ok {
 		return runner.Result{ExitCode: -1, Stderr: "无效的会话名"}
 	}
 	return e.RunColab(ctx, profile, []string{"stop", "-s", target}, "", 30*time.Second)
-}
-
-// EnsureDriveMountedWithReason mounts Google Drive with a bounded wait and returns a plain-Chinese hint on failure.
-func (e *Engine) EnsureDriveMountedWithReason(ctx context.Context, profile core.AccountProfile) (bool, string) {
-	checkPy := "import os\nprint('DRIVE_MOUNTED=1' if os.path.isdir('/content/drive/MyDrive') else 'DRIVE_MOUNTED=0')\n"
-	check := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, checkPy, 20*time.Second)
-	if check.ExitCode == 0 && strings.Contains(check.Stdout, "DRIVE_MOUNTED=1") {
-		return true, ""
-	}
-	m := e.RunColab(ctx, profile, []string{"drivemount", "-s", profile.SessionName, "/content/drive"}, "", 35*time.Second)
-	combined := m.Stdout + "\n" + m.Stderr
-	if m.ExitCode != 0 {
-		if strings.Contains(combined, "Authorization needed") || strings.Contains(combined, "Press Enter") {
-			return false, "Google Drive 需要首次浏览器授权，本次已自动切纯云端继续部署"
-		}
-		if m.TimedOut {
-			return false, "Google Drive 挂载等待超时，已自动切纯云端继续部署"
-		}
-		return false, "Google Drive 暂未挂载成功，先直接云端运行（成片请记得保存）"
-	}
-	verify := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, checkPy, 20*time.Second)
-	if verify.ExitCode == 0 && strings.Contains(verify.Stdout, "DRIVE_MOUNTED=1") {
-		return true, ""
-	}
-	return false, "Google Drive 暂未完成授权，先直接云端运行（成片请记得保存）"
 }
 
 var driveAuthURLRegex = regexp.MustCompile(`https://accounts\.google\.com/[^\s"'<>]+`)
@@ -1698,34 +1532,23 @@ func (e *Engine) EnsureDriveMountedInteractive(ctx context.Context, profile core
 	if !core.IsValidSessionName(profile.SessionName) {
 		return false, "会话名不合法"
 	}
-	checkPy := "import os\nprint('DRIVE_MOUNTED=1' if os.path.isdir('/content/drive/MyDrive') else 'DRIVE_MOUNTED=0')\n"
-	check := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, checkPy, 20*time.Second)
-	if check.ExitCode == 0 && strings.Contains(check.Stdout, "DRIVE_MOUNTED=1") {
+	if e.isRemoteDriveMounted(ctx, profile) {
 		return true, ""
 	}
-
-	var adcPath string
-	if profile.AuthMode == core.AuthIsolatedVaultADC {
-		var mounted bool
-		var reason string
-		err := e.Vault.WithEphemeralADCFile(profile.ID, func(p string) error {
-			adcPath = p
-			mounted, reason = e.runInteractiveDriveMount(ctx, profile, adcPath, checkPy, onAuthRequired)
-			return nil
-		})
-		if err != nil {
-			return false, "读取账号凭据失败，先直接云端运行（成片请记得保存）"
-		}
-		return mounted, reason
+	var mounted bool
+	var reason string
+	if err := e.withOptionalADC(profile, func(adcPath string) {
+		mounted, reason = e.runInteractiveDriveMount(ctx, profile, adcPath, onAuthRequired)
+	}); err != nil {
+		return false, "读取账号凭据失败，先直接云端运行（成片请记得保存）"
 	}
-	return e.runInteractiveDriveMount(ctx, profile, "", checkPy, onAuthRequired)
+	return mounted, reason
 }
 
 func (e *Engine) runInteractiveDriveMount(
 	ctx context.Context,
 	profile core.AccountProfile,
 	adcPath string,
-	checkPy string,
 	onAuthRequired func(authURL string) (proceed bool),
 ) (bool, string) {
 	prefix, err := AuthArgs(ctx, profile)
@@ -1734,7 +1557,7 @@ func (e *Engine) runInteractiveDriveMount(
 	}
 	cliArgs := append(prefix, "drivemount", "-s", profile.SessionName, "/content/drive")
 
-	colabExe, err := runner.LookPathContext(ctx, e.Runner, "colab")
+	colabExe, err := e.cachedColabPath(ctx, e.Runner)
 	if err != nil {
 		return false, "定位官方 Colab 工具失败，先直接云端运行（成片请记得保存）"
 	}
@@ -1799,7 +1622,6 @@ func (e *Engine) runInteractiveDriveMount(
 
 	var (
 		accumulated     strings.Builder
-		accMu           sync.Mutex
 		authTriggered   bool
 		skippedByUser   bool
 		pendingURLFound string
@@ -1843,9 +1665,7 @@ func (e *Engine) runInteractiveDriveMount(
 		if authTriggered {
 			return
 		}
-		accMu.Lock()
 		txt := runner.StripCR(accumulated.String())
-		accMu.Unlock()
 
 		if loc := driveAuthURLRegex.FindStringIndex(txt); loc != nil {
 			u := txt[loc[0]:loc[1]]
@@ -1863,8 +1683,7 @@ func (e *Engine) runInteractiveDriveMount(
 			}
 		}
 
-		lower := strings.ToLower(txt)
-		if strings.Contains(lower, "authorization needed") || strings.Contains(lower, "press enter") {
+		if containsAny(strings.ToLower(txt), "authorization needed", "press enter") {
 			sawAuthHint = true
 		}
 	}
@@ -1876,9 +1695,7 @@ func (e *Engine) runInteractiveDriveMount(
 				chunkCh = nil
 				continue
 			}
-			accMu.Lock()
 			accumulated.WriteString(chunk)
-			accMu.Unlock()
 			checkAuthPrompt(time.Now())
 		case <-flushTicker.C:
 			checkAuthPrompt(time.Now())
@@ -1915,19 +1732,14 @@ func (e *Engine) runInteractiveDriveMount(
 		return false, timedOutMsg
 	}
 
-	accMu.Lock()
 	combined := runner.StripCR(accumulated.String())
-	accMu.Unlock()
-
 	if waitErr != nil {
-		if strings.Contains(combined, "Authorization needed") || strings.Contains(combined, "Press Enter") {
+		if containsAny(combined, "Authorization needed", "Press Enter") {
 			return false, "Google Drive 需要首次浏览器授权，本次已自动切纯云端继续部署"
 		}
 		return false, "Google Drive 暂未挂载成功，先直接云端运行（成片请记得保存）"
 	}
-
-	verify := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, checkPy, 20*time.Second)
-	if verify.ExitCode == 0 && strings.Contains(verify.Stdout, "DRIVE_MOUNTED=1") {
+	if e.isRemoteDriveMounted(ctx, profile) {
 		return true, ""
 	}
 	return false, "Google Drive 暂未完成授权，先直接云端运行（成片请记得保存）"
@@ -1941,41 +1753,27 @@ func (e *Engine) FetchDeployLogTail(ctx context.Context, profile core.AccountPro
 	if lines <= 0 {
 		lines = 60
 	}
-	if lines > 200 {
-		lines = 200
-	}
+	lines = min(lines, 200)
 	port := profile.RemoteServicePort
 	if port <= 0 {
 		port = 8188
 	}
 	py := fmt.Sprintf(`import pathlib, subprocess, json, shutil
-lines = %d
-port = %d
-out = []
+lines, port, out = %d, %d, []
 status_p = pathlib.Path("/tmp/colab-tools-status.json")
-pid_p = pathlib.Path("/tmp/colab-tools-deploy.pid")
-wf_pid_p = pathlib.Path("/tmp/colab-tools-wf-sync.pid")
 deploy_log = pathlib.Path("/tmp/colab-tools-deploy.log")
 comfy_log = pathlib.Path("/tmp/comfyui.log")
 
-alive = False
-dpid = ""
-if pid_p.exists():
-    dpid = pid_p.read_text(errors="ignore").strip()
-    if dpid and pathlib.Path(f"/proc/{dpid}/cmdline").exists():
-        cmd = pathlib.Path(f"/proc/{dpid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-        if "colab-tools-deploy.sh" in cmd:
-            alive = True
+def pid_alive(pf, token):
+    p = pathlib.Path(pf)
+    if not p.exists():
+        return False, ""
+    pid = p.read_text(errors="ignore").strip()
+    cmd_p = pathlib.Path(f"/proc/{pid}/cmdline")
+    return bool(pid and cmd_p.exists() and token in cmd_p.read_bytes().decode("utf-8", errors="ignore")), pid
 
-wf_alive = False
-wf_pid = ""
-if wf_pid_p.exists():
-    wf_pid = wf_pid_p.read_text(errors="ignore").strip()
-    if wf_pid and pathlib.Path(f"/proc/{wf_pid}/cmdline").exists():
-        wcmd = pathlib.Path(f"/proc/{wf_pid}/cmdline").read_bytes().decode("utf-8", errors="ignore")
-        if "colab-tools-wf-sync.py" in wcmd:
-            wf_alive = True
-
+alive, dpid = pid_alive("/tmp/colab-tools-deploy.pid", "colab-tools-deploy.sh")
+wf_alive, wf_pid = pid_alive("/tmp/colab-tools-wf-sync.pid", "colab-tools-wf-sync.py")
 p_check = subprocess.run(["bash", "-c", f"ss -tlnp 2>/dev/null | grep -E ':{port}\\b' || true"], text=True, capture_output=True).stdout.strip()
 drive_ok = pathlib.Path("/content/drive/MyDrive").is_dir()
 comfy_dir = pathlib.Path("/content/ComfyUI").is_dir()
@@ -1992,13 +1790,15 @@ try:
 except Exception:
     disk_line = "未知"
 
-out.append("=== 云端实时状态 ===")
-out.append(f"部署进程: {'运行中 (PID ' + dpid + ')' if alive else '未运行'}")
-out.append(f"端口 :{port}: {'已监听' if p_check else '未监听'}")
-out.append(f"ComfyUI 目录: {'已存在 (/content/ComfyUI)' if comfy_dir else '尚未安装'}")
-out.append(f"Google Drive: {'已挂载' if drive_ok else '未挂载'}")
-out.append(f"工作流同步: {'运行中 (PID ' + wf_pid + ')' if wf_alive else '未运行'}（Drive workflows 共 {wf_count} 个）")
-out.append(f"本地磁盘剩余: {disk_line}")
+out.extend([
+    "=== 云端实时状态 ===",
+    f"部署进程: {'运行中 (PID ' + dpid + ')' if alive else '未运行'}",
+    f"端口 :{port}: {'已监听' if p_check else '未监听'}",
+    f"ComfyUI 目录: {'已存在 (/content/ComfyUI)' if comfy_dir else '尚未安装'}",
+    f"Google Drive: {'已挂载' if drive_ok else '未挂载'}",
+    f"工作流同步: {'运行中 (PID ' + wf_pid + ')' if wf_alive else '未运行'}（Drive workflows 共 {wf_count} 个）",
+    f"本地磁盘剩余: {disk_line}",
+])
 if status_p.exists():
     raw = status_p.read_text(errors="ignore").strip()
     try:
@@ -2008,34 +1808,20 @@ if status_p.exists():
         out.append(f"阶段状态: {raw[:200]}")
 
 if not deploy_log.exists() and not comfy_log.exists() and not status_p.exists():
-    out.append("")
-    out.append("云端机器上目前没有任何部署记录。")
-    out.append("这台机器是刚开机或之前启动的裸机，尚未安装 ComfyUI，点击「立即部署」即可开始自动安装。")
+    out.extend(["", "云端机器上目前没有任何部署记录。", "这台机器是刚开机或之前启动的裸机，尚未安装 ComfyUI，点击「立即部署」即可开始自动安装。"])
 else:
-    if deploy_log.exists():
-        text = deploy_log.read_text(errors="ignore").splitlines()
-        out.append("")
-        out.append(f"=== 部署日志 /tmp/colab-tools-deploy.log（最后 {min(len(text), lines)} 行） ===")
-        out.extend(text[-lines:] if text else ["(空文件)"])
-    if comfy_log.exists():
-        ctext = comfy_log.read_text(errors="ignore").splitlines()
-        out.append("")
-        out.append(f"=== ComfyUI 日志 /tmp/comfyui.log（最后 {min(len(ctext), 30)} 行） ===")
-        out.extend(ctext[-30:] if ctext else ["(空文件)"])
+    for title, lp, limit in (("部署日志", deploy_log, lines), ("ComfyUI 日志", comfy_log, 30)):
+        if lp.exists():
+            lns = lp.read_text(errors="ignore").splitlines()
+            out.extend(["", f"=== {title} {lp}（最后 {min(len(lns), limit)} 行） ==="])
+            out.extend(lns[-limit:] if lns else ["(空文件)"])
 
 print("\n".join(out))
 `, lines, port)
 
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 25*time.Second)
 	if r.ExitCode != 0 {
-		msg := strings.TrimSpace(r.Stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(r.Stdout)
-		}
-		if msg == "" {
-			msg = "无法连接云端会话读取日志，请稍后重试"
-		}
-		return "", errors.New(msg)
+		return "", rawCLIError(r, "无法连接云端会话读取日志，请稍后重试")
 	}
 	return strings.TrimSpace(runner.StripCR(r.Stdout)), nil
 }
@@ -2081,20 +1867,9 @@ raise SystemExit(r.returncode)
 		}
 	}
 	if r.ExitCode != 0 || !hasFlushOK {
-		msg := strings.TrimSpace(r.Stderr)
-		if msg == "" {
-			msg = out
-		}
-		if msg == "" {
-			msg = "云端工作流同步失败"
-		}
-		return errors.New(msg)
+		return rawCLIError(r, "云端工作流同步失败")
 	}
 	return nil
-}
-
-func (e *Engine) RunDriveStartScript(ctx context.Context, profile core.AccountProfile) (bool, string, string) {
-	return e.RunDriveStartScriptWithEnv(ctx, profile, nil)
 }
 
 func (e *Engine) RunDriveStartScriptWithEnv(ctx context.Context, profile core.AccountProfile, extraEnv map[string]string) (bool, string, string) {
@@ -2205,22 +1980,12 @@ print("DEPLOY_LAUNCHED=1")
 	if r.ExitCode == 0 && strings.Contains(r.Stdout, "DEPLOY_LAUNCHED=1") {
 		return nil
 	}
-	msg := strings.TrimSpace(r.Stderr)
-	if msg == "" {
-		msg = strings.TrimSpace(r.Stdout)
-	}
-	if msg == "" {
-		msg = "未能把部署脚本送到云端机器"
-	}
-	return errors.New(msg)
+	return rawCLIError(r, "未能把部署脚本送到云端机器")
 }
 
 func (e *Engine) ResolveColabURL(ctx context.Context, profile core.AccountProfile, sessionName string) string {
-	target := sessionName
-	if target == "" {
-		target = profile.SessionName
-	}
-	if !core.IsValidSessionName(target) {
+	target, ok := resolveSessionName(profile, sessionName)
+	if !ok {
 		return ""
 	}
 	r := e.RunColab(ctx, profile, []string{"url", "-s", target}, "", 15*time.Second)
@@ -2234,8 +1999,8 @@ func (e *Engine) ResolveColabURL(ctx context.Context, profile core.AccountProfil
 }
 
 func (e *Engine) ResolveColabPythonPath(ctx context.Context) string {
-	cli, err := runner.LookPathContext(ctx, e.Runner, "colab")
-	if err != nil || !path.IsAbs(cli) {
+	cli, err := e.cachedColabPath(ctx, e.Runner)
+	if err != nil {
 		return ""
 	}
 	// Resolve the launcher inside the CLI's own OS (Ubuntu on Windows). A pip
@@ -2305,28 +2070,37 @@ head -n 20 "$cli"`
 var envPythonPattern = regexp.MustCompile(`(?:^|[\s'"])([^\s'"]*python(?:[0-9.]*))(?:$|[\s'"])`)
 var wrapperPythonPattern = regexp.MustCompile(`\bexec['"]?\s+(?:"(/[^"\n]+)"|'(/[^'\n]+)'|(/[^\s'"\n]+))`)
 
+const officialOAuthFlowScript = `import json, sys
+from importlib import resources
+from google_auth_oauthlib.flow import InstalledAppFlow
+from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
+payload = json.loads(sys.stdin.read())
+cfg = json.loads(resources.files("colab_cli").joinpath("oauth_config.json").read_text())
+flow = InstalledAppFlow.from_client_config(cfg, PUBLIC_SCOPES)
+flow.redirect_uri = REMOTE_REDIRECT_URI
+if payload.get("action") == "begin":
+    auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
+    print(json.dumps({"auth_url": auth_url, "code_verifier": flow.code_verifier or ""}))
+else:
+    if payload.get("code_verifier"):
+        flow.code_verifier = payload["code_verifier"]
+    flow.fetch_token(code=payload["code"].strip())
+    print(flow.credentials.to_json())`
+
 func (e *Engine) BeginOfficialOAuthFlow(ctx context.Context) (*OAuthSessionTicket, error) {
 	pyPath := e.ResolveColabPythonPath(ctx)
 	if pyPath == "" {
 		return nil, errors.New("未找到官方 google-colab-cli，请先在环境体检页完成安装")
 	}
-	script := `import json
-from importlib import resources
-from google_auth_oauthlib.flow import InstalledAppFlow
-from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
-cfg = json.loads(resources.files("colab_cli").joinpath("oauth_config.json").read_text())
-flow = InstalledAppFlow.from_client_config(cfg, PUBLIC_SCOPES)
-flow.redirect_uri = REMOTE_REDIRECT_URI
-auth_url, _ = flow.authorization_url(prompt="consent", token_usage="remote")
-print(json.dumps({"auth_url": auth_url, "code_verifier": flow.code_verifier or ""}))`
-
-	r := e.Runner.Run(ctx, pyPath, []string{"-c", script}, runner.RunOptions{Timeout: 15 * time.Second})
+	r := e.Runner.Run(ctx, pyPath, []string{"-c", officialOAuthFlowScript}, runner.RunOptions{
+		Stdin:   `{"action":"begin"}`,
+		Timeout: 15 * time.Second,
+	})
 	if r.ExitCode != 0 {
-		msg := strings.TrimSpace(r.Stderr)
-		if msg == "" {
-			msg = "无法初始化官方 OAuth2 流程（需要 google-colab-cli 0.8.x）"
+		if msg := strings.TrimSpace(r.Stderr); msg != "" {
+			return nil, errors.New(msg)
 		}
-		return nil, errors.New(msg)
+		return nil, errors.New("无法初始化官方 OAuth2 流程（需要 google-colab-cli 0.8.x）")
 	}
 	var obj struct {
 		AuthURL      string `json:"auth_url"`
@@ -2342,33 +2116,20 @@ func (e *Engine) CompleteOfficialOAuthFlow(ctx context.Context, ticket *OAuthSes
 	if ticket == nil {
 		return "", errors.New("缺少授权会话，请重新获取授权链接")
 	}
-	script := `import json, sys
-from importlib import resources
-from google_auth_oauthlib.flow import InstalledAppFlow
-from colab_cli.auth import PUBLIC_SCOPES, REMOTE_REDIRECT_URI
-payload = json.loads(sys.stdin.read())
-cfg = json.loads(resources.files("colab_cli").joinpath("oauth_config.json").read_text())
-flow = InstalledAppFlow.from_client_config(cfg, PUBLIC_SCOPES)
-flow.redirect_uri = REMOTE_REDIRECT_URI
-if payload.get("code_verifier"):
-    flow.code_verifier = payload["code_verifier"]
-flow.fetch_token(code=payload["code"].strip())
-print(flow.credentials.to_json())`
-
 	inJSON, _ := json.Marshal(map[string]string{
+		"action":        "complete",
 		"code":          strings.TrimSpace(code),
 		"code_verifier": ticket.CodeVerifier,
 	})
-	r := e.Runner.Run(ctx, ticket.ColabPythonPath, []string{"-c", script}, runner.RunOptions{
+	r := e.Runner.Run(ctx, ticket.ColabPythonPath, []string{"-c", officialOAuthFlowScript}, runner.RunOptions{
 		Stdin:   string(inJSON),
 		Timeout: 25 * time.Second,
 	})
 	if r.ExitCode != 0 {
-		msg := strings.TrimSpace(r.Stderr)
-		if msg == "" {
-			msg = "授权码无效或已过期"
+		if msg := strings.TrimSpace(r.Stderr); msg != "" {
+			return "", errors.New(msg)
 		}
-		return "", errors.New(msg)
+		return "", errors.New("授权码无效或已过期")
 	}
 	return strings.TrimSpace(r.Stdout), nil
 }

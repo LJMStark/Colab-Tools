@@ -50,13 +50,10 @@ func ensureLocalSSHKey() (string, error) {
 		return err1 == nil && !privInfo.IsDir() && err2 == nil && !pubInfo.IsDir()
 	}
 
-	edPath := filepath.Join(sshDir, "id_ed25519")
-	if isPairReady(edPath) {
-		return edPath, nil
-	}
-	rsaPath := filepath.Join(sshDir, "id_rsa")
-	if isPairReady(rsaPath) {
-		return rsaPath, nil
+	for _, name := range []string{"id_ed25519", "id_rsa"} {
+		if p := filepath.Join(sshDir, name); isPairReady(p) {
+			return p, nil
+		}
 	}
 
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
@@ -64,6 +61,7 @@ func ensureLocalSSHKey() (string, error) {
 	}
 	_ = os.Chmod(sshDir, 0o700)
 
+	edPath := filepath.Join(sshDir, "id_ed25519")
 	targetKey := edPath
 	if _, err := os.Stat(edPath); err == nil {
 		// 避免覆盖用户已有但缺少 .pub 的旧文件，改用独立文件名

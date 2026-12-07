@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -43,36 +44,23 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 	if !s.refreshAccount(acc.ID, true) {
 		usage, sessions, err := s.Engine.FetchUsageAndSessions(context.Background(), acc)
 		if err == nil {
-			var inFlight *core.HistoryRecord
-			if s.History != nil {
-				if rec, ok := s.History.InFlightByAccount()[acc.ID]; ok {
-					cp := rec
-					inFlight = &cp
-				}
-			}
+			inFlight := s.inFlightForAccount(acc.ID)
 			s.mu.Lock()
 			ep, running, closedRec, nextInFlight := s.applyServerSnapshotLocked(acc.ID, acc, usage, sessions, inFlight, time.Now(), true, "")
 			s.mu.Unlock()
-			if closedRec != nil {
-				s.recordHistory(*closedRec)
-			}
-			if nextInFlight != nil {
-				s.upsertInFlight(*nextInFlight)
-			}
-			s.notifyUI()
+			s.commitSnapshotHistory(acc, closedRec, nextInFlight, false)
 			if running {
 				s.fetchAndApplyTelemetry(acc, ep)
 			}
 		} else {
-			s.mu.Lock()
-			rt := s.Runtime[acc.ID]
-			if rt.Phase.Kind == core.PhaseStarting || rt.Phase.Kind == core.PhaseQueuing {
-				rt.Phase = core.InstancePhase{Kind: core.PhaseRunning}
-				rt.ActiveHardware = hardware
-				s.Runtime[acc.ID] = rt
-			}
-			s.mu.Unlock()
-			s.notifyUI()
+			s.mutateAndNotify(func() {
+				rt := s.Runtime[acc.ID]
+				if rt.Phase.Kind == core.PhaseStarting || rt.Phase.Kind == core.PhaseQueuing {
+					rt.Phase = core.InstancePhase{Kind: core.PhaseRunning}
+					rt.ActiveHardware = hardware
+					s.Runtime[acc.ID] = rt
+				}
+			})
 		}
 	}
 
@@ -256,20 +244,14 @@ func buildTaskPresetProfile(acc core.AccountProfile, recipe core.DeployRecipe, v
 	prevLLM := acc.EnableLLMModule
 	acc.DeployRecipe = recipe
 	switch recipe {
-	case core.RecipeH3Video:
-		if variant != "" {
-			acc.H3Variant = variant
-		} else if acc.H3Variant == "" {
-			acc.H3Variant = core.H3VariantFlash
+	case core.RecipeH3Video, core.RecipeComfyUIGeneral:
+		if recipe == core.RecipeH3Video {
+			if variant != "" {
+				acc.H3Variant = variant
+			} else if acc.H3Variant == "" {
+				acc.H3Variant = core.H3VariantFlash
+			}
 		}
-		acc.WorkloadKind = core.WorkloadVideo
-		acc.EnableLLMModule = false
-		acc.RemoteServicePort = 8188
-		acc.LocalSSHTunnelPort = 8188
-		if prevLLM && acc.IdleTimeoutMinutes == 40 {
-			acc.IdleTimeoutMinutes = 10
-		}
-	case core.RecipeComfyUIGeneral:
 		acc.WorkloadKind = core.WorkloadVideo
 		acc.EnableLLMModule = false
 		acc.RemoteServicePort = 8188
@@ -331,11 +313,7 @@ func (s *Service) RequestSelectTaskPreset(accountID string, recipe core.DeployRe
 	if rt.QueueRunning > 0 || rt.QueuePending > 0 {
 		riskNotes = append(riskNotes, fmt.Sprintf("当前有 %d 条正在渲染、%d 条排队中", rt.QueueRunning, rt.QueuePending))
 	}
-	tempCnt := rt.TempOutputVideos
-	if tempCnt <= 0 && rt.IsTempOutputActive(acc) && rt.SessionNewVideoCount > 0 {
-		tempCnt = rt.SessionNewVideoCount
-	}
-	if tempCnt > 0 {
+	if tempCnt := effectiveTempVideoCount(acc, rt); tempCnt > 0 {
 		riskNotes = append(riskNotes, fmt.Sprintf("云电脑临时盘有 %d 条未存网盘的视频", tempCnt))
 	}
 	msg := fmt.Sprintf("当前云端机器正在运行「%s」。你可以只把「%s」设为下次开机使用（完全不影响当前任务与关机计时），也可以立刻在当前机器原地重装切过去。", curLabel, targetLabel)
@@ -370,23 +348,31 @@ func (s *Service) applyNextBootPresetOnly(accountID string, recipe core.DeployRe
 	}
 }
 
+func (s *Service) validateH3DeployEnv(acc core.AccountProfile) bool {
+	if acc.DeployRecipe != core.RecipeH3Video {
+		return true
+	}
+	if _, err := core.BuildDeployEnv(acc); err != nil {
+		s.ShowToast(err.Error())
+		return false
+	}
+	return true
+}
+
 func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecipe, variant core.H3Variant, expectedEndpoint string) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
 	}
 	rtSnap := s.StateFor(accountID)
-	if !rtSnap.Phase.IsRunning() || (expectedEndpoint != "" && rtSnap.ActiveEndpoint != "" && rtSnap.ActiveEndpoint != expectedEndpoint) {
+	if isEndpointStale(rtSnap, expectedEndpoint) {
 		s.ShowToast("云端机器状态已变化，已取消本次过期切换")
 		return
 	}
 
 	updated := buildTaskPresetProfile(acc, recipe, variant)
-	if updated.DeployRecipe == core.RecipeH3Video {
-		if _, err := core.BuildDeployEnv(updated); err != nil {
-			s.ShowToast(err.Error())
-			return
-		}
+	if !s.validateH3DeployEnv(updated) {
+		return
 	}
 
 	// Flush pending ComfyUI workflow edits to Drive BEFORE shutting down the video workflow syncer.
@@ -418,7 +404,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	var switchedInFlight *core.HistoryRecord
 	s.mu.Lock()
 	cur := s.Runtime[accountID]
-	if !cur.Phase.IsRunning() || (expectedEndpoint != "" && cur.ActiveEndpoint != "" && cur.ActiveEndpoint != expectedEndpoint) {
+	if isEndpointStale(cur, expectedEndpoint) {
 		s.mu.Unlock()
 		return
 	}
@@ -453,10 +439,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	cur.AutoOpenedEndpoint = ""
 	cur.QueueRunning = 0
 	cur.QueuePending = 0
-	cur.IdleSeconds = 0
-	cur.WarnedForCurrentIdle = false
-	cur.WatchdogDeferredForTempOutputs = false
-	cur.TempGuardGraceUntil = time.Time{}
+	resetIdleState(&cur)
 	cur.ActivitySignal = core.ActivitySignal{Kind: core.SignalUnknown}
 	cur.SignalSource = core.SignalSourceNone
 	s.Runtime[accountID] = cur
@@ -479,13 +462,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 // ApplyDeployRecipe updates an account's one-click deploy preset and aligns ports/workload/idle defaults cleanly
 // without mutating an already-running session's locked mode or idle timeout.
 func (s *Service) ApplyDeployRecipe(accountID string, recipe core.DeployRecipe) {
-	acc, ok := s.accountByID(accountID)
-	if !ok {
-		return
-	}
-	updated := buildTaskPresetProfile(acc, recipe, acc.H3Variant)
-	s.updateAccountProfile(updated, false)
-	s.ClearAccountError(accountID)
+	s.applyNextBootPresetOnly(accountID, recipe, "", false)
 }
 
 // DeployNow starts a machine (and deploys after allocation) if offline, or immediately pushes the built-in deploy script if online.
@@ -496,11 +473,8 @@ func (s *Service) DeployNow(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		if acc.DeployRecipe == core.RecipeH3Video {
-			if _, err := core.BuildDeployEnv(acc); err != nil {
-				s.ShowToast(err.Error())
-				return
-			}
+		if !s.validateH3DeployEnv(acc) {
+			return
 		}
 		s.StartAccountSession(accountID)
 		return
@@ -519,22 +493,18 @@ func (s *Service) DeployNow(accountID string) {
 		hwProbe = strings.TrimSpace(rt.ActiveHardware)
 	}
 	if blocked, reason := checkIncompatibleA100ForH3Original(eff, hwProbe, rt.VRAMTotalMB, rt.SessionAllocatedOpt); blocked {
-		s.mu.Lock()
-		if cur, ok := s.Runtime[accountID]; ok {
-			cur.DeployFailed = true
-			cur.DeployError = reason
-			s.Runtime[accountID] = cur
-		}
-		s.mu.Unlock()
-		s.notifyUI()
+		s.mutateAndNotify(func() {
+			if cur, ok := s.Runtime[accountID]; ok {
+				cur.DeployFailed = true
+				cur.DeployError = reason
+				s.Runtime[accountID] = cur
+			}
+		})
 		s.ShowToast(reason)
 		return
 	}
-	if eff.DeployRecipe == core.RecipeH3Video {
-		if _, err := core.BuildDeployEnv(eff); err != nil {
-			s.ShowToast(err.Error())
-			return
-		}
+	if !s.validateH3DeployEnv(eff) {
+		return
 	}
 	if eff.DeployRecipe.IsVideoComfy() {
 		go s.launchVideoDeployFlow(eff)
@@ -592,23 +562,54 @@ func (s *Service) needsInteractiveDriveOnStart(acc core.AccountProfile) bool {
 	return acc.WorkloadKind != core.WorkloadGeneral && strings.TrimSpace(acc.DriveScriptPath) != ""
 }
 
+func signalDriveAuth(ch chan bool, proceed bool) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- proceed:
+	default:
+	}
+}
+
+func cancelHandleLocked(m map[string]deployWatchHandle, accountID string) {
+	if h, ok := m[accountID]; ok {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		delete(m, accountID)
+	}
+}
+
+func (s *Service) clearHandleIfToken(m map[string]deployWatchHandle, accountID, token string) {
+	s.mu.Lock()
+	if h, ok := m[accountID]; ok && h.token == token {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		delete(m, accountID)
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) isDrivePrepPromptForLocked(accountID string) bool {
+	return s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == accountID && s.driveAuthResultCh == nil
+}
+
+func (s *Service) clearDriveAuthActionPromptLocked(accountID string) bool {
+	if s.actionPrompt == nil || s.actionPrompt.Kind != core.PromptDriveAuth || s.actionPrompt.AccountID != accountID {
+		return false
+	}
+	s.actionPrompt = nil
+	ch := s.driveAuthResultCh
+	s.driveAuthResultCh = nil
+	signalDriveAuth(ch, false)
+	return true
+}
+
 func (s *Service) clearDriveAuthPromptLocked(accountID string) {
-	if mh, ok := s.driveMountCancels[accountID]; ok {
-		if mh.cancel != nil {
-			mh.cancel()
-		}
-		delete(s.driveMountCancels, accountID)
-	}
-	if s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == accountID {
-		s.actionPrompt = nil
-		if ch := s.driveAuthResultCh; ch != nil {
-			s.driveAuthResultCh = nil
-			select {
-			case ch <- false:
-			default:
-			}
-		}
-	}
+	cancelHandleLocked(s.driveMountCancels, accountID)
+	s.clearDriveAuthActionPromptLocked(accountID)
 }
 
 func (s *Service) driveAuthSecondaryLabel(acc core.AccountProfile, isRemount bool) string {
@@ -657,7 +658,7 @@ func (s *Service) buildDriveAuthPreparingPrompt(acc core.AccountProfile, startin
 func (s *Service) presentDriveAuthPreparingPrompt(acc core.AccountProfile, startingMachine bool) {
 	prompt := s.buildDriveAuthPreparingPrompt(acc, startingMachine, false)
 	s.mu.Lock()
-	if s.actionPrompt != nil && !(s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == acc.ID && s.driveAuthResultCh == nil) {
+	if s.actionPrompt != nil && !s.isDrivePrepPromptForLocked(acc.ID) {
 		s.mu.Unlock()
 		return
 	}
@@ -690,7 +691,7 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 	s.mu.Lock()
 	if !isRemount && s.skipNextDriveMount[acc.ID] {
 		delete(s.skipNextDriveMount, acc.ID)
-		if s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == acc.ID && s.driveAuthResultCh == nil {
+		if s.isDrivePrepPromptForLocked(acc.ID) {
 			s.actionPrompt = nil
 		}
 		s.mu.Unlock()
@@ -702,7 +703,7 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		prevCancel = prev.cancel
 	}
 	s.driveMountCancels[acc.ID] = deployWatchHandle{token: mountToken, cancel: cancelMount}
-	if s.actionPrompt == nil || (s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == acc.ID && s.driveAuthResultCh == nil) {
+	if s.actionPrompt == nil || s.isDrivePrepPromptForLocked(acc.ID) {
 		s.actionPrompt = prepPrompt
 		shownPrep = true
 	}
@@ -722,17 +723,7 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		s.mu.Lock()
 		if cur, ok := s.driveMountCancels[acc.ID]; ok && cur.token == mountToken {
 			delete(s.driveMountCancels, acc.ID)
-			if s.actionPrompt != nil && s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == acc.ID {
-				s.actionPrompt = nil
-				cleared = true
-				if ch := s.driveAuthResultCh; ch != nil {
-					s.driveAuthResultCh = nil
-					select {
-					case ch <- false:
-					default:
-					}
-				}
-			}
+			cleared = s.clearDriveAuthActionPromptLocked(acc.ID)
 		}
 		s.mu.Unlock()
 		if cleared {
@@ -782,12 +773,7 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 					return false
 				}
 			}
-			if oldCh := s.driveAuthResultCh; oldCh != nil {
-				select {
-				case oldCh <- false:
-				default:
-				}
-			}
+			signalDriveAuth(s.driveAuthResultCh, false)
 			s.driveAuthResultCh = ch
 			msg := fmt.Sprintf(
 				"授权账号：%s\n%s\n第 1 步：切换到刚自动打开的浏览器页面（如未弹出请点下方蓝色按钮）。\n第 2 步：确认页面登录的是上方 Google 账号，点击「允许 / Allow」。\n第 3 步：网页提示授权成功后，切回这里点击「我已点完允许，继续」。",
@@ -817,24 +803,18 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		}
 		s.SendNotification("请到浏览器点击「允许」挂载 Google Drive", fmt.Sprintf("授权账号：%s。点完允许后回到 Colab Tools 点「我已点完允许，继续」", driveAuthAccountLabel(acc)), true)
 
+		var timeoutCh <-chan time.Time
 		if acc.QueuePersistentMode && !isRemount {
 			autoSkip := time.NewTimer(90 * time.Second)
 			defer autoSkip.Stop()
-			select {
-			case proceed := <-ch:
-				return proceed
-			case <-autoSkip.C:
-				s.ShowToast("持续守候 90 秒内未确认 Drive 授权，已自动切纯云端继续运行（请记得手动下载成片）")
-				return false
-			case <-mountCtx.Done():
-				return false
-			case <-s.stopLoops:
-				return false
-			}
+			timeoutCh = autoSkip.C
 		}
 		select {
 		case proceed := <-ch:
 			return proceed
+		case <-timeoutCh:
+			s.ShowToast("持续守候 90 秒内未确认 Drive 授权，已自动切纯云端继续运行（请记得手动下载成片）")
+			return false
 		case <-mountCtx.Done():
 			return false
 		case <-s.stopLoops:
@@ -854,37 +834,24 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 }
 
 func (s *Service) cancelDeployFlowLocked(accountID string) {
-	if fh, ok := s.deployFlowCancels[accountID]; ok {
-		if fh.cancel != nil {
-			fh.cancel()
-		}
-		delete(s.deployFlowCancels, accountID)
-	}
+	cancelHandleLocked(s.deployFlowCancels, accountID)
 	s.clearDriveAuthPromptLocked(accountID)
 }
 
 func (s *Service) cancelDeployFlow(accountID string) {
-	s.mu.Lock()
-	s.cancelDeployFlowLocked(accountID)
-	if cur, ok := s.Runtime[accountID]; ok && cur.DeployPreLaunch {
-		cur.DeployPreLaunch = false
-		cur.DeployRunning = false
-		cur.DeployStartingUntil = time.Time{}
-		s.Runtime[accountID] = cur
-	}
-	s.mu.Unlock()
-	s.notifyUI()
+	s.mutateAndNotify(func() {
+		s.cancelDeployFlowLocked(accountID)
+		if cur, ok := s.Runtime[accountID]; ok && cur.DeployPreLaunch {
+			cur.DeployPreLaunch = false
+			cur.DeployRunning = false
+			cur.DeployStartingUntil = time.Time{}
+			s.Runtime[accountID] = cur
+		}
+	})
 }
 
 func (s *Service) clearDeployFlowIfToken(accountID, token string) {
-	s.mu.Lock()
-	if fh, ok := s.deployFlowCancels[accountID]; ok && fh.token == token {
-		if fh.cancel != nil {
-			fh.cancel()
-		}
-		delete(s.deployFlowCancels, accountID)
-	}
-	s.mu.Unlock()
+	s.clearHandleIfToken(s.deployFlowCancels, accountID, token)
 }
 
 func (s *Service) isDeployFlowOwnerLocked(accountID, token, expectedEndpoint string) bool {
@@ -902,24 +869,12 @@ func (s *Service) isDeployFlowOwnerLocked(accountID, token, expectedEndpoint str
 func (s *Service) cancelDeployWatcher(accountID string) {
 	s.cancelDeployFlow(accountID)
 	s.mu.Lock()
-	if wh, ok := s.deployWatchCancels[accountID]; ok {
-		if wh.cancel != nil {
-			wh.cancel()
-		}
-		delete(s.deployWatchCancels, accountID)
-	}
+	cancelHandleLocked(s.deployWatchCancels, accountID)
 	s.mu.Unlock()
 }
 
 func (s *Service) clearDeployWatcherIfToken(accountID, token string) {
-	s.mu.Lock()
-	if wh, ok := s.deployWatchCancels[accountID]; ok && wh.token == token {
-		if wh.cancel != nil {
-			wh.cancel()
-		}
-		delete(s.deployWatchCancels, accountID)
-	}
-	s.mu.Unlock()
+	s.clearHandleIfToken(s.deployWatchCancels, accountID, token)
 }
 
 func (s *Service) startDeployProgressWatcher(accountID string) {
@@ -972,20 +927,22 @@ func (s *Service) startDeployProgressWatcher(accountID string) {
 	}()
 }
 
-func (s *Service) launchVideoDeployFlow(acc core.AccountProfile) {
-	s.launchVideoDeployFlowWithEnv(acc, nil)
+type builtinDeploySpec struct {
+	alreadyRunningToast string
+	initUnit            string
+	initDetail          string
+	initSession         func(rt *core.AccountRuntimeState)
+	mountStartToast     string
+	onDriveMounted      func(rt *core.AccountRuntimeState, mounted bool, reason string) string
+	beforePush          func(flowCtx context.Context, flowToken, expectedEndpoint string, mounted bool) bool
+	script              string
+	buildEnv            func() map[string]string
+	readyUnit           string
+	readyDetail         string
+	readyToast          string
 }
 
-func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
-	envVars, err := core.BuildDeployEnv(acc)
-	if err != nil {
-		s.ShowToast(err.Error())
-		return
-	}
-	for k, v := range extraEnv {
-		envVars[k] = v
-	}
-
+func (s *Service) launchBuiltinDeployFlow(acc core.AccountProfile, extraEnv map[string]string, spec builtinDeploySpec) {
 	s.mu.Lock()
 	cur := s.Runtime[acc.ID]
 	if !cur.Phase.IsRunning() {
@@ -994,18 +951,14 @@ func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv
 	}
 	if cur.DeployRunning {
 		s.mu.Unlock()
-		s.ShowToast("云端正在自动部署中，可点「查看日志」跟踪实时进度")
+		s.ShowToast(spec.alreadyRunningToast)
 		return
 	}
 	expectedEndpoint := cur.ActiveEndpoint
 	flowToken := uuid.New().String()
 	flowCtx, cancelFlow := s.serviceContext()
 	s.cancelDeployFlowLocked(acc.ID)
-	s.deployFlowCancels[acc.ID] = deployWatchHandle{
-		token:    flowToken,
-		endpoint: expectedEndpoint,
-		cancel:   cancelFlow,
-	}
+	s.deployFlowCancels[acc.ID] = deployWatchHandle{token: flowToken, cancel: cancelFlow}
 	cur.DeployRunning = true
 	cur.DeployPreLaunch = true
 	cur.DeployFailed = false
@@ -1014,169 +967,13 @@ func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv
 	cur.DeployStartingUntil = time.Now().Add(120 * time.Second)
 	cur.WorkloadMetricLabel = "正在部署"
 	cur.WorkloadMetricValue = "5%"
-	cur.WorkloadMetricUnit = "准备环境"
+	cur.WorkloadMetricUnit = spec.initUnit
 	initRatio := 0.05
 	cur.WorkloadMetricRatio = &initRatio
-	if acc.UseGoogleDrive {
-		cur.WorkloadDetail = "正在检查并挂载 Google Drive…"
-	} else {
-		cur.WorkloadDetail = fmt.Sprintf("正在向云端发送 %s 部署脚本…", acc.H3Variant.DisplayName())
-	}
+	cur.WorkloadDetail = spec.initDetail
 	cur.AutoOpenedEndpoint = ""
-	cur.SessionIsVideoComfy = true
 	cur.SessionLocked = true
-	cur.SessionRecipe = acc.DeployRecipe
-	cur.SessionH3Variant = acc.H3Variant
-	cur.SessionWorkloadKind = core.WorkloadVideo
-	cur.SessionEnableLLM = false
-	if cur.SessionIdleTimeoutMin < 5 {
-		cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(acc)
-	}
-	s.Runtime[acc.ID] = cur
-	s.mu.Unlock()
-	defer s.clearDeployFlowIfToken(acc.ID, flowToken)
-	s.notifyUI()
-
-	if acc.UseGoogleDrive {
-		s.ShowToast("正在挂载 Google Drive（复用模型并自动存成片）…")
-		mounted, reason := s.runInteractiveDriveMountWithPrompt(flowCtx, acc, flowToken, expectedEndpoint, false)
-		s.mu.Lock()
-		stillValid := s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) && flowCtx.Err() == nil
-		if !stillValid {
-			s.mu.Unlock()
-			return
-		}
-		if !mounted {
-			if reason == "" {
-				reason = "Google Drive 暂未完成授权，先直接云端运行（成片请记得保存）"
-			}
-			if st, ok := s.Runtime[acc.ID]; ok {
-				st.DriveMountedKnown = true
-				st.DriveActuallyMounted = false
-				st.EffectiveOutputDir = "/content/output"
-				st.WorkloadDetail = reason
-				s.Runtime[acc.ID] = st
-			}
-			s.mu.Unlock()
-			s.notifyUI()
-			s.ShowToast(reason)
-		} else {
-			if st, ok := s.Runtime[acc.ID]; ok {
-				st.DriveMountedKnown = true
-				st.DriveActuallyMounted = true
-				st.WatchdogDeferredForTempOutputs = false
-				if acc.DriveOutputDir != "" {
-					st.EffectiveOutputDir = acc.DriveOutputDir
-				}
-				s.Runtime[acc.ID] = st
-			}
-			s.mu.Unlock()
-			s.notifyUI()
-		}
-	}
-
-	s.mu.Lock()
-	if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) || flowCtx.Err() != nil {
-		s.mu.Unlock()
-		return
-	}
-	if st, ok := s.Runtime[acc.ID]; ok {
-		st.WorkloadMetricValue = "8%"
-		st.WorkloadMetricUnit = "推送脚本"
-		r8 := 0.08
-		st.WorkloadMetricRatio = &r8
-		st.WorkloadDetail = fmt.Sprintf("正在向云端推送 %s 自动安装脚本…", recipeLabelForSession(acc, false))
-		s.Runtime[acc.ID] = st
-	}
-	s.mu.Unlock()
-	s.notifyUI()
-
-	if err := s.Engine.StartBuiltinDeployScript(flowCtx, acc, templates.ComfyUIDeployScript, envVars); err != nil {
-		s.handleDeployPushFailure(acc, flowToken, expectedEndpoint, flowCtx, err)
-		return
-	}
-
-	s.mu.Lock()
-	if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) {
-		s.mu.Unlock()
-		return
-	}
-	cur = s.Runtime[acc.ID]
-	cur.DeployPreLaunch = false
-	cur.DeployRunning = true
-	cur.DeployFailed = false
-	cur.DeployError = ""
-	cur.DeployStartingUntil = time.Now().Add(20 * time.Second)
-	cur.WorkloadMetricLabel = "正在部署"
-	cur.WorkloadMetricValue = "10%"
-	cur.WorkloadMetricUnit = "准备中"
-	ratio := 0.10
-	cur.WorkloadMetricRatio = &ratio
-	cur.WorkloadDetail = fmt.Sprintf("已启动云端部署 %s，正在安装环境…", recipeLabelForSession(acc, false))
-	cur.AutoOpenedEndpoint = ""
-	cur.SessionIsVideoComfy = true
-	cur.SessionLocked = true
-	cur.SessionRecipe = acc.DeployRecipe
-	cur.SessionH3Variant = acc.H3Variant
-	cur.SessionWorkloadKind = core.WorkloadVideo
-	cur.SessionEnableLLM = false
-	if cur.SessionIdleTimeoutMin < 5 {
-		cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(acc)
-	}
-	s.Runtime[acc.ID] = cur
-	s.mu.Unlock()
-	s.clearDeployFlowIfToken(acc.ID, flowToken)
-	s.notifyUI()
-	s.ShowToast("已把部署脚本送到云端，可直接在主屏看到实时进度或点「查看日志」")
-
-	s.startDeployProgressWatcher(acc.ID)
-}
-
-// launchLLMDeployFlow starts an OpenAI/Anthropic-compatible llama.cpp proxy:
-// prefers a user's custom Drive script when present, otherwise pushes the built-in generic LLMProxyScript.
-func (s *Service) launchLLMDeployFlow(acc core.AccountProfile) {
-	s.launchLLMDeployFlowWithEnv(acc, nil)
-}
-
-func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
-	s.mu.Lock()
-	cur := s.Runtime[acc.ID]
-	if !cur.Phase.IsRunning() {
-		s.mu.Unlock()
-		return
-	}
-	if cur.DeployRunning {
-		s.mu.Unlock()
-		s.ShowToast("大模型服务正在部署中，可点「查看日志」跟踪实时进度")
-		return
-	}
-	expectedEndpoint := cur.ActiveEndpoint
-	flowToken := uuid.New().String()
-	flowCtx, cancelFlow := s.serviceContext()
-	s.cancelDeployFlowLocked(acc.ID)
-	s.deployFlowCancels[acc.ID] = deployWatchHandle{
-		token:    flowToken,
-		endpoint: expectedEndpoint,
-		cancel:   cancelFlow,
-	}
-	cur.DeployRunning = true
-	cur.DeployPreLaunch = true
-	cur.DeployFailed = false
-	cur.DeployError = ""
-	cur.DeployNotifiedFailEndpoint = ""
-	cur.DeployStartingUntil = time.Now().Add(120 * time.Second)
-	cur.WorkloadMetricLabel = "正在部署"
-	cur.WorkloadMetricValue = "5%"
-	cur.WorkloadMetricUnit = "大模型代理"
-	r5 := 0.05
-	cur.WorkloadMetricRatio = &r5
-	cur.WorkloadDetail = "正在准备云端大模型代理环境…"
-	cur.AutoOpenedEndpoint = ""
-	cur.SessionIsVideoComfy = false
-	cur.SessionLocked = true
-	cur.SessionRecipe = core.RecipeLLMProxy
-	cur.SessionWorkloadKind = core.WorkloadLLM
-	cur.SessionEnableLLM = true
+	spec.initSession(&cur)
 	if cur.SessionIdleTimeoutMin < 5 {
 		cur.SessionIdleTimeoutMin = core.EffectiveIdleTimeoutMinutes(acc)
 	}
@@ -1187,66 +984,40 @@ func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv m
 
 	mounted := false
 	if acc.UseGoogleDrive {
+		if spec.mountStartToast != "" {
+			s.ShowToast(spec.mountStartToast)
+		}
 		var reason string
 		mounted, reason = s.runInteractiveDriveMountWithPrompt(flowCtx, acc, flowToken, expectedEndpoint, false)
 		s.mu.Lock()
-		stillValid := s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) && flowCtx.Err() == nil
-		if !stillValid {
+		if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) || flowCtx.Err() != nil {
 			s.mu.Unlock()
 			return
 		}
+		var mountToast string
 		if st, ok := s.Runtime[acc.ID]; ok {
 			st.DriveMountedKnown = true
 			st.DriveActuallyMounted = mounted
+			mountToast = spec.onDriveMounted(&st, mounted, reason)
 			s.Runtime[acc.ID] = st
+		} else {
+			var dummy core.AccountRuntimeState
+			mountToast = spec.onDriveMounted(&dummy, mounted, reason)
 		}
 		s.mu.Unlock()
 		s.notifyUI()
-		if !mounted && reason != "" {
-			s.ShowToast(reason)
+		if mountToast != "" {
+			s.ShowToast(mountToast)
 		}
 	}
 
-	// If user placed a custom start_server.sh on Drive, honor it first.
-	customScript := strings.TrimSpace(acc.DriveScriptPath)
-	if mounted && customScript != "" && s.Engine.RemoteFileExists(flowCtx, acc, customScript) {
-		ok, _, errMsg := s.Engine.RunDriveStartScriptWithEnv(flowCtx, acc, extraEnv)
-		s.mu.Lock()
-		if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) {
-			s.mu.Unlock()
-			return
-		}
-		if st, exists := s.Runtime[acc.ID]; exists {
-			st.DeployPreLaunch = false
-			st.DeployRunning = false
-			st.DeployStartingUntil = time.Time{}
-			if !ok {
-				st.DeployFailed = true
-				st.DeployError = errMsg
-			}
-			s.Runtime[acc.ID] = st
-		}
-		s.mu.Unlock()
-		s.clearDeployFlowIfToken(acc.ID, flowToken)
-		if ok {
-			if key := s.Engine.FetchRemoteAPIKeySafely(context.Background(), acc); key != "" {
-				_ = s.Vault.SaveLLMAPIKey(acc.ID, key)
-			}
-			_ = s.refreshAccount(acc.ID, true)
-			s.SyncAllEnabledClients(acc.ID, true)
-		} else if errMsg != "" {
-			s.ShowToast("远端启动脚本提示：" + errMsg)
-		}
-		s.notifyUI()
+	if spec.beforePush != nil && spec.beforePush(flowCtx, flowToken, expectedEndpoint, mounted) {
 		return
 	}
 
-	// Otherwise launch built-in generic LLM proxy script (zero manual Drive upload required).
-	envVars := core.BuildLLMDeployEnv(acc)
-	for k, v := range extraEnv {
-		envVars[k] = v
-	}
-	if err := s.Engine.StartBuiltinDeployScript(flowCtx, acc, templates.LLMProxyScript, envVars); err != nil {
+	envVars := spec.buildEnv()
+	maps.Copy(envVars, extraEnv)
+	if err := s.Engine.StartBuiltinDeployScript(flowCtx, acc, spec.script, envVars); err != nil {
 		s.handleDeployPushFailure(acc, flowToken, expectedEndpoint, flowCtx, err)
 		return
 	}
@@ -1264,17 +1035,152 @@ func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv m
 	cur.DeployStartingUntil = time.Now().Add(20 * time.Second)
 	cur.WorkloadMetricLabel = "正在部署"
 	cur.WorkloadMetricValue = "10%"
-	cur.WorkloadMetricUnit = "拉取引擎"
-	r10 := 0.10
-	cur.WorkloadMetricRatio = &r10
-	cur.WorkloadDetail = "已推送内置大模型代理脚本，就绪后自动同步客户端…"
+	cur.WorkloadMetricUnit = spec.readyUnit
+	ratio := 0.10
+	cur.WorkloadMetricRatio = &ratio
+	cur.WorkloadDetail = spec.readyDetail
+	cur.AutoOpenedEndpoint = ""
 	s.Runtime[acc.ID] = cur
 	s.mu.Unlock()
 	s.clearDeployFlowIfToken(acc.ID, flowToken)
 	s.notifyUI()
-	s.ShowToast("已启动内置大模型代理部署，可查看主屏进度或日志")
+	s.ShowToast(spec.readyToast)
 
 	s.startDeployProgressWatcher(acc.ID)
+}
+
+func (s *Service) launchVideoDeployFlow(acc core.AccountProfile) {
+	s.launchVideoDeployFlowWithEnv(acc, nil)
+}
+
+func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
+	envVars, err := core.BuildDeployEnv(acc)
+	if err != nil {
+		s.ShowToast(err.Error())
+		return
+	}
+	initDetail := fmt.Sprintf("正在向云端发送 %s 部署脚本…", acc.H3Variant.DisplayName())
+	if acc.UseGoogleDrive {
+		initDetail = "正在检查并挂载 Google Drive…"
+	}
+	s.launchBuiltinDeployFlow(acc, extraEnv, builtinDeploySpec{
+		alreadyRunningToast: "云端正在自动部署中，可点「查看日志」跟踪实时进度",
+		initUnit:            "准备环境",
+		initDetail:          initDetail,
+		initSession: func(rt *core.AccountRuntimeState) {
+			rt.SessionIsVideoComfy = true
+			rt.SessionRecipe = acc.DeployRecipe
+			rt.SessionH3Variant = acc.H3Variant
+			rt.SessionWorkloadKind = core.WorkloadVideo
+			rt.SessionEnableLLM = false
+		},
+		mountStartToast: "正在挂载 Google Drive（复用模型并自动存成片）…",
+		onDriveMounted: func(st *core.AccountRuntimeState, mounted bool, reason string) string {
+			if !mounted {
+				if reason == "" {
+					reason = "Google Drive 暂未完成授权，先直接云端运行（成片请记得保存）"
+				}
+				st.EffectiveOutputDir = "/content/output"
+				st.WorkloadDetail = reason
+				return reason
+			}
+			st.WatchdogDeferredForTempOutputs = false
+			if acc.DriveOutputDir != "" {
+				st.EffectiveOutputDir = acc.DriveOutputDir
+			}
+			return ""
+		},
+		beforePush: func(flowCtx context.Context, flowToken, expectedEndpoint string, _ bool) bool {
+			s.mu.Lock()
+			if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) || flowCtx.Err() != nil {
+				s.mu.Unlock()
+				return true
+			}
+			if st, ok := s.Runtime[acc.ID]; ok {
+				st.WorkloadMetricValue = "8%"
+				st.WorkloadMetricUnit = "推送脚本"
+				r8 := 0.08
+				st.WorkloadMetricRatio = &r8
+				st.WorkloadDetail = fmt.Sprintf("正在向云端推送 %s 自动安装脚本…", recipeLabelForSession(acc, false))
+				s.Runtime[acc.ID] = st
+			}
+			s.mu.Unlock()
+			s.notifyUI()
+			return false
+		},
+		script:      templates.ComfyUIDeployScript,
+		buildEnv:    func() map[string]string { return envVars },
+		readyUnit:   "准备中",
+		readyDetail: fmt.Sprintf("已启动云端部署 %s，正在安装环境…", recipeLabelForSession(acc, false)),
+		readyToast:  "已把部署脚本送到云端，可直接在主屏看到实时进度或点「查看日志」",
+	})
+}
+
+// launchLLMDeployFlow starts an OpenAI/Anthropic-compatible llama.cpp proxy:
+// prefers a user's custom Drive script when present, otherwise pushes the built-in generic LLMProxyScript.
+func (s *Service) launchLLMDeployFlow(acc core.AccountProfile) {
+	s.launchLLMDeployFlowWithEnv(acc, nil)
+}
+
+func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
+	s.launchBuiltinDeployFlow(acc, extraEnv, builtinDeploySpec{
+		alreadyRunningToast: "大模型服务正在部署中，可点「查看日志」跟踪实时进度",
+		initUnit:            "大模型代理",
+		initDetail:          "正在准备云端大模型代理环境…",
+		initSession: func(rt *core.AccountRuntimeState) {
+			rt.SessionIsVideoComfy = false
+			rt.SessionRecipe = core.RecipeLLMProxy
+			rt.SessionWorkloadKind = core.WorkloadLLM
+			rt.SessionEnableLLM = true
+		},
+		onDriveMounted: func(_ *core.AccountRuntimeState, mounted bool, reason string) string {
+			if !mounted {
+				return reason
+			}
+			return ""
+		},
+		beforePush: func(flowCtx context.Context, flowToken, expectedEndpoint string, mounted bool) bool {
+			// If user placed a custom start_server.sh on Drive, honor it first.
+			customScript := strings.TrimSpace(acc.DriveScriptPath)
+			if !mounted || customScript == "" || !s.Engine.RemoteFileExists(flowCtx, acc, customScript) {
+				return false
+			}
+			ok, _, errMsg := s.Engine.RunDriveStartScriptWithEnv(flowCtx, acc, extraEnv)
+			s.mu.Lock()
+			if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) {
+				s.mu.Unlock()
+				return true
+			}
+			if st, exists := s.Runtime[acc.ID]; exists {
+				st.DeployPreLaunch = false
+				st.DeployRunning = false
+				st.DeployStartingUntil = time.Time{}
+				if !ok {
+					st.DeployFailed = true
+					st.DeployError = errMsg
+				}
+				s.Runtime[acc.ID] = st
+			}
+			s.mu.Unlock()
+			s.clearDeployFlowIfToken(acc.ID, flowToken)
+			if ok {
+				if key := s.Engine.FetchRemoteAPIKeySafely(context.Background(), acc); key != "" {
+					_ = s.Vault.SaveLLMAPIKey(acc.ID, key)
+				}
+				_ = s.refreshAccount(acc.ID, true)
+				s.SyncAllEnabledClients(acc.ID, true)
+			} else if errMsg != "" {
+				s.ShowToast("远端启动脚本提示：" + errMsg)
+			}
+			s.notifyUI()
+			return true
+		},
+		script:      templates.LLMProxyScript,
+		buildEnv:    func() map[string]string { return core.BuildLLMDeployEnv(acc) },
+		readyUnit:   "拉取引擎",
+		readyDetail: "已推送内置大模型代理脚本，就绪后自动同步客户端…",
+		readyToast:  "已启动内置大模型代理部署，可查看主屏进度或日志",
+	})
 }
 
 func (s *Service) handleDeployPushFailure(acc core.AccountProfile, flowToken, expectedEndpoint string, flowCtx context.Context, err error) {
@@ -1354,13 +1260,12 @@ func (s *Service) RefreshDeployLog(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		s.mu.Lock()
-		cur := s.Runtime[accountID]
-		cur.DeployLogLoading = false
-		cur.DeployLogTail = "当前机器未运行。开机并部署后可在这里实时查看云端安装进度与日志。"
-		s.Runtime[accountID] = cur
-		s.mu.Unlock()
-		s.notifyUI()
+		s.mutateAndNotify(func() {
+			cur := s.Runtime[accountID]
+			cur.DeployLogLoading = false
+			cur.DeployLogTail = "当前机器未运行。开机并部署后可在这里实时查看云端安装进度与日志。"
+			s.Runtime[accountID] = cur
+		})
 		return
 	}
 	s.mu.Lock()
@@ -1376,17 +1281,16 @@ func (s *Service) RefreshDeployLog(accountID string) {
 
 	go func() {
 		text, err := s.Engine.FetchDeployLogTail(context.Background(), acc, 80)
-		s.mu.Lock()
-		st := s.Runtime[accountID]
-		st.DeployLogLoading = false
-		if err != nil {
-			st.DeployLogTail = "拉取云端日志失败：" + err.Error()
-		} else {
-			st.DeployLogTail = text
-		}
-		s.Runtime[accountID] = st
-		s.mu.Unlock()
-		s.notifyUI()
+		s.mutateAndNotify(func() {
+			st := s.Runtime[accountID]
+			st.DeployLogLoading = false
+			if err != nil {
+				st.DeployLogTail = "拉取云端日志失败：" + err.Error()
+			} else {
+				st.DeployLogTail = text
+			}
+			s.Runtime[accountID] = st
+		})
 	}()
 }
 

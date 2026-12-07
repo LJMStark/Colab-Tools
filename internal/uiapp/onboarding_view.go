@@ -44,13 +44,9 @@ func (m *MainUI) renderOnboarding(c *ui.Context, pal Palette) {
 					for i, title := range steps {
 						stepNum := i + 1
 						active := step == stepNum
-						bg := pal.RecessedBg
-						border := pal.RecessedBorder
-						fg := pal.TextMuted
+						bg, border, fg, ledCol, ledSz := pal.RecessedBg, pal.RecessedBorder, pal.TextMuted, pal.TextFaint, float32(10)
 						if active {
-							bg = WithAlpha(pal.Amber, 0.11)
-							border = WithAlpha(pal.Amber, 0.58)
-							fg = pal.TextPrimary
+							bg, border, fg, ledCol, ledSz = WithAlpha(pal.Amber, 0.11), WithAlpha(pal.Amber, 0.58), pal.TextPrimary, pal.Amber, 12
 						}
 						el := ui.Row(c).FillWidth().Padding(10, 14).Radius(11).Background(bg).Border(1, border).Justify(ui.Center).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).OnClick(func() {
 							m.Svc.SetOnboardingStep(stepNum)
@@ -61,11 +57,7 @@ func (m *MainUI) renderOnboarding(c *ui.Context, pal Palette) {
 							el.InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow)
 						}
 						el.Children(func() {
-							if active {
-								DrawPrecisionLED(c, pal.Amber, 12)
-							} else {
-								DrawPrecisionLED(c, pal.TextFaint, 10)
-							}
+							DrawPrecisionLED(c, ledCol, ledSz)
 							ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(fg)
 						})
 					}
@@ -80,11 +72,28 @@ func (m *MainUI) renderOnboarding(c *ui.Context, pal Palette) {
 		})
 	}
 
-	if m.PreviewMode {
-		content()
-	} else {
-		ui.Scroll(c).FillWidth().Grow(1).Children(content)
-	}
+	scrollUnlessPreview(c, m.PreviewMode, content)
+}
+
+func onboardingCardHeader(c *ui.Context, pal Palette, title, subtitle string, rightFn func()) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Grow(1).Gap(3).Children(func() {
+			ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
+			ui.Text(c, subtitle).FontSize(12.5).TextColor(pal.TextMuted)
+		})
+		if rightFn != nil {
+			rightFn()
+		}
+	})
+	ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+}
+
+func recessedRow(c *ui.Context, pal Palette, padV, padH, gap float32, fn func()) {
+	ui.Row(c).FillWidth().Padding(padV, padH).Radius(12).
+		Background(pal.RecessedBg).
+		Border(1, pal.RecessedBorder).
+		InsetShadow(0, 1, 2, 0, pal.RecessedInnerShadow).
+		AlignItems(ui.Center).Gap(gap).Children(fn)
 }
 
 func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
@@ -93,11 +102,7 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 	accounts := m.Svc.AccountsSnapshot()
 
 	SectionCard(c, pal, "", "", func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "本机运行环境体检").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "Colab Tools 完全基于 Google 官方 google-colab-cli 驱动，不私自绕过任何官方接口。").FontSize(12.5).TextColor(pal.TextMuted)
-			})
+		onboardingCardHeader(c, pal, "本机运行环境体检", "Colab Tools 完全基于 Google 官方 google-colab-cli 驱动，不私自绕过任何官方接口。", func() {
 			lbl := "重新体检"
 			if vs.IsCheckingEnv {
 				lbl = "检测中…"
@@ -107,21 +112,13 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 			})
 		})
 
-		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
-
-		cliDetail := "未检测到 colab 命令，可点击下方按钮自动为你安装"
+		cliDetail := ""
 		if env.RecommendedMethod == doctor.MethodWSLRetry {
 			cliDetail = "Ubuntu 恢复正常后，重新体检即可继续检查 Google Colab 工具"
 		} else if env.RecommendedMethod.ManualOnly() {
 			cliDetail = "完成下方 Ubuntu 设置后即可安装 Google Colab 工具"
-		} else if vs.CLIInstalled {
-			ver := ""
-			if env.ColabVersion != "" {
-				ver = " v" + env.ColabVersion
-			}
-			cliDetail = fmt.Sprintf("已安装%s · %s", ver, env.ColabPath)
-		} else if env.ColabBrokenReason != "" {
-			cliDetail = env.ColabBrokenReason
+		} else {
+			cliDetail = formatCLIStatusDetail(vs.CLIInstalled, env, "已安装", "未检测到 colab 命令，可点击下方按钮自动为你安装")
 		}
 		m.doctorRow(c, pal, "官方 google-colab-cli", vs.CLIInstalled, cliDetail)
 
@@ -147,7 +144,7 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 				ui.Text(c, env.RecommendedMethod.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
 
 				if env.RecommendedMethod != doctor.MethodWSLRetry {
-					ui.Column(c).FillWidth().Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
+					subtlePanel(c, pal, 12, 12, 9, func() {
 						ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
 					})
 					if runtime.GOOS == "windows" && !env.RecommendedMethod.ManualOnly() {
@@ -155,10 +152,10 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 					}
 				}
 				if env.DiagnosticDetail != "" {
-					ui.Column(c).FillWidth().Gap(4).Padding(12).Radius(9).Background(pal.SubtleBg).Border(1, pal.SubtleBorder).Children(func() {
+					subtlePanel(c, pal, 12, 12, 9, func() {
 						ui.Text(c, "诊断详情").FontSize(12.5).FontWeight(600).TextColor(pal.TextMuted)
 						ui.Text(c, env.DiagnosticDetail).FontSize(12).TextColor(pal.TextMuted)
-					})
+					}).Gap(4)
 				}
 
 				if env.RecommendedMethod.RequiresRemoteScriptConsent() {
@@ -218,16 +215,11 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 						m.Svc.CompleteOnboarding()
 					})
 				} else {
-					SmallActionButton(c, pal, "导入终端已登账号并进入", nil, vs.IsImportingDefault, func() {
-						go func() {
-							if m.Svc.TryImportSystemDefaultAccount() {
-								m.Svc.CompleteOnboarding()
-							} else {
-								m.Svc.ShowToast("未检测到终端默认 colab 登录，请点击下一步完成 Google 授权")
-								m.Svc.SetOnboardingStep(2)
-							}
-						}()
-					})
+					m.importDefaultAccountButton(c, pal, "导入终端已登账号并进入", vs.IsImportingDefault,
+						"未检测到终端默认 colab 登录，请点击下一步完成 Google 授权",
+						func() { m.Svc.CompleteOnboarding() },
+						func() { m.Svc.SetOnboardingStep(2) },
+					)
 					PillButton(c, pal, "下一步：绑定 Google 账号 →", true, false, func() {
 						m.Svc.SetOnboardingStep(2)
 					})
@@ -238,11 +230,7 @@ func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
 }
 
 func (m *MainUI) doctorRow(c *ui.Context, pal Palette, title string, ok bool, detail string) {
-	ui.Row(c).FillWidth().Padding(12, 14).Radius(12).
-		Background(pal.RecessedBg).
-		Border(1, pal.RecessedBorder).
-		InsetShadow(0, 1, 2, 0, pal.RecessedInnerShadow).
-		AlignItems(ui.Center).Gap(12).Children(func() {
+	recessedRow(c, pal, 12, 14, 12, func() {
 		dotCol := pal.Amber
 		badgeText := "待完成"
 		if ok {
@@ -262,42 +250,26 @@ func (m *MainUI) onboardingStep2Accounts(c *ui.Context, pal Palette) {
 	vs := m.Svc.ViewState()
 	accounts := m.Svc.AccountsSnapshot()
 	SectionCard(c, pal, "", "", func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "绑定你的第一个 Google Colab 账号").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
-				ui.Text(c, "凭证保存在本机系统凭据库。绑定后即可查看邮箱、余额与可用显卡。").FontSize(12.5).TextColor(pal.TextMuted)
-			})
-			SmallActionButton(c, pal, "自动导入终端已登账号", nil, !vs.CLIInstalled || vs.IsImportingDefault, func() {
-				go func() {
-					if !m.Svc.TryImportSystemDefaultAccount() {
-						m.Svc.ShowToast("未检测到终端默认 colab 登录，请用下方按钮走官方授权")
-					}
-				}()
-			})
+		onboardingCardHeader(c, pal, "绑定你的第一个 Google Colab 账号", "凭证保存在本机系统凭据库。绑定后即可查看邮箱、余额与可用显卡。", func() {
+			m.importDefaultAccountButton(c, pal, "自动导入终端已登账号", !vs.CLIInstalled || vs.IsImportingDefault,
+				"未检测到终端默认 colab 登录，请用下方按钮走官方授权", nil, nil)
 		})
-
-		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 
 		if len(accounts) > 0 {
 			for _, acc := range accounts {
 				rt := m.Svc.StateFor(acc.ID)
-				ui.Row(c).FillWidth().Padding(12).Radius(12).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).InsetShadow(0, 1, 2, 0, pal.RecessedInnerShadow).AlignItems(ui.Center).Gap(10).Children(func() {
+				recessedRow(c, pal, 12, 12, 10, func() {
 					DrawPrecisionLED(c, AccountTagColor(pal, acc.ColorTag), 13)
 					ui.Column(c).Grow(1).Gap(2).Children(func() {
 						ui.Textf(c, "%s · %s", acc.DisplayName, acc.DisplayTierBadge()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-						email := acc.Email
-						if email == "" {
-							email = "本机已登录的 Google 账号"
-						}
-						ui.Textf(c, "%s · 可用显卡：%s", email, acc.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
+						ui.Textf(c, "%s · 可用显卡：%s", accountEmailOrFallback(acc), acc.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
 					})
 					balTxt := "读取中…"
 					if rt.LastUsageFetchAt != nil {
 						balTxt = fmt.Sprintf("%s CU", core.FormatCU(rt.CUBalance))
 					}
 					ui.Text(c, balTxt).FontSize(14).FontWeight(600).FontFeatures("tnum").TextColor(pal.TextPrimary)
-					e := pal.Emerald
-					StatusPill(c, pal, &e, "已绑定")
+					StatusPill(c, pal, &pal.Emerald, "已绑定")
 				})
 			}
 			ui.Row(c).FillWidth().Padding(6, 0, 0, 0).Children(func() {

@@ -3,6 +3,13 @@
 All notable changes to **Colab Tools** are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.36] - 2026-12-07
+
+### Refactored & Fixed
+- **全库保功能精简与去重（净减 2,268 行）**：清理 0 引用死代码与未使用主题字段；将 `internal/core` 硬件/套餐/排队分类改为表驱动并共享原子写盘 helper；合并 `internal/app` 视频与大模型部署流、隧道/更新暂存清理与看门狗状态收口；抽取 `internal/uiapp` 通用横幅、弹窗遮罩、设置行与客户端同步行组件；精简 `internal/colab` 嵌入式 Python、`internal/updater` plist/替换脚本、`internal/integrations`、`internal/runner`、`internal/doctor`、`internal/vault`、`main.go` 及内置部署模板脚本（保留 macOS 与 Windows/WSL2 全部功能与测试契约）。
+- **修复多处隐性并发与性能问题**：消除 `saveSettings` 17 次锁内无效深拷贝、修复 `URLOpener` 与 `ensureLocalComfyPort` 无锁读、移除 `performUpdateInstall` 多余解锁重加锁窗口、预编译 `ClassifyProvisionFailure` 502/504 正则表达式、合并 `SyncAllEnabledClients` 三次加锁并消除配置备份二次读盘；修复 `HistoryStore.AddRecord` 在会话结束时剥离全部运行中崩溃恢复字段。
+- **强化仓库不变量测试与 CI 门禁**：补充版本/Bundle ID 同步、零 CGO 与分层约束、云端命令路由、即时模式 UI 边界、`Service` 锁安全、`Session*` 锁定字段一致性、嵌入式 Python 语法与 Shell 脚本契约检查，CI 同步启用 `mygo vet` 与 Windows 跨平台 `go vet`。
+
 ## [0.3.35] - 2026-12-02
 
 ### Bug Fixes

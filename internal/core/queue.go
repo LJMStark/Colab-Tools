@@ -25,21 +25,12 @@ const (
 	QueueMaxRetryAfterCooldown   = 2 * time.Hour
 	QueueSessionReuseWindow      = 5 * time.Minute
 	QueueUsageReuseWindow        = 15 * time.Minute
-	QueuePreSubmitRetryMax       = 2
 )
 
 var (
 	QueuePreSubmitRetryDelays     = []time.Duration{15 * time.Second, 45 * time.Second}
 	QueueUncertainReconcileDelays = []time.Duration{0, 30 * time.Second, 90 * time.Second}
 )
-
-// QueueRoundBaseDelays is retained for legacy inspection; active backoff uses bounded uniform sprint/standard windows.
-var QueueRoundBaseDelays = []time.Duration{
-	60 * time.Second,
-	90 * time.Second,
-	180 * time.Second,
-	180 * time.Second,
-}
 
 type ProvisionOutcomeKind string
 
@@ -54,8 +45,6 @@ const (
 	OutcomePreSubmitError     ProvisionOutcomeKind = "pre_submit_error"
 	OutcomeUncertain          ProvisionOutcomeKind = "uncertain"
 	OutcomeRateLimited        ProvisionOutcomeKind = "rate_limited"
-	// OutcomeCircuitBroken is kept as an alias for OutcomeRateLimited (true rate-limit / abuse block only).
-	OutcomeCircuitBroken ProvisionOutcomeKind = OutcomeRateLimited
 )
 
 type ProvisionOutcome struct {
@@ -113,45 +102,7 @@ func SavePendingProvisions(path string, items map[string]PendingProvision) error
 		}
 		return nil
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(items, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".pending_provision-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return writeJSONAtomic(path, ".pending_provision-*.tmp", items, true)
 }
 
 // ValidateProvisionProxyURL validates an optional fixed proxy URL scoped strictly to `colab new`.
@@ -211,11 +162,6 @@ func RedactProxyInText(text, rawProxy string) string {
 	return out
 }
 
-// SanitizedQueueTargets filters and deduplicates against legal subscription tier while preserving user priority order.
-func SanitizedQueueTargets(selected []AcceleratorOption, tier SubscriptionTier) []AcceleratorOption {
-	return SanitizedQueueTargetsWithAllowed(selected, tier.QueueableAccelerators())
-}
-
 // SanitizedQueueTargetsWithAllowed filters and deduplicates against an explicit allowed accelerator pool.
 func SanitizedQueueTargetsWithAllowed(selected, allowed []AcceleratorOption) []AcceleratorOption {
 	seen := make(map[AcceleratorOption]bool, len(selected))
@@ -267,10 +213,6 @@ func QueueTargetsForRoundWithAllowed(
 	return base
 }
 
-func EligibleFallbackTargets(excluding []AcceleratorOption, tier SubscriptionTier) []AcceleratorOption {
-	return EligibleFallbackTargetsWithAllowed(excluding, tier.QueueableAccelerators())
-}
-
 func EligibleFallbackTargetsWithAllowed(excluding, allowed []AcceleratorOption) []AcceleratorOption {
 	primary := SanitizedQueueTargetsWithAllowed(excluding, allowed)
 	var out []AcceleratorOption
@@ -283,9 +225,6 @@ func EligibleFallbackTargetsWithAllowed(excluding, allowed []AcceleratorOption) 
 }
 
 func DefaultFallbackTarget(excluding []AcceleratorOption, tier SubscriptionTier) AcceleratorOption {
-	if tier == TierFree {
-		return AccT4
-	}
 	return DefaultFallbackTargetWithAllowed(excluding, tier.QueueableAccelerators())
 }
 
@@ -294,18 +233,16 @@ func DefaultFallbackTargetWithAllowed(excluding, allowed []AcceleratorOption) Ac
 		return AccT4
 	}
 	candidates := EligibleFallbackTargetsWithAllowed(excluding, allowed)
-	if slices.Contains(candidates, AccL4) {
-		return AccL4
-	}
-	if slices.Contains(candidates, AccT4) {
-		return AccT4
+	for _, pref := range []AcceleratorOption{AccL4, AccT4} {
+		if slices.Contains(candidates, pref) {
+			return pref
+		}
 	}
 	// Never pick high-cost cards (H100/G4/A100) as a fallback when L4/T4 are already present or excluded.
-	if slices.Contains(allowed, AccT4) {
-		return AccT4
-	}
-	if slices.Contains(allowed, AccL4) {
-		return AccL4
+	for _, pref := range []AcceleratorOption{AccT4, AccL4} {
+		if slices.Contains(allowed, pref) {
+			return pref
+		}
 	}
 	if len(allowed) > 0 {
 		return allowed[len(allowed)-1]
@@ -321,62 +258,33 @@ func EffectivePersistentHours(acc AccountProfile) int {
 	return clampInt(acc.QueuePersistentMaxHours, 1, 24)
 }
 
+var (
+	standardQueueWindows   = [][2]float64{{30, 60}, {60, 90}, {90, 180}}
+	persistentQueueWindows = [][2]float64{{30, 60}, {60, 90}, {90, 180}, {240, 360}}
+)
+
 // NextQueueDelay computes bounded uniform sprint/standard backoff delay (30-60s -> 60-90s -> 90-180s),
 // returning (0, false) when attempt caps or total wait budget (including one full provision attempt) are exhausted.
 func NextQueueDelay(completedAttempts int, startedAt, now time.Time, unitRandom float64) (time.Duration, bool) {
-	if completedAttempts < 1 || completedAttempts >= QueueMaxAttempts {
-		return 0, false
-	}
-	r := math.Min(1.0, math.Max(0.0, unitRandom))
-	var minSec, maxSec float64
-	switch completedAttempts {
-	case 1:
-		minSec, maxSec = 30.0, 60.0
-	case 2:
-		minSec, maxSec = 60.0, 90.0
-	default:
-		minSec, maxSec = 90.0, 180.0
-	}
-	delaySec := math.Round(minSec + r*(maxSec-minSec))
-	elapsed := now.Sub(startedAt).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
-	}
-	if elapsed+delaySec+QueueMinProvisionBudget.Seconds() > QueueMaxTotalWait.Seconds() {
-		return 0, false
-	}
-	return time.Duration(delaySec) * time.Second, true
+	return NextQueueDelayForMode(completedAttempts, startedAt, now, unitRandom, false, 0)
 }
 
 // NextQueueDelayForMode 根据标准模式或持续守候模式计算下一轮排队退避时间。
 // 前两轮自动冲刺（30-60s / 60-90s），第 3 轮后 90-180s；持续守候第 4 轮起进入 4-6 分钟区间。
 // 休眠唤醒后只检查实际总经过时长 elapsed，不补发积压请求。
 func NextQueueDelayForMode(completedAttempts int, startedAt, now time.Time, unitRandom float64, persistent bool, maxHours int) (time.Duration, bool) {
-	if !persistent {
-		return NextQueueDelay(completedAttempts, startedAt, now, unitRandom)
-	}
-	if completedAttempts < 1 {
+	if completedAttempts < 1 || (!persistent && completedAttempts >= QueueMaxAttempts) {
 		return 0, false
 	}
-	r := math.Min(1.0, math.Max(0.0, unitRandom))
-	var minSec, maxSec float64
-	switch completedAttempts {
-	case 1:
-		minSec, maxSec = 30.0, 60.0
-	case 2:
-		minSec, maxSec = 60.0, 90.0
-	case 3:
-		minSec, maxSec = 90.0, 180.0
-	default:
-		// 第 4 轮及之后：采用 4~6 分钟/轮（240s..360s）均匀随机间隔
-		minSec, maxSec = 240.0, 360.0
+	windows, maxWait := standardQueueWindows, QueueMaxTotalWait
+	if persistent {
+		windows = persistentQueueWindows
+		maxWait = time.Duration(clampInt(maxHours, 1, 24)) * time.Hour
 	}
-	delaySec := math.Round(minSec + r*(maxSec-minSec))
-	maxWait := time.Duration(clampInt(maxHours, 1, 24)) * time.Hour
-	elapsed := now.Sub(startedAt).Seconds()
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	w := windows[min(completedAttempts-1, len(windows)-1)]
+	r := min(1.0, max(0.0, unitRandom))
+	delaySec := math.Round(w[0] + r*(w[1]-w[0]))
+	elapsed := max(0.0, now.Sub(startedAt).Seconds())
 	if elapsed+delaySec+QueueMinProvisionBudget.Seconds() > maxWait.Seconds() {
 		return 0, false
 	}
@@ -385,18 +293,24 @@ func NextQueueDelayForMode(completedAttempts int, startedAt, now time.Time, unit
 
 // InterTargetDelay returns a 5-10s uniform pause between distinct targets or high-RAM -> standard-RAM fallback within one round.
 func InterTargetDelay(unitRandom float64) time.Duration {
-	r := math.Min(1.0, math.Max(0.0, unitRandom))
+	r := min(1.0, max(0.0, unitRandom))
 	return time.Duration(math.Round(5.0+r*5.0)) * time.Second
+}
+
+func compileHTTPStatusRe(codes, phrases string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()` + codes + `\b|` + phrases)
 }
 
 var (
 	retryAfterSecRe = regexp.MustCompile(`(?i)['"]?retry-after['"]?\s*[:=]\s*['"]?(\d+)['"]?`)
-	http429Re       = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()429\b|\b429\s+too\s+many`)
-	http401403Re    = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()(?:401|403)\b|\b401\s+unauthorized\b|\b403\s+forbidden\b`)
-	http412Re       = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()412\b|\b412\s+precondition\b`)
-	http400Re       = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()400\b|\b400\s+bad\s+request\b`)
-	http502504Re    = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()(?:502|504)\b|\b502\s+bad\s+gateway\b|\b504\s+gateway\s+timeout\b`)
-	http503Re       = regexp.MustCompile(`(?i)(?:http(?:/[0-9.]+)?\s+|status(?:\s+code)?[:=\s]+|\()503\b|\b503\s+service\s+unavailable\b`)
+	http429Re       = compileHTTPStatusRe(`429`, `\b429\s+too\s+many`)
+	http401403Re    = compileHTTPStatusRe(`(?:401|403)`, `\b401\s+unauthorized\b|\b403\s+forbidden\b`)
+	http412Re       = compileHTTPStatusRe(`412`, `\b412\s+precondition\b`)
+	http400Re       = compileHTTPStatusRe(`400`, `\b400\s+bad\s+request\b`)
+	http502504Re    = compileHTTPStatusRe(`(?:502|504)`, `\b502\s+bad\s+gateway\b|\b504\s+gateway\s+timeout\b`)
+	http503Re       = compileHTTPStatusRe(`503`, `\b503\s+service\s+unavailable\b`)
+	word502Re       = regexp.MustCompile(`(?i)\b502\b`)
+	word504Re       = regexp.MustCompile(`(?i)\b504\b`)
 )
 
 // stripSessionBannerLines removes benign CLI progress lines containing user session names
@@ -453,152 +367,79 @@ func SanitizeRawErrorSnippet(stdout, stderr string) string {
 	return pick(stdout)
 }
 
+type provisionFailureRule struct {
+	re       *regexp.Regexp
+	keywords []string
+	kind     ProvisionOutcomeKind
+	code     string
+	msg      string
+	withTgt  bool
+}
+
+var provisionFailureRules = []provisionFailureRule{
+	{http412Re, []string{"precondition failed", "too many assignments", "allocation refused"}, OutcomePrecondition412, "412", "Google 暂时拒绝了 %s 申请（可能已有运行中机器，或该卡暂时满载）", true},
+	{http400Re, []string{"backend rejected accelerator", "not have quota or entitlement", "bad request"}, OutcomeUnsupportedTier400, "400", "当前账号暂不支持或暂无 %s 配额，将自动改试下一张卡", true},
+	// Explicit capacity exhaustion: server definitively rejected allocation (0 VMs created).
+	{http503Re, []string{"service unavailable", "insufficient capacity", "cannot connect to gpu backend"}, OutcomeCapacity503, "503", "%s 当前暂时没货，将自动改试下一张卡", true},
+	// Provable proxy failure before reaching Google: stop immediately and guide user (never silently bypass proxy).
+	{nil, []string{"proxyerror", "cannot connect to proxy", "unable to connect to proxy", "tunnel connection failed", "missing dependencies for socks", "sockshttpconnectionpool", "sockshttpsconnectionpool"}, OutcomePreSubmitError, "PROXY_ERROR", "开机请求代理连接失败，请到「设置 → 高级选项」检查代理地址与端口（或清空代理）后重试", false},
+	// Provable pre-submit network failure (DNS / refused / connect timeout before request delivery).
+	{nil, []string{"failed to resolve", "nodename nor servname", "name or service not known", "temporary failure in name resolution", "connection refused", "connecttimeout", "connect timed out", "network is unreachable"}, OutcomePreSubmitError, "PRE_SUBMIT", "申请 %s 前网络连接失败，未向云端重复提交，请检查网络后重试", true},
+}
+
 // ClassifyProvisionFailure classifies a failed `colab new` run against real google-colab-cli 0.8.x outputs.
 // Strictly separates definite capacity rejections (503) from uncertain outcomes (TIMEOUT/ReadTimeout/502/504/post-submit disconnect)
 // and provable pre-submit transport/proxy errors so unknown outcomes never blindly fire a duplicate allocation.
 func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targetDisplay string) ProvisionOutcome {
 	raw := SanitizeRawErrorSnippet(stdout, stderr)
+	mkOutcome := func(kind ProvisionOutcomeKind, code, msg string) ProvisionOutcome {
+		return ProvisionOutcome{Kind: kind, Hardware: targetDisplay, Code: code, Message: msg, RawDetail: raw}
+	}
 	if timedOut {
-		return ProvisionOutcome{
-			Kind:      OutcomeUncertain,
-			Hardware:  targetDisplay,
-			Code:      "TIMEOUT",
-			Message:   fmt.Sprintf("申请 %s 等待响应超时，结果暂未确认，正在核实云端是否已分配机器以防重复计费", targetDisplay),
-			RawDetail: raw,
-		}
+		return mkOutcome(OutcomeUncertain, "TIMEOUT", fmt.Sprintf("申请 %s 等待响应超时，结果暂未确认，正在核实云端是否已分配机器以防重复计费", targetDisplay))
 	}
 	cleaned := stripSessionBannerLines(stderr) + "\n" + stripSessionBannerLines(stdout)
 	combined := strings.ToLower(cleaned)
-	if strings.Contains(combined, "abusive") || strings.Contains(combined, "blocked from accessing") {
-		return ProvisionOutcome{
-			Kind:      OutcomeRateLimited,
-			Hardware:  targetDisplay,
-			Code:      "ABUSE_BLOCK",
-			Message:   "Google 提示当前账号访问受限，为保护账号先暂停自动申请 15 分钟",
-			RawDetail: raw,
-		}
+	if containsAny(combined, "abusive", "blocked from accessing") {
+		return mkOutcome(OutcomeRateLimited, "ABUSE_BLOCK", "Google 提示当前账号访问受限，为保护账号先暂停自动申请 15 分钟")
 	}
-	if http429Re.MatchString(cleaned) || strings.Contains(combined, "too many requests") || strings.Contains(combined, "rate limit") {
+	if http429Re.MatchString(cleaned) || containsAny(combined, "too many requests", "rate limit") {
 		ra := ParseRetryAfterDuration(cleaned)
 		waitMin := int(QueueCircuitBreakerCooldown.Minutes())
 		if ra > QueueCircuitBreakerCooldown {
 			waitMin = max(waitMin, int(math.Ceil(ra.Minutes())))
 		}
-		return ProvisionOutcome{
-			Kind:       OutcomeRateLimited,
-			Hardware:   targetDisplay,
-			Code:       "429",
-			Message:    fmt.Sprintf("Google 提示请求偏频繁 (429)，已自动冷静等待约 %d 分钟以保护账号", waitMin),
-			RawDetail:  raw,
-			RetryAfter: ra,
-		}
+		out := mkOutcome(OutcomeRateLimited, "429", fmt.Sprintf("Google 提示请求偏频繁 (429)，已自动冷静等待约 %d 分钟以保护账号", waitMin))
+		out.RetryAfter = ra
+		return out
 	}
-	if http401403Re.MatchString(cleaned) || strings.Contains(combined, "unauthorized") || strings.Contains(combined, "forbidden") || strings.Contains(combined, "invalid_grant") || strings.Contains(combined, "reauthenticate") || strings.Contains(combined, "to authorize colab-cli") || strings.Contains(combined, "no valid default credentials") {
-		return ProvisionOutcome{
-			Kind:      OutcomeAuthError,
-			Hardware:  targetDisplay,
-			Code:      "AUTH",
-			Message:   "Google 账号登录已过期或无权限，请去「账号」页重新授权后再开机",
-			RawDetail: raw,
-		}
+	if http401403Re.MatchString(cleaned) || containsAny(combined, "unauthorized", "forbidden", "invalid_grant", "reauthenticate", "to authorize colab-cli", "no valid default credentials") {
+		return mkOutcome(OutcomeAuthError, "AUTH", "Google 账号登录已过期或无权限，请去「账号」页重新授权后再开机")
 	}
 	// Uncertain delivery outcomes MUST be checked before generic 400/503 matching so timeouts/disconnects
 	// are never misclassified as safe-to-retry rejections.
-	if strings.Contains(combined, "readtimeout") ||
-		strings.Contains(combined, "read timed out") ||
-		http502504Re.MatchString(cleaned) ||
-		strings.Contains(combined, "bad gateway") ||
-		strings.Contains(combined, "gateway timeout") ||
-		strings.Contains(combined, "remotedisconnected") ||
-		strings.Contains(combined, "remote end closed connection") ||
-		strings.Contains(combined, "connection reset by peer") ||
-		strings.Contains(combined, "broken pipe") ||
-		strings.Contains(combined, "unexpected eof") {
+	if http502504Re.MatchString(cleaned) || containsAny(combined, "readtimeout", "read timed out", "bad gateway", "gateway timeout", "remotedisconnected", "remote end closed connection", "connection reset by peer", "broken pipe", "unexpected eof") {
 		code := "UNCERTAIN"
 		switch {
-		case strings.Contains(combined, "readtimeout") || strings.Contains(combined, "read timed out"):
+		case containsAny(combined, "readtimeout", "read timed out"):
 			code = "READ_TIMEOUT"
-		case strings.Contains(combined, "bad gateway") || regexp.MustCompile(`(?i)\b502\b`).MatchString(cleaned):
+		case strings.Contains(combined, "bad gateway") || word502Re.MatchString(cleaned):
 			code = "502"
-		case strings.Contains(combined, "gateway timeout") || regexp.MustCompile(`(?i)\b504\b`).MatchString(cleaned):
+		case strings.Contains(combined, "gateway timeout") || word504Re.MatchString(cleaned):
 			code = "504"
 		}
-		return ProvisionOutcome{
-			Kind:      OutcomeUncertain,
-			Hardware:  targetDisplay,
-			Code:      code,
-			Message:   fmt.Sprintf("申请 %s 时网络或网关响应中断，结果待核实，正在确认云端是否已开机以防重复计费", targetDisplay),
-			RawDetail: raw,
+		return mkOutcome(OutcomeUncertain, code, fmt.Sprintf("申请 %s 时网络或网关响应中断，结果待核实，正在确认云端是否已开机以防重复计费", targetDisplay))
+	}
+	for _, rule := range provisionFailureRules {
+		if (rule.re != nil && rule.re.MatchString(cleaned)) || containsAny(combined, rule.keywords...) {
+			msg := rule.msg
+			if rule.withTgt {
+				msg = fmt.Sprintf(msg, targetDisplay)
+			}
+			return mkOutcome(rule.kind, rule.code, msg)
 		}
 	}
-	if http412Re.MatchString(cleaned) || strings.Contains(combined, "precondition failed") || strings.Contains(combined, "too many assignments") || strings.Contains(combined, "allocation refused") {
-		return ProvisionOutcome{
-			Kind:      OutcomePrecondition412,
-			Hardware:  targetDisplay,
-			Code:      "412",
-			Message:   fmt.Sprintf("Google 暂时拒绝了 %s 申请（可能已有运行中机器，或该卡暂时满载）", targetDisplay),
-			RawDetail: raw,
-		}
-	}
-	if strings.Contains(combined, "backend rejected accelerator") || strings.Contains(combined, "not have quota or entitlement") || http400Re.MatchString(cleaned) || strings.Contains(combined, "bad request") {
-		return ProvisionOutcome{
-			Kind:      OutcomeUnsupportedTier400,
-			Hardware:  targetDisplay,
-			Code:      "400",
-			Message:   fmt.Sprintf("当前账号暂不支持或暂无 %s 配额，将自动改试下一张卡", targetDisplay),
-			RawDetail: raw,
-		}
-	}
-	// Explicit capacity exhaustion: server definitively rejected allocation (0 VMs created).
-	if http503Re.MatchString(cleaned) || strings.Contains(combined, "service unavailable") || strings.Contains(combined, "insufficient capacity") || strings.Contains(combined, "cannot connect to gpu backend") {
-		return ProvisionOutcome{
-			Kind:      OutcomeCapacity503,
-			Hardware:  targetDisplay,
-			Code:      "503",
-			Message:   fmt.Sprintf("%s 当前暂时没货，将自动改试下一张卡", targetDisplay),
-			RawDetail: raw,
-		}
-	}
-	// Provable proxy failure before reaching Google: stop immediately and guide user (never silently bypass proxy).
-	if strings.Contains(combined, "proxyerror") ||
-		strings.Contains(combined, "cannot connect to proxy") ||
-		strings.Contains(combined, "unable to connect to proxy") ||
-		strings.Contains(combined, "tunnel connection failed") ||
-		strings.Contains(combined, "missing dependencies for socks") ||
-		strings.Contains(combined, "sockshttpconnectionpool") ||
-		strings.Contains(combined, "sockshttpsconnectionpool") {
-		return ProvisionOutcome{
-			Kind:      OutcomePreSubmitError,
-			Hardware:  targetDisplay,
-			Code:      "PROXY_ERROR",
-			Message:   "开机请求代理连接失败，请到「设置 → 高级选项」检查代理地址与端口（或清空代理）后重试",
-			RawDetail: raw,
-		}
-	}
-	// Provable pre-submit network failure (DNS / refused / connect timeout before request delivery).
-	if strings.Contains(combined, "failed to resolve") ||
-		strings.Contains(combined, "nodename nor servname") ||
-		strings.Contains(combined, "name or service not known") ||
-		strings.Contains(combined, "temporary failure in name resolution") ||
-		strings.Contains(combined, "connection refused") ||
-		strings.Contains(combined, "connecttimeout") ||
-		strings.Contains(combined, "connect timed out") ||
-		strings.Contains(combined, "network is unreachable") {
-		return ProvisionOutcome{
-			Kind:      OutcomePreSubmitError,
-			Hardware:  targetDisplay,
-			Code:      "PRE_SUBMIT",
-			Message:   fmt.Sprintf("申请 %s 前网络连接失败，未向云端重复提交，请检查网络后重试", targetDisplay),
-			RawDetail: raw,
-		}
-	}
-	return ProvisionOutcome{
-		Kind:      OutcomeTransientError,
-		Hardware:  targetDisplay,
-		Code:      fmt.Sprintf("ERR_%d", exitCode),
-		Message:   fmt.Sprintf("申请 %s 异常中断（退出码 %d），结果待核实以防云端已开机", targetDisplay, exitCode),
-		RawDetail: raw,
-	}
+	return mkOutcome(OutcomeTransientError, fmt.Sprintf("ERR_%d", exitCode), fmt.Sprintf("申请 %s 异常中断（退出码 %d），结果待核实以防云端已开机", targetDisplay, exitCode))
 }
 
 func QueueTargetsSummary(targets []AcceleratorOption) string {

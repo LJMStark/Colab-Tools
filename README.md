@@ -89,11 +89,11 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 On Windows, check **Settings → System → About → System type**. On a Mac, open **Apple menu → About This Mac**.
 
-| What you see | v0.3.35 download |
+| What you see | v0.3.36 download |
 | --- | --- |
-| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-Windows-x86_64.zip) |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-x86_64.zip) |
+| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-Windows-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.36/Colab-Tools-v0.3.36-macOS-x86_64.zip) |
 
 **Windows installation**
 

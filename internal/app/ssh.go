@@ -20,6 +20,21 @@ func sshControlSocketPath(accountID, sessionName string) string {
 	return path.Join("/tmp", "ct-ssh-"+hex.EncodeToString(sum[:6])+".sock")
 }
 
+func resolveColabBinary(r *runner.OSRunner) (string, error) {
+	if r == nil {
+		return "colab", nil
+	}
+	return runner.LookPathContext(context.Background(), r, "colab")
+}
+
+func joinShellEscapedPOSIX(args []string) string {
+	escaped := make([]string, len(args))
+	for i, a := range args {
+		escaped[i] = runner.ShellEscapePOSIX(a)
+	}
+	return strings.Join(escaped, " ")
+}
+
 func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile, sockPath string, reuseSock bool, adcPath string) (string, bool, error) {
 	auth, err := colab.AuthArgs(context.Background(), profile)
 	if err != nil {
@@ -30,13 +45,9 @@ func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile,
 			runner.ShellEscapePOSIX(sockPath)), true, nil
 	}
 
-	colabPath := "colab"
-	if r != nil {
-		p, err := runner.LookPathContext(context.Background(), r, "colab")
-		if err != nil {
-			return "", false, err
-		}
-		colabPath = p
+	colabPath, err := resolveColabBinary(r)
+	if err != nil {
+		return "", false, err
 	}
 	args := append([]string{colabPath}, auth...)
 	args = append(args, "ssh", "-s", profile.SessionName)
@@ -47,11 +58,7 @@ func buildCloudTerminalShellCmd(r *runner.OSRunner, profile core.AccountProfile,
 		}
 		args = append(args, "--identity", key)
 	}
-	escaped := make([]string, len(args))
-	for i, a := range args {
-		escaped[i] = runner.ShellEscapePOSIX(a)
-	}
-	cmd := strings.Join(escaped, " ")
+	cmd := joinShellEscapedPOSIX(args)
 	if adcPath != "" {
 		adcPath, err := runner.CLIPath(context.Background(), adcPath)
 		if err != nil {
@@ -81,13 +88,9 @@ func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, loca
 	if err != nil {
 		return nil, nil, err
 	}
-	colabPath := "colab"
-	if r != nil {
-		p, err := runner.LookPathContext(context.Background(), r, "colab")
-		if err != nil {
-			return nil, nil, err
-		}
-		colabPath = p
+	colabPath, err := resolveColabBinary(r)
+	if err != nil {
+		return nil, nil, err
 	}
 	keyPath, keyErr := ensureLocalSSHKey()
 	if runtime.GOOS == "windows" && keyErr != nil {
@@ -101,11 +104,7 @@ func startSSHTunnelProcess(r *runner.OSRunner, profile core.AccountProfile, loca
 	if keyPath != "" {
 		proxyArgs = append(proxyArgs, "--identity", keyPath)
 	}
-	escapedProxy := make([]string, len(proxyArgs))
-	for i, a := range proxyArgs {
-		escapedProxy[i] = runner.ShellEscapePOSIX(a)
-	}
-	proxyCmd := strings.Join(escapedProxy, " ")
+	proxyCmd := joinShellEscapedPOSIX(proxyArgs)
 
 	// Delegate -N -L local port forwarding to local OpenSSH backed by `colab ssh --proxy-mode`
 	// Session-isolated ControlMaster allows opening an interactive cloud terminal over the same single SSH session without HTTP 429.

@@ -81,7 +81,7 @@ func main() {
 		}
 
 		var title string
-		var tooltip string
+		desc := fmt.Sprintf("%d 运行中 · %.1f CU", st.RunningCount, st.TotalBalance)
 		switch {
 		case st.Queuing:
 			if st.QueuePersistent {
@@ -90,66 +90,68 @@ func main() {
 					maxH = 8
 				}
 				title = fmt.Sprintf(" 守候 第%d轮", st.QueueAttempt)
+				desc = fmt.Sprintf("持续守候第 %d 轮（上限 %dh）", st.QueueAttempt, maxH)
 				if st.TargetsSummary != "" {
-					tooltip = fmt.Sprintf("Colab Tools v%s — 持续守候第 %d 轮（上限 %dh · %s）", app.AppVersion, st.QueueAttempt, maxH, st.TargetsSummary)
-				} else {
-					tooltip = fmt.Sprintf("Colab Tools v%s — 持续守候第 %d 轮（上限 %dh）", app.AppVersion, st.QueueAttempt, maxH)
+					desc = fmt.Sprintf("持续守候第 %d 轮（上限 %dh · %s）", st.QueueAttempt, maxH, st.TargetsSummary)
 				}
 			} else {
 				title = fmt.Sprintf(" 抢卡 %d/%d", st.QueueAttempt, st.QueueMax)
+				desc = fmt.Sprintf("正在抢卡第 %d/%d 轮", st.QueueAttempt, st.QueueMax)
 				if st.TargetsSummary != "" {
-					tooltip = fmt.Sprintf("Colab Tools v%s — 正在抢卡第 %d/%d 轮（%s）", app.AppVersion, st.QueueAttempt, st.QueueMax, st.TargetsSummary)
-				} else {
-					tooltip = fmt.Sprintf("Colab Tools v%s — 正在抢卡第 %d/%d 轮", app.AppVersion, st.QueueAttempt, st.QueueMax)
+					desc += "（" + st.TargetsSummary + "）"
 				}
 			}
 		case st.Deploying || st.Starting:
-			if st.Deploying && st.HardwareLabel != "" {
-				title = fmt.Sprintf(" 部署 %s", st.HardwareLabel)
-				tooltip = fmt.Sprintf("Colab Tools v%s — 正在自动部署 %s", app.AppVersion, st.HardwareLabel)
+			if st.HardwareLabel != "" {
+				title = " 部署 " + st.HardwareLabel
+				action := "开机 "
+				if st.Deploying {
+					action = "自动部署 "
+				}
+				desc = "正在" + action + st.HardwareLabel
 			} else if st.Deploying {
-				title = " 部署中"
-				tooltip = fmt.Sprintf("Colab Tools v%s — 正在自动部署环境", app.AppVersion)
-			} else if st.HardwareLabel != "" {
-				title = fmt.Sprintf(" 部署 %s", st.HardwareLabel)
-				tooltip = fmt.Sprintf("Colab Tools v%s — 正在开机 %s", app.AppVersion, st.HardwareLabel)
+				title, desc = " 部署中", "正在自动部署环境"
 			} else {
-				title = " 开机中"
-				tooltip = fmt.Sprintf("Colab Tools v%s — 正在申请开机", app.AppVersion)
+				title, desc = " 开机中", "正在申请开机"
 			}
 		case st.RunningCount > 0:
+			title = fmt.Sprintf(" %d GPU", st.RunningCount)
 			if st.StatusBarMode == "detailed" {
-				title = fmt.Sprintf(" %d GPU · %.0f CU", st.RunningCount, st.TotalBalance)
-			} else {
-				title = fmt.Sprintf(" %d GPU", st.RunningCount)
+				title += fmt.Sprintf(" · %.0f CU", st.TotalBalance)
 			}
-			tooltip = fmt.Sprintf("Colab Tools v%s — %d 运行中 · %.1f CU", app.AppVersion, st.RunningCount, st.TotalBalance)
 		case st.FocusHasError:
-			title = " 未抢到"
+			title, desc = " 未抢到", "上次抢卡未成功"
 			if st.FocusErrorText != "" {
-				tooltip = fmt.Sprintf("Colab Tools v%s — 未抢到（%s）", app.AppVersion, st.FocusErrorText)
-			} else {
-				tooltip = fmt.Sprintf("Colab Tools v%s — 上次抢卡未成功", app.AppVersion)
+				desc = "未抢到（" + st.FocusErrorText + "）"
 			}
 		default:
 			if st.StatusBarMode == "detailed" {
 				title = fmt.Sprintf(" %.0f CU", st.TotalBalance)
-			} else {
-				title = ""
 			}
-			tooltip = fmt.Sprintf("Colab Tools v%s — %d 运行中 · %.1f CU", app.AppVersion, st.RunningCount, st.TotalBalance)
 		}
 
 		if runtime.GOOS == "darwin" {
 			if st.StatusBarMode == "icon_only" {
-				tray.SetTitle("")
-			} else {
-				tray.SetTitle(title)
+				title = ""
 			}
+			tray.SetTitle(title)
 		}
-		tray.SetToolTip(tooltip)
+		tray.SetToolTip(fmt.Sprintf("Colab Tools v%s — %s", app.AppVersion, desc))
 	}
 
+	hideFlyout := func() {
+		if flyout != nil && !flyout.IsDestroyed() {
+			flyout.Hide()
+		}
+	}
+	openOnboarding := func() {
+		svc.ReopenOnboarding()
+		openMainWindow(app.SectionHome, true)
+	}
+	requestStopAll := func() {
+		openMainWindow(app.SectionHome, false)
+		svc.RequestConfirmStopAll()
+	}
 	doFinalQuit := func() {
 		if quitting.Swap(true) {
 			return
@@ -158,9 +160,7 @@ func main() {
 		mygo.App.Quit()
 	}
 	requestAppQuit := func() {
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Hide()
-		}
+		hideFlyout()
 		if svc.TotalManagedRunningSessionCount() > 0 {
 			openMainWindow(app.SectionHome, false)
 			svc.RequestConfirmQuit(doFinalQuit)
@@ -172,41 +172,21 @@ func main() {
 	svc.OnOpenMainWin = openMainWindow
 	svc.OnRequestUpgradeQuit = doFinalQuit
 	svc.OnUIInvalidate = func() {
-		if mainWin != nil && !mainWin.IsDestroyed() {
-			mainWin.Invalidate()
-		}
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Invalidate()
+		for _, w := range []*mygo.Window{mainWin, flyout} {
+			if w != nil && !w.IsDestroyed() {
+				w.Invalidate()
+			}
 		}
 	}
 	svc.OnTrayUpdate = updateTray
-	popUI.OnOpenMain = func(sec app.MainSection) {
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Hide()
-		}
-		openMainWindow(sec, false)
-	}
-	popUI.OnOpenOnboarding = func() {
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Hide()
-		}
-		svc.ReopenOnboarding()
-		openMainWindow(app.SectionHome, true)
-	}
+	popUI.OnOpenMain = func(sec app.MainSection) { hideFlyout(); openMainWindow(sec, false) }
+	popUI.OnOpenOnboarding = func() { hideFlyout(); openOnboarding() }
 	popUI.OnRequestStop = func(accountID string) {
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Hide()
-		}
+		hideFlyout()
 		openMainWindow(app.SectionHome, false)
 		svc.RequestConfirmStop(accountID)
 	}
-	popUI.OnRequestStopAll = func() {
-		if flyout != nil && !flyout.IsDestroyed() {
-			flyout.Hide()
-		}
-		openMainWindow(app.SectionHome, false)
-		svc.RequestConfirmStopAll()
-	}
+	popUI.OnRequestStopAll = func() { hideFlyout(); requestStopAll() }
 	popUI.OnQuit = requestAppQuit
 
 	mygo.App.WhenReady(func() {
@@ -260,50 +240,18 @@ func main() {
 				CornerRadius: 14,
 				Content:      ui.View(popUI.View),
 			})
+			menuItem := func(id, label string, fn func()) *mygo.MenuItem {
+				return &mygo.MenuItem{ID: id, Label: label, Click: func(_ *mygo.MenuItem, _ *mygo.Window) { fn() }}
+			}
 			trayMenu := mygo.NewMenu([]*mygo.MenuItem{
-				{
-					ID:    "open-main",
-					Label: "打开主控制台…",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) { openMainWindow(app.SectionHome, false) },
-				},
-				{
-					ID:    "refresh-all",
-					Label: "立即刷新全部账号",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) { go svc.RefreshAllAccounts(true, false) },
-				},
-				{
-					ID:    "check-update",
-					Label: "检查更新…",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						openMainWindow(app.SectionSettings, false)
-						go svc.CheckForUpdates(true)
-					},
-				},
-				{
-					ID:    "doctor",
-					Label: "环境体检与开箱向导…",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						svc.ReopenOnboarding()
-						openMainWindow(app.SectionHome, true)
-					},
-				},
+				menuItem("open-main", "打开主控制台…", func() { openMainWindow(app.SectionHome, false) }),
+				menuItem("refresh-all", "立即刷新全部账号", func() { go svc.RefreshAllAccounts(true, false) }),
+				menuItem("check-update", "检查更新…", func() { openMainWindow(app.SectionSettings, false); go svc.CheckForUpdates(true) }),
+				menuItem("doctor", "环境体检与开箱向导…", openOnboarding),
 				mygo.Separator(),
-				{
-					ID:    "stop-all",
-					Label: "全部关机止损…",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						openMainWindow(app.SectionHome, false)
-						svc.RequestConfirmStopAll()
-					},
-				},
+				menuItem("stop-all", "全部关机止损…", requestStopAll),
 				mygo.Separator(),
-				{
-					ID:    "quit",
-					Label: "退出 Colab Tools",
-					Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
-						requestAppQuit()
-					},
-				},
+				menuItem("quit", "退出 Colab Tools", requestAppQuit),
 			})
 
 			tray.OnClick(func() {

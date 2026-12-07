@@ -10,12 +10,6 @@ import (
 	"syscall"
 )
 
-type resolvedTarget struct {
-	ResolvedPath string
-	Exists       bool
-	FileMode     os.FileMode
-}
-
 func resolveSafeWritableTarget(path string) (resolvedTarget, error) {
 	lst, err := os.Lstat(path)
 	if err == nil {

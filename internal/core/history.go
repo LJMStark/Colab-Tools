@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -36,22 +37,14 @@ const (
 	ShutdownExternalOrLost ShutdownReason = "external_or_lost"
 )
 
-func (r ShutdownReason) DisplayName() string {
-	switch r {
-	case ShutdownManual:
-		return "手动关机"
-	case ShutdownAutoIdle:
-		return "空闲自动关机"
-	case ShutdownBatchStop:
-		return "全部关机止损"
-	case ShutdownCapReached:
-		return "24h 上限"
-	case ShutdownExternalOrLost:
-		return "外部或异常断开"
-	default:
-		return string(r)
-	}
-}
+var (
+	shutdownReasonLabels = map[ShutdownReason]string{ShutdownManual: "手动关机", ShutdownAutoIdle: "空闲自动关机", ShutdownBatchStop: "全部关机止损", ShutdownCapReached: "24h 上限", ShutdownExternalOrLost: "外部或异常断开"}
+	allocOutcomeLabels   = map[AllocationOutcomeTag]string{AllocTagSuccess: "抢到", AllocTagShortage: "缺货", AllocTagRateLimited: "限流冷却", AllocTagCancelled: "已取消", AllocTagError: "异常失败"}
+	billingBasisLabels   = map[BillingBasis]string{BillingMeasured: "实测", BillingEstimated: "估算", BillingFree: "免费"}
+	historyKindLabels    = map[HistoryEntryKind]string{HistoryKindSession: "开机会话", HistoryKindAllocation: "抢卡记录"}
+)
+
+func (r ShutdownReason) DisplayName() string { return lookupLabel(shutdownReasonLabels, r, string(r)) }
 
 type AllocationOutcomeTag string
 
@@ -64,20 +57,7 @@ const (
 )
 
 func (a AllocationOutcomeTag) DisplayName() string {
-	switch a {
-	case AllocTagSuccess:
-		return "抢到"
-	case AllocTagShortage:
-		return "缺货"
-	case AllocTagRateLimited:
-		return "限流冷却"
-	case AllocTagCancelled:
-		return "已取消"
-	case AllocTagError:
-		return "异常失败"
-	default:
-		return string(a)
-	}
+	return lookupLabel(allocOutcomeLabels, a, string(a))
 }
 
 type BillingBasis string
@@ -88,39 +68,13 @@ const (
 	BillingFree      BillingBasis = "free"
 )
 
-func (b BillingBasis) DisplayName() string {
-	switch b {
-	case BillingMeasured:
-		return "实测"
-	case BillingEstimated:
-		return "估算"
-	case BillingFree:
-		return "免费"
-	default:
-		return string(b)
-	}
-}
+func (b BillingBasis) DisplayName() string { return lookupLabel(billingBasisLabels, b, string(b)) }
 
 func NormalizeHardwareKey(raw string) string {
-	u := strings.ToUpper(raw)
-	switch {
-	case strings.Contains(u, "G4") || strings.Contains(u, "6000"):
-		return "G4"
-	case strings.Contains(u, "H100"):
-		return "H100"
-	case strings.Contains(u, "A100"):
-		return "A100"
-	case strings.Contains(u, "L4"):
-		return "L4"
-	case strings.Contains(u, "T4"):
-		return "T4"
-	case strings.Contains(u, "V6E"):
-		return "v6e-1"
-	case strings.Contains(u, "V5E"):
-		return "v5e-1"
-	default:
-		return strings.TrimSpace(raw)
+	if r, ok := matchHardwareRule(raw); ok && r.normKey != "" {
+		return r.normKey
 	}
+	return strings.TrimSpace(raw)
 }
 
 type HistoryRecord struct {
@@ -243,21 +197,17 @@ func LoadHistoryStore(path string) *HistoryStore {
 	var payload historyFilePayload
 	if err := json.Unmarshal(raw, &payload); err == nil && payload.Records != nil {
 		if payload.SchemaVersion > CurrentHistorySchemaVersion {
-			backupPath := fmt.Sprintf("%s.future-v%d.%d", path, payload.SchemaVersion, time.Now().Unix())
-			_ = os.WriteFile(backupPath, raw, 0o600)
+			store.backupPath = backupRawFile(path, fmt.Sprintf("future-v%d", payload.SchemaVersion), raw)
 			store.corruptReadOnly = true
-			store.backupPath = backupPath
 			store.loadErr = fmt.Errorf("历史账单版本 (v%d) 高于当前客户端支持版本，已备份并设为只读保护", payload.SchemaVersion)
 		}
 		store.records = payload.Records
 	} else {
 		var list []HistoryRecord
 		if err := json.Unmarshal(raw, &list); err != nil {
-			backupPath := fmt.Sprintf("%s.corrupt.%d", path, time.Now().Unix())
-			_ = os.WriteFile(backupPath, raw, 0o600)
+			store.backupPath = backupRawFile(path, "corrupt", raw)
 			store.corruptReadOnly = true
-			store.backupPath = backupPath
-			store.loadErr = fmt.Errorf("历史账单文件损坏，已备份至 %s 并启用只读保护防止覆写", filepath.Base(backupPath))
+			store.loadErr = fmt.Errorf("历史账单文件损坏，已备份至 %s 并启用只读保护防止覆写", filepath.Base(store.backupPath))
 			return store
 		}
 		store.records = list
@@ -292,6 +242,43 @@ func cloneRecord(rec HistoryRecord) HistoryRecord {
 	return rec
 }
 
+var (
+	inFlightStartOnce  sync.Once
+	inFlightStartIndex = -1
+)
+
+func stripInFlightFields(rec *HistoryRecord) {
+	inFlightStartOnce.Do(func() {
+		rt := reflect.TypeFor[HistoryRecord]()
+		for i := range rt.NumField() {
+			if rt.Field(i).Name == "StartBalance" {
+				inFlightStartIndex = i
+				return
+			}
+		}
+	})
+	rec.InFlight = false
+	if inFlightStartIndex < 0 {
+		return
+	}
+	rv := reflect.ValueOf(rec).Elem()
+	for i := inFlightStartIndex; i < rv.NumField(); i++ {
+		rv.Field(i).SetZero()
+	}
+}
+
+func ensureRecordDefaults(rec *HistoryRecord, now time.Time) {
+	if rec.ID == "" {
+		rec.ID = uuid.New().String()
+	}
+	if rec.StartedAt.IsZero() {
+		rec.StartedAt = now
+	}
+	rec.DurationSec = max(0, rec.DurationSec)
+	rec.ConsumedCU = max(0.0, rec.ConsumedCU)
+	rec.LastUptimeSec = max(0, rec.LastUptimeSec)
+}
+
 func normalizeHistoryRecords(records []HistoryRecord, now time.Time) []HistoryRecord {
 	if now.IsZero() {
 		now = time.Now()
@@ -303,21 +290,7 @@ func normalizeHistoryRecords(records []HistoryRecord, now time.Time) []HistoryRe
 		if rec.Kind != HistoryKindSession && rec.Kind != HistoryKindAllocation {
 			continue
 		}
-		if rec.StartedAt.IsZero() {
-			rec.StartedAt = now
-		}
-		if rec.ID == "" {
-			rec.ID = uuid.New().String()
-		}
-		if rec.DurationSec < 0 {
-			rec.DurationSec = 0
-		}
-		if rec.ConsumedCU < 0 {
-			rec.ConsumedCU = 0
-		}
-		if rec.LastUptimeSec < 0 {
-			rec.LastUptimeSec = 0
-		}
+		ensureRecordDefaults(&rec, now)
 		if rec.InFlight {
 			if strings.TrimSpace(rec.AccountID) == "" || strings.TrimSpace(rec.Endpoint) == "" {
 				continue
@@ -353,33 +326,13 @@ func (s *HistoryStore) saveRecordsLocked(recs []HistoryRecord) error {
 		}
 		return fmt.Errorf("历史账单处于只读保护状态，拒绝覆写原文件")
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	if recs == nil {
 		recs = []HistoryRecord{}
 	}
-	data, err := json.MarshalIndent(historyFilePayload{
+	return writeJSONAtomic(s.path, ".history.*.tmp", historyFilePayload{
 		SchemaVersion: CurrentHistorySchemaVersion,
 		Records:       recs,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := filepath.Join(dir, fmt.Sprintf(".history.%s.tmp", uuid.New().String()[:8]))
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func (s *HistoryStore) saveLocked() error {
-	return s.saveRecordsLocked(s.records)
+	}, false)
 }
 
 func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
@@ -387,48 +340,8 @@ func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	rec.InFlight = false
-	rec.StartBalance = 0
-	rec.StartBalanceValid = false
-	rec.Adopted = false
-	rec.MaxAssignments = 0
-	rec.MeasuredSingleRate = 0
-	rec.LastSampleAt = nil
-	rec.LastUptimeSec = 0
-	rec.UsedStandardRAM = false
-	rec.SessionRecipe = ""
-	rec.SessionH3Variant = ""
-	rec.SessionWorkloadKind = ""
-	rec.SessionEnableLLM = false
-	rec.SessionIdleTimeoutMin = 0
-	rec.SessionRemoteServicePort = 0
-	rec.SessionDriveScriptPath = ""
-	rec.SessionH3GGUFQuant = ""
-	rec.SessionH3CustomHFRepo = ""
-	rec.SessionH3CustomHFFiles = ""
-	rec.SessionH3DriveOnly = false
-	rec.SessionProfileComplete = false
-	rec.SessionLLMPreset = ""
-	rec.SessionLLMHFRepo = ""
-	rec.SessionLLMModelAlias = ""
-	rec.SessionLLMModelFile = ""
-	rec.SessionLLMContextSize = 0
-	rec.SessionMatchedRuleID = ""
-	rec.SessionAllocatedOpt = ""
-	rec.TempGuardGraceUntil = nil
-
-	if rec.ID == "" {
-		rec.ID = uuid.New().String()
-	}
-	if rec.StartedAt.IsZero() {
-		rec.StartedAt = now
-	}
-	if rec.DurationSec < 0 {
-		rec.DurationSec = 0
-	}
-	if rec.ConsumedCU < 0 {
-		rec.ConsumedCU = 0
-	}
+	stripInFlightFields(&rec)
+	ensureRecordDefaults(&rec, now)
 	// Idempotent upsert by deterministic ID; also close any matching in-flight session for same account+endpoint.
 	replaced := false
 	next := make([]HistoryRecord, 0, len(s.records)+1)
@@ -470,18 +383,7 @@ func (s *HistoryStore) UpsertInFlight(rec HistoryRecord) error {
 	now := time.Now()
 	rec.Kind = HistoryKindSession
 	rec.InFlight = true
-	if rec.ID == "" {
-		rec.ID = uuid.New().String()
-	}
-	if rec.StartedAt.IsZero() {
-		rec.StartedAt = now
-	}
-	if rec.ConsumedCU < 0 {
-		rec.ConsumedCU = 0
-	}
-	if rec.LastUptimeSec < 0 {
-		rec.LastUptimeSec = 0
-	}
+	ensureRecordDefaults(&rec, now)
 	if rec.LastSampleAt == nil || rec.LastSampleAt.IsZero() {
 		t := now
 		rec.LastSampleAt = &t
@@ -515,10 +417,7 @@ func (s *HistoryStore) UpsertInFlight(rec HistoryRecord) error {
 	next := make([]HistoryRecord, 0, len(s.records)+1)
 	next = append(next, cloneRecord(rec))
 	for _, cur := range s.records {
-		if cur.InFlight && cur.AccountID == rec.AccountID {
-			continue
-		}
-		if cur.ID == rec.ID && cur.InFlight {
+		if cur.InFlight && (cur.AccountID == rec.AccountID || cur.ID == rec.ID) {
 			continue
 		}
 		next = append(next, cur)
@@ -587,26 +486,9 @@ func (s *HistoryStore) ImportLegacyActiveSessions(legacyPath string) error {
 		return err
 	}
 	type legacyActiveSession struct {
-		AccountID          string    `json:"accountId"`
-		AccountName        string    `json:"accountName"`
-		AccountColor       string    `json:"accountColor"`
-		SessionName        string    `json:"sessionName"`
-		Endpoint           string    `json:"endpoint"`
-		Hardware           string    `json:"hardware"`
-		HighMem            bool      `json:"highMem"`
-		RecipeLabel        string    `json:"recipeLabel"`
-		StartedAt          time.Time `json:"startedAt"`
-		LastSampleAt       time.Time `json:"lastSampleAt"`
-		LastUptimeSec      int       `json:"lastUptimeSec"`
-		StartBalance       float64   `json:"startBalance"`
-		StartBalanceValid  bool      `json:"startBalanceValid"`
-		Adopted            bool      `json:"adopted"`
-		MaxAssignments     int       `json:"maxAssignments"`
-		MeasuredSingleRate float64   `json:"measuredSingleRate"`
-		EstimatedCU        float64   `json:"estimatedCU"`
-		FallbackUsed       bool      `json:"fallbackUsed"`
-		ModelDowngraded    bool      `json:"modelDowngraded"`
-		UsedStandardRAM    bool      `json:"usedStandardRAM"`
+		HistoryRecord
+		LastSampleAt time.Time `json:"lastSampleAt"`
+		EstimatedCU  float64   `json:"estimatedCU"`
 	}
 	var payload struct {
 		Sessions map[string]legacyActiveSession `json:"sessions"`
@@ -632,33 +514,15 @@ func (s *HistoryStore) ImportLegacyActiveSessions(legacyPath string) error {
 		if sample.IsZero() {
 			sample = started
 		}
-		id := fmt.Sprintf("legacy-%s-%s-%d", item.AccountID, item.Endpoint, started.UTC().Unix())
-		rec := HistoryRecord{
-			ID:                 id,
-			Kind:               HistoryKindSession,
-			InFlight:           true,
-			AccountID:          item.AccountID,
-			AccountName:        item.AccountName,
-			AccountColor:       AccountColorTag(item.AccountColor),
-			SessionName:        item.SessionName,
-			Endpoint:           item.Endpoint,
-			StartedAt:          started,
-			DurationSec:        item.LastUptimeSec,
-			Hardware:           NormalizeHardwareKey(item.Hardware),
-			HighMem:            item.HighMem,
-			RecipeLabel:        item.RecipeLabel,
-			ConsumedCU:         item.EstimatedCU,
-			FallbackUsed:       item.FallbackUsed,
-			ModelDowngraded:    item.ModelDowngraded,
-			StartBalance:       item.StartBalance,
-			StartBalanceValid:  item.StartBalanceValid,
-			Adopted:            item.Adopted,
-			MaxAssignments:     item.MaxAssignments,
-			MeasuredSingleRate: item.MeasuredSingleRate,
-			LastSampleAt:       &sample,
-			LastUptimeSec:      item.LastUptimeSec,
-			UsedStandardRAM:    item.UsedStandardRAM,
-		}
+		rec := item.HistoryRecord
+		rec.ID = fmt.Sprintf("legacy-%s-%s-%d", item.AccountID, item.Endpoint, started.UTC().Unix())
+		rec.Kind = HistoryKindSession
+		rec.InFlight = true
+		rec.StartedAt = started
+		rec.DurationSec = item.LastUptimeSec
+		rec.Hardware = NormalizeHardwareKey(item.Hardware)
+		rec.ConsumedCU = item.EstimatedCU
+		rec.LastSampleAt = &sample
 		if err := s.UpsertInFlight(rec); err != nil {
 			return err
 		}
@@ -800,45 +664,12 @@ func (s *HistoryStore) ExportCSV(filter HistoryFilter, now time.Time) string {
 	w := csv.NewWriter(&buf)
 
 	_ = w.Write([]string{
-		"ID",
-		"类型",
-		"账号ID",
-		"账号名称",
-		"实例名称",
-		"开始时间",
-		"结束时间",
-		"时长(秒)",
-		"时长",
-		"硬件",
-		"高内存",
-		"部署方案",
-		"消耗CU",
-		"计费口径",
-		"关机原因",
-		"触发保底",
-		"跨模型降级",
-		"队列目标",
-		"抢卡轮次",
-		"抢卡结果",
-		"详情",
+		"ID", "类型", "账号ID", "账号名称", "实例名称", "开始时间", "结束时间",
+		"时长(秒)", "时长", "硬件", "高内存", "部署方案", "消耗CU", "计费口径",
+		"关机原因", "触发保底", "跨模型降级", "队列目标", "抢卡轮次", "抢卡结果", "详情",
 	})
 
-	boolCN := func(v bool) string {
-		if v {
-			return "是"
-		}
-		return "否"
-	}
-	kindCN := func(k HistoryEntryKind) string {
-		switch k {
-		case HistoryKindSession:
-			return "开机会话"
-		case HistoryKindAllocation:
-			return "抢卡记录"
-		default:
-			return string(k)
-		}
-	}
+	boolCN := map[bool]string{true: "是", false: "否"}
 
 	for _, rec := range records {
 		endedStr := ""
@@ -847,7 +678,7 @@ func (s *HistoryStore) ExportCSV(filter HistoryFilter, now time.Time) string {
 		}
 		_ = w.Write([]string{
 			sanitizeCSVText(rec.ID),
-			sanitizeCSVText(kindCN(rec.Kind)),
+			sanitizeCSVText(lookupLabel(historyKindLabels, rec.Kind, string(rec.Kind))),
 			sanitizeCSVText(rec.AccountID),
 			sanitizeCSVText(rec.AccountName),
 			sanitizeCSVText(rec.SessionName),
@@ -856,13 +687,13 @@ func (s *HistoryStore) ExportCSV(filter HistoryFilter, now time.Time) string {
 			fmt.Sprintf("%d", rec.DurationSec),
 			FormatDuration(rec.DurationSec),
 			sanitizeCSVText(rec.Hardware),
-			boolCN(rec.HighMem),
+			boolCN[rec.HighMem],
 			sanitizeCSVText(rec.RecipeLabel),
 			fmt.Sprintf("%.2f", rec.ConsumedCU),
 			sanitizeCSVText(rec.BillingBasis.DisplayName()),
 			sanitizeCSVText(rec.ShutdownReason.DisplayName()),
-			boolCN(rec.FallbackUsed),
-			boolCN(rec.ModelDowngraded),
+			boolCN[rec.FallbackUsed],
+			boolCN[rec.ModelDowngraded],
 			sanitizeCSVText(rec.TargetsSummary),
 			fmt.Sprintf("%d", rec.Rounds),
 			sanitizeCSVText(rec.AllocOutcome.DisplayName()),
@@ -877,12 +708,6 @@ func (s *HistoryStore) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.corruptReadOnly {
-		if s.loadErr != nil {
-			return s.loadErr
-		}
-		return fmt.Errorf("历史账单处于只读保护状态，拒绝清空原文件")
-	}
 	kept := make([]HistoryRecord, 0)
 	for _, cur := range s.records {
 		if cur.InFlight {

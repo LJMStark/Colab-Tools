@@ -39,14 +39,24 @@ if [ ! -f /tmp/colab-tools-session-start.ts ]; then
   date +%s > /tmp/colab-tools-session-start.ts 2>/dev/null || true
 fi
 
-# Gently release VRAM from any previously running LLM proxy if switching modes in-place (verify /proc/<pid>/cmdline)
-if [ -f /tmp/colab-tools-llama.pid ]; then
-  old_llm_pid="$(cat /tmp/colab-tools-llama.pid 2>/dev/null || true)"
-  if [ -n "$old_llm_pid" ] && [ -r "/proc/${old_llm_pid}/cmdline" ] && tr '\0' ' ' < "/proc/${old_llm_pid}/cmdline" | grep -q "llama-server"; then
-    kill "$old_llm_pid" 2>/dev/null || true
+stop_pidfile_matching() {
+  local pf="$1" pat="$2" pat2="${3:-}" rm_mode="${4:-always}"
+  [ -f "$pf" ] || return 0
+  local pid cmd=""
+  pid="$(cat "$pf" 2>/dev/null || true)"
+  if [ -n "$pid" ] && [ -r "/proc/${pid}/cmdline" ]; then
+    cmd="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    if echo "$cmd" | grep -q "$pat" && { [ -z "$pat2" ] || echo "$cmd" | grep -q "$pat2"; }; then
+      kill "$pid" 2>/dev/null || true
+      [ "$rm_mode" = "on_match" ] && rm -f "$pf"
+    fi
   fi
-  rm -f /tmp/colab-tools-llama.pid
-fi
+  [ "$rm_mode" = "always" ] && rm -f "$pf"
+  return 0
+}
+
+# Gently release VRAM from any previously running LLM proxy if switching modes in-place (verify /proc/<pid>/cmdline)
+stop_pidfile_matching /tmp/colab-tools-llama.pid "llama-server" "" always
 pkill -TERM -f '/content/bin/llama-server' 2>/dev/null || true
 
 if [ "$COMFY_RECIPE" != "h3" ] || [ "$H3_VARIANT" != "custom" ]; then
@@ -131,19 +141,8 @@ if [ "$USE_GOOGLE_DRIVE" = "1" ] && [ -d "/content/drive/MyDrive" ]; then
     fi
   fi
   OUTPUT_DIR="$DRIVE_OUTPUT_DIR"
-  mkdir -p \
-    "$OUTPUT_DIR" \
-    "$DRIVE_WORKFLOWS_DIR" \
-    "$DRIVE_SNAPSHOTS_DIR" \
-    "$DRIVE_EXTRA_MODELS_DIR/checkpoints" \
-    "$DRIVE_EXTRA_MODELS_DIR/diffusion_models" \
-    "$DRIVE_EXTRA_MODELS_DIR/text_encoders" \
-    "$DRIVE_EXTRA_MODELS_DIR/vae" \
-    "$DRIVE_EXTRA_MODELS_DIR/loras" \
-    "$DRIVE_EXTRA_MODELS_DIR/clip_vision" \
-    "$DRIVE_EXTRA_MODELS_DIR/controlnet" \
-    "$DRIVE_EXTRA_MODELS_DIR/upscale_models" \
-    "$DRIVE_EXTRA_MODELS_DIR/embeddings"
+  mkdir -p "$OUTPUT_DIR" "$DRIVE_WORKFLOWS_DIR" "$DRIVE_SNAPSHOTS_DIR" \
+    "$DRIVE_EXTRA_MODELS_DIR"/{checkpoints,diffusion_models,text_encoders,vae,loras,clip_vision,controlnet,upscale_models,embeddings}
   if [ "$COMFY_RECIPE" = "h3" ]; then
     mkdir -p "$DRIVE_MODELS_DIR/text_encoders" "$DRIVE_MODELS_DIR/vae" "$DRIVE_MODELS_DIR/diffusion_models"
   fi
@@ -198,37 +197,30 @@ for rel in ("user/default/ComfyUI-Manager/config.ini", "user/__manager/config.in
 PY
 
 # H3-specific custom nodes
+ensure_node() {
+  local name="$1" url="$2" err_msg="${3:-}"
+  local dst="$COMFY_DIR/custom_nodes/$name"
+  [ -d "$dst" ] && return 0
+  if [ -n "$err_msg" ]; then
+    git clone --depth 1 "$url" "$dst" || fail_deploy "$err_msg"
+  else
+    git clone --depth 1 "$url" "$dst" || true
+  fi
+}
 if [ "$COMFY_RECIPE" = "h3" ]; then
   if [ "$H3_VARIANT" = "flash" ] || [ "$H3_VARIANT" = "flash_gguf" ]; then
-    if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" ]; then
-      git clone --depth 1 https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" \
-        || fail_deploy "安装必需节点 ComfyUI-HyperFlow-Flash 失败"
-    fi
-    if [ "$H3_VARIANT" = "flash" ] && [ ! -d "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" ]; then
-      git clone --depth 1 https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" \
-        || fail_deploy "安装必需节点 comfyui_hyperflow_int8_nodes 失败"
-    fi
-    if [ "$H3_VARIANT" = "flash_gguf" ] && [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
-      git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" \
-        || fail_deploy "安装必需节点 ComfyUI-GGUF 失败"
-    fi
+    ensure_node ComfyUI-HyperFlow-Flash https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "安装必需节点 ComfyUI-HyperFlow-Flash 失败"
+    [ "$H3_VARIANT" = "flash" ] && ensure_node comfyui_hyperflow_int8_nodes https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git "安装必需节点 comfyui_hyperflow_int8_nodes 失败"
+    [ "$H3_VARIANT" = "flash_gguf" ] && ensure_node ComfyUI-GGUF https://github.com/city96/ComfyUI-GGUF.git "安装必需节点 ComfyUI-GGUF 失败"
   elif [ "$H3_VARIANT" = "custom" ]; then
-    if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" ]; then
-      git clone --depth 1 https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" || true
-    fi
-    if [ ! -d "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" ]; then
-      git clone --depth 1 https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git "$COMFY_DIR/custom_nodes/comfyui_hyperflow_int8_nodes" || true
-    fi
-    if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
-      git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" || true
-    fi
+    ensure_node ComfyUI-HyperFlow-Flash https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git
+    ensure_node comfyui_hyperflow_int8_nodes https://github.com/BennyDaBall930/comfyui_hyperflow_int8_nodes.git
+    ensure_node ComfyUI-GGUF https://github.com/city96/ComfyUI-GGUF.git
   fi
 fi
 
 # Server-side workflow missing-model downloader (downloads straight to VM NVMe)
-if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-Workflow-Models-Downloader" ]; then
-  git clone --depth 1 https://github.com/slahiri/ComfyUI-Workflow-Models-Downloader.git "$COMFY_DIR/custom_nodes/ComfyUI-Workflow-Models-Downloader" || true
-fi
+ensure_node ComfyUI-Workflow-Models-Downloader https://github.com/slahiri/ComfyUI-Workflow-Models-Downloader.git
 if [ -f "$COMFY_DIR/custom_nodes/ComfyUI-Workflow-Models-Downloader/requirements.txt" ]; then
   pip install -q -r "$COMFY_DIR/custom_nodes/ComfyUI-Workflow-Models-Downloader/requirements.txt" || true
 fi
@@ -333,29 +325,19 @@ yaml_path = pathlib.Path(sys.argv[1])
 base_path = pathlib.Path(sys.argv[2])
 base_q = json.dumps(str(base_path).rstrip("/") + "/")
 
-entries = {
-    "checkpoints": ["checkpoints/"],
+entries = {k: [f"{k}/"] for k in (
+    "checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras",
+    "clip_vision", "controlnet", "upscale_models", "embeddings", "style_models", "vae_approx",
+    "configs", "diffusers", "gligen", "hypernetworks", "photomaker", "audio_encoders",
+    "latent_upscale_models", "model_patches",
+)}
+entries.update({
     "diffusion_models": ["diffusion_models/", "unet/"],
     "unet": ["unet/", "diffusion_models/"],
     "text_encoders": ["text_encoders/", "clip/"],
     "clip": ["clip/", "text_encoders/"],
-    "vae": ["vae/"],
-    "loras": ["loras/"],
-    "clip_vision": ["clip_vision/"],
     "controlnet": ["controlnet/", "t2i_adapter/"],
-    "upscale_models": ["upscale_models/"],
-    "embeddings": ["embeddings/"],
-    "style_models": ["style_models/"],
-    "vae_approx": ["vae_approx/"],
-    "configs": ["configs/"],
-    "diffusers": ["diffusers/"],
-    "gligen": ["gligen/"],
-    "hypernetworks": ["hypernetworks/"],
-    "photomaker": ["photomaker/"],
-    "audio_encoders": ["audio_encoders/"],
-    "latent_upscale_models": ["latent_upscale_models/"],
-    "model_patches": ["model_patches/"],
-}
+})
 
 if base_path.is_dir():
     for child in sorted(base_path.iterdir(), key=lambda x: x.name):
@@ -390,6 +372,34 @@ if [ "$COMFY_RECIPE" = "h3" ]; then
     fi
   fi
 
+  rsync_atomic_verified() {
+    local src="$1" dst="$2" strict="$3" fail_msg="${4:-}"
+    local part="${dst}.part.$$"
+    rm -f "$part"
+    if ! rsync -ahW "$src" "$part"; then
+      rm -f "$part"
+      [ "$strict" = "1" ] && fail_deploy "$fail_msg"
+      return 0
+    fi
+    if ! python3 - "$src" "$part" "$dst" "$strict" <<'PY'
+import pathlib, sys
+src_p, part_p, dst_p = (pathlib.Path(p) for p in sys.argv[1:4])
+strict = sys.argv[4] == "1"
+src_sz = src_p.stat().st_size
+part_sz = part_p.stat().st_size if part_p.exists() else 0
+if src_sz > 0 and part_sz == src_sz:
+    part_p.replace(dst_p)
+else:
+    part_p.unlink(missing_ok=True)
+    if strict:
+        raise SystemExit(f"size mismatch copying {dst_p.name}: expected {src_sz}, got {part_sz}")
+PY
+    then
+      rm -f "$part"
+      [ "$strict" = "1" ] && exit 1
+    fi
+  }
+
   sync_or_download() {
     local sub_dir="$1"
     local filename="$2"
@@ -420,22 +430,7 @@ if [ "$COMFY_RECIPE" = "h3" ]; then
 
     if [ -n "$drive_src" ]; then
       echo "[rsync] Drive -> NVMe: $filename"
-      local part_dst="${local_dst}.part.$$"
-      rm -f "$part_dst"
-      if ! rsync -ahW "$drive_src" "$part_dst"; then
-        rm -f "$part_dst"
-        fail_deploy "从 Google Drive 拷贝模型失败：${filename}"
-      fi
-      python3 - "$drive_src" "$part_dst" "$local_dst" <<'PY'
-import pathlib, sys
-src_p, part_p, dst_p = (pathlib.Path(p) for p in sys.argv[1:])
-src_sz = src_p.stat().st_size
-part_sz = part_p.stat().st_size if part_p.exists() else 0
-if src_sz <= 0 or part_sz != src_sz:
-    part_p.unlink(missing_ok=True)
-    raise SystemExit(f"size mismatch copying {dst_p.name}: expected {src_sz}, got {part_sz}")
-part_p.replace(dst_p)
-PY
+      rsync_atomic_verified "$drive_src" "$local_dst" 1 "从 Google Drive 拷贝模型失败：${filename}"
       return 0
     fi
 
@@ -482,20 +477,7 @@ PY
       local drive_dst="$DRIVE_MODELS_DIR/${sub_dir}/${filename}"
       if [ ! -s "$drive_dst" ]; then
         echo "[backup] Caching base file to Drive: $filename"
-        local drive_part="${drive_dst}.part.$$"
-        rm -f "$drive_part"
-        if rsync -ahW "$local_dst" "$drive_part"; then
-          python3 - "$local_dst" "$drive_part" "$drive_dst" <<'PY' || rm -f "$drive_part"
-import pathlib, sys
-src_p, part_p, dst_p = (pathlib.Path(p) for p in sys.argv[1:])
-if part_p.exists() and part_p.stat().st_size == src_p.stat().st_size and src_p.stat().st_size > 0:
-    part_p.replace(dst_p)
-else:
-    part_p.unlink(missing_ok=True)
-PY
-        else
-          rm -f "$drive_part"
-        fi
+        rsync_atomic_verified "$local_dst" "$drive_dst" 0
       fi
     fi
   }
@@ -561,14 +543,8 @@ PY
       # Verify required GGUF nodes exist whenever custom weights include .gguf files.
       found_custom_gguf="$(find "$COMFY_DIR/models/diffusion_models" -maxdepth 2 -type f -iname '*.gguf' | head -n 1 || true)"
       if [ -n "$found_custom_gguf" ] || echo "${ACTUAL_FL2VA_MODEL:-} ${ACTUAL_REF2VA_MODEL:-}" | grep -qi '\.gguf'; then
-        if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" ]; then
-          git clone --depth 1 https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "$COMFY_DIR/custom_nodes/ComfyUI-HyperFlow-Flash" \
-            || fail_deploy "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-HyperFlow-Flash 失败"
-        fi
-        if [ ! -d "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" ]; then
-          git clone --depth 1 https://github.com/city96/ComfyUI-GGUF.git "$COMFY_DIR/custom_nodes/ComfyUI-GGUF" \
-            || fail_deploy "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-GGUF 失败"
-        fi
+        ensure_node ComfyUI-HyperFlow-Flash https://github.com/Video-Rebirth/ComfyUI-HyperFlow-Flash.git "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-HyperFlow-Flash 失败"
+        ensure_node ComfyUI-GGUF https://github.com/city96/ComfyUI-GGUF.git "自定义模式检测到 GGUF 权重，但安装必需节点 ComfyUI-GGUF 失败"
       fi
       ;;
     *)
@@ -638,26 +614,23 @@ class DriveNotMountedError(RuntimeError):
     pass
 
 
-def atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+def _atomic_stage(dst: pathlib.Path, write_fn) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     part = dst.with_name(f".{dst.name}.part.{os.getpid()}")
     try:
-        shutil.copy2(src, part)
+        write_fn(part)
         part.replace(dst)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
+
+
+def atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    _atomic_stage(dst, lambda part: shutil.copy2(src, part))
 
 
 def atomic_write_text(dst: pathlib.Path, text: str) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.with_name(f".{dst.name}.part.{os.getpid()}")
-    try:
-        part.write_text(text, encoding="utf-8")
-        part.replace(dst)
-    except BaseException:
-        part.unlink(missing_ok=True)
-        raise
+    _atomic_stage(dst, lambda part: part.write_text(text, encoding="utf-8"))
 
 
 def sha256_file(p: pathlib.Path) -> str:
@@ -1075,42 +1048,25 @@ text_enc = pick_model(text_encoders, ["qwen"]) or (text_encoders[0] if text_enco
 video_vae = pick_model(vaes, ["video"]) or (vaes[0] if vaes else "")
 audio_vae = pick_model(vaes, ["audio"]) or ""
 
-src_wf = None
+int8_prefs = [
+    nodes_root / "comfyui_hyperflow_int8_nodes" / "example_workflows" / "hyperflow_int8_i2v.json",
+    nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_int8.json",
+]
+# Strictly use GGUF-compatible loader workflows; never fall back to INT8 loader nodes.
+gguf_prefs = [
+    nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json",
+    nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v.json",
+]
 if variant == "flash":
-    preferred = [
-        nodes_root / "comfyui_hyperflow_int8_nodes" / "example_workflows" / "hyperflow_int8_i2v.json",
-        nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_int8.json",
-    ]
-    starter_name = "01_H3_Flash_起步模板.json"
+    preferred, starter_name = int8_prefs, "01_H3_Flash_起步模板.json"
 elif variant == "flash_gguf":
-    # Strictly use GGUF-compatible loader workflows; never fall back to INT8 loader nodes.
-    preferred = [
-        nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json",
-        nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v.json",
-    ]
-    starter_name = f"01_H3_GGUF_{gguf_quant}_起步模板.json"
+    preferred, starter_name = gguf_prefs, f"01_H3_GGUF_{gguf_quant}_起步模板.json"
 elif variant == "original":
-    preferred = [
-        comfy_dir / "templates" / "video_minimax_h3_i2v.json",
-    ]
-    starter_name = "01_H3_原版31B_起步模板.json"
+    preferred, starter_name = [comfy_dir / "templates" / "video_minimax_h3_i2v.json"], "01_H3_原版31B_起步模板.json"
 else:
-    if fl2va_model.lower().endswith(".gguf"):
-        preferred = [
-            nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_gguf.json",
-            nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v.json",
-        ]
-    else:
-        preferred = [
-            nodes_root / "comfyui_hyperflow_int8_nodes" / "example_workflows" / "hyperflow_int8_i2v.json",
-            nodes_root / "ComfyUI-HyperFlow-Flash" / "example_workflows" / "hyperflow_i2v_int8.json",
-        ]
+    preferred = gguf_prefs if fl2va_model.lower().endswith(".gguf") else int8_prefs
     starter_name = "01_H3_自定义_起步模板.json"
-
-for cand in preferred:
-    if cand.is_file():
-        src_wf = cand
-        break
+src_wf = next((c for c in preferred if c.is_file()), None)
 
 if src_wf is None:
     print(f"[workflow] No matching starter workflow found for variant={variant}; skipping auto-generation.", flush=True)
@@ -1169,12 +1125,7 @@ tmp_wf.replace(dst_wf)
 PY
 
 # Restart background workflow backup + idle unload guard daemon
-if [ -f /tmp/colab-tools-wf-sync.pid ]; then
-  old_wf_pid="$(cat /tmp/colab-tools-wf-sync.pid 2>/dev/null || true)"
-  if [ -n "$old_wf_pid" ] && [ -r "/proc/${old_wf_pid}/cmdline" ] && tr '\0' ' ' < "/proc/${old_wf_pid}/cmdline" | grep -q "colab-tools-wf-sync.py"; then
-    kill "$old_wf_pid" 2>/dev/null || true
-  fi
-fi
+stop_pidfile_matching /tmp/colab-tools-wf-sync.pid "colab-tools-wf-sync.py" "" never
 if [ "$DRIVE_AVAILABLE" = "1" ] || [ "${IDLE_AUTO_STOP_MINUTES:-0}" -gt 0 ] 2>/dev/null; then
   COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" H3_VARIANT="$H3_VARIANT" SERVICE_PORT="$SERVICE_PORT" \
     RESTORE_CUSTOM_NODES_SNAPSHOT="$RESTORE_CUSTOM_NODES_SNAPSHOT" IDLE_AUTO_STOP_MINUTES="$IDLE_AUTO_STOP_MINUTES" \
@@ -1185,16 +1136,7 @@ fi
 # 5. Cleanly retire any legacy unauthenticated cloudflared tunnel targeting this video port,
 #    then restart ComfyUI bound strictly to 127.0.0.1 (accessed via local encrypted SSH tunnel)
 write_status "启动画布" "88%" "ComfyUI" "0.88" "true" "正在启动 ComfyUI :${SERVICE_PORT}…"
-if [ -f /tmp/colab-tools-cloudflared.pid ]; then
-  old_cf_pid="$(cat /tmp/colab-tools-cloudflared.pid 2>/dev/null || true)"
-  if [ -n "$old_cf_pid" ] && [ -r "/proc/${old_cf_pid}/cmdline" ]; then
-    old_cf_cmd="$(tr '\0' ' ' < "/proc/${old_cf_pid}/cmdline" 2>/dev/null || true)"
-    if echo "$old_cf_cmd" | grep -q "cloudflared" && echo "$old_cf_cmd" | grep -q "127.0.0.1:${SERVICE_PORT}"; then
-      kill "$old_cf_pid" 2>/dev/null || true
-      rm -f /tmp/colab-tools-cloudflared.pid
-    fi
-  fi
-fi
+stop_pidfile_matching /tmp/colab-tools-cloudflared.pid "cloudflared" "127.0.0.1:${SERVICE_PORT}" on_match
 pkill -f "cloudflared.*tunnel.*127\.0\.0\.1:${SERVICE_PORT}\b" 2>/dev/null || true
 pkill -f "${COMFY_DIR}/main.py" 2>/dev/null || true
 for _ in $(seq 1 10); do

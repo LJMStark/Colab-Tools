@@ -64,6 +64,49 @@ func (s *Service) updateClientLocked() *updater.Client {
 	return &updater.Client{}
 }
 
+func (s *Service) cancelStagingLocked(resetProgress bool) context.CancelFunc {
+	s.stageGen++
+	cancel := s.stageCancel
+	s.stageCancel = nil
+	s.updateStaging = false
+	if resetProgress {
+		s.UpdateProgress = 0
+		s.UpdateStatusText = ""
+	}
+	return cancel
+}
+
+func (s *Service) takeStagedWorkDirLocked() string {
+	if s.stagedUpdate == nil {
+		return ""
+	}
+	dir := s.stagedUpdate.WorkDir
+	s.stagedUpdate = nil
+	return dir
+}
+
+func (s *Service) hasValidStagedLocked(info updater.ReleaseInfo) bool {
+	return s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, info) && stagedFilesPresent(s.stagedUpdate)
+}
+
+func removeDirIfSet(dir string) {
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func (s *Service) presentManualUpdateGuide(info updater.ReleaseInfo, msg string) {
+	s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
+		ID:           uuid.New().String(),
+		Kind:         core.PromptUpdateManualGuide,
+		Title:        "当前位置无法自动替换更新",
+		Message:      msg,
+		URL:          updater.SafeReleasePageURL(info.HTMLURL),
+		PrimaryLabel: "打开 GitHub 下载页",
+		CancelLabel:  "关闭",
+	}, "正在等待 Google Drive 授权，请先完成或跳过授权后再查看更新指引")
+}
+
 // LoadUpgradeHandover atomically claims and consumes any unexpired one-shot upgrade_handover.json
 // written right before an in-app restart upgrade. Must be called only after single-instance lock is acquired.
 func (s *Service) LoadUpgradeHandover() {
@@ -93,18 +136,21 @@ func (s *Service) startUpdateCheckLoop() {
 	if interval <= 0 {
 		interval = defaultUpdateCheckInterval
 	}
+	checkIfEnabled := func() {
+		s.mu.RLock()
+		enabled := s.Settings.AutoCheckUpdates
+		s.mu.RUnlock()
+		if enabled {
+			s.CheckForUpdates(false)
+		}
+	}
 	go func() {
 		select {
 		case <-s.stopLoops:
 			return
 		case <-time.After(initDelay):
 		}
-		s.mu.RLock()
-		autoCheck := s.Settings.AutoCheckUpdates
-		s.mu.RUnlock()
-		if autoCheck {
-			s.CheckForUpdates(false)
-		}
+		checkIfEnabled()
 		tk := time.NewTicker(interval)
 		defer tk.Stop()
 		for {
@@ -112,12 +158,7 @@ func (s *Service) startUpdateCheckLoop() {
 			case <-s.stopLoops:
 				return
 			case <-tk.C:
-				s.mu.RLock()
-				enabled := s.Settings.AutoCheckUpdates
-				s.mu.RUnlock()
-				if enabled {
-					s.CheckForUpdates(false)
-				}
+				checkIfEnabled()
 			}
 		}
 	}()
@@ -148,7 +189,7 @@ func (s *Service) CheckForUpdates(manual bool) {
 	info, hasUpdate, err := cli.CheckLatest(ctx, AppVersion)
 	now := time.Now()
 
-	var saveSnap *core.AppSettings
+	var needSave bool
 	var toast string
 	var stageCandidate *updater.ReleaseInfo
 	var staleWorkDir string
@@ -179,22 +220,17 @@ func (s *Service) CheckForUpdates(manual bool) {
 		if !manual && s.Settings.SkippedUpdateVersion == info.Version {
 			s.UpdateError = ""
 			s.AvailableUpdate = nil
-			if s.stagedUpdate != nil {
-				staleWorkDir = s.stagedUpdate.WorkDir
-				s.stagedUpdate = nil
-			}
+			staleWorkDir = s.takeStagedWorkDirLocked()
 		} else {
 			cp := *info
 			s.AvailableUpdate = &cp
 			if manual && s.Settings.SkippedUpdateVersion == info.Version {
 				s.Settings.SkippedUpdateVersion = ""
-				snap := s.cloneSettingsLocked()
-				saveSnap = &snap
+				needSave = true
 			}
-			alreadyStaged := s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, cp) && stagedFilesPresent(s.stagedUpdate)
-			if !alreadyStaged && s.stagedUpdate != nil {
-				staleWorkDir = s.stagedUpdate.WorkDir
-				s.stagedUpdate = nil
+			alreadyStaged := s.hasValidStagedLocked(cp)
+			if !alreadyStaged {
+				staleWorkDir = s.takeStagedWorkDirLocked()
 			}
 			if cli.ForWindows() {
 				s.UpdateError = ""
@@ -216,10 +252,7 @@ func (s *Service) CheckForUpdates(manual bool) {
 					}
 				} else if manual || (s.Settings.AutoCheckUpdates && !inCooldown) {
 					if s.updateStaging {
-						s.stageGen++
-						cancelOldStage = s.stageCancel
-						s.stageCancel = nil
-						s.updateStaging = false
+						cancelOldStage = s.cancelStagingLocked(false)
 					}
 					s.UpdateError = ""
 					cand := cp
@@ -237,17 +270,9 @@ func (s *Service) CheckForUpdates(manual bool) {
 		s.AvailableUpdate = nil
 		s.updateManualRequired = false
 		if s.updateStaging {
-			s.stageGen++
-			cancelOldStage = s.stageCancel
-			s.stageCancel = nil
-			s.updateStaging = false
-			s.UpdateProgress = 0
-			s.UpdateStatusText = ""
+			cancelOldStage = s.cancelStagingLocked(true)
 		}
-		if s.stagedUpdate != nil {
-			staleWorkDir = s.stagedUpdate.WorkDir
-			s.stagedUpdate = nil
-		}
+		staleWorkDir = s.takeStagedWorkDirLocked()
 		if manual {
 			toast = fmt.Sprintf("当前已是最新版本 v%s", AppVersion)
 		}
@@ -257,11 +282,9 @@ func (s *Service) CheckForUpdates(manual bool) {
 	if cancelOldStage != nil {
 		cancelOldStage()
 	}
-	if staleWorkDir != "" {
-		_ = os.RemoveAll(staleWorkDir)
-	}
-	if saveSnap != nil {
-		s.saveSettingsSnapshot(*saveSnap)
+	removeDirIfSet(staleWorkDir)
+	if needSave {
+		s.saveSettings()
 	}
 	s.notifyUI()
 	if toast != "" {
@@ -278,30 +301,23 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	svcCtx, svcCancel := s.serviceContext()
 	stageCtx, stageCancel := context.WithCancel(svcCtx)
 
+	abortEarly := func(ready bool) (bool, string) {
+		s.mu.Unlock()
+		stageCancel()
+		svcCancel()
+		return ready, ""
+	}
 	s.mu.Lock()
 	if s.serviceClosed {
-		s.mu.Unlock()
-		stageCancel()
-		svcCancel()
-		return false, ""
+		return abortEarly(false)
 	}
-	if s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, info) && stagedFilesPresent(s.stagedUpdate) {
-		s.mu.Unlock()
-		stageCancel()
-		svcCancel()
-		return true, ""
+	if s.hasValidStagedLocked(info) {
+		return abortEarly(true)
 	}
 	if s.updateStaging && sameReleaseAsset(s.stagingInfo, info) {
-		s.mu.Unlock()
-		stageCancel()
-		svcCancel()
-		return false, ""
+		return abortEarly(false)
 	}
-	var prevCancel context.CancelFunc
-	if s.updateStaging {
-		prevCancel = s.stageCancel
-	}
-	s.stageGen++
+	prevCancel := s.cancelStagingLocked(false)
 	myGen := s.stageGen
 	s.stageCancel = stageCancel
 	s.stagingInfo = info
@@ -377,13 +393,7 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 			setStage(0.35, fmt.Sprintf("正在后台下载 v%s…", info.Version))
 			return
 		}
-		ratio := float64(downloaded) / float64(total)
-		if ratio < 0 {
-			ratio = 0
-		}
-		if ratio > 1 {
-			ratio = 1
-		}
+		ratio := min(1.0, max(0.0, float64(downloaded)/float64(total)))
 		setStage(0.05+ratio*0.80, fmt.Sprintf("正在后台下载 v%s（%.0f%%）…", info.Version, ratio*100))
 	}
 
@@ -403,15 +413,13 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 		setStage(0.06, fmt.Sprintf("正在后台下载 v%s…", info.Version))
 		zipPath, workDir, err := cli.DownloadAndVerifySHA256(stageCtx, info, onProgress)
 		if err != nil {
-			if workDir != "" {
-				_ = os.RemoveAll(workDir)
-			}
+			removeDirIfSet(workDir)
 			return finishFail(err.Error(), false)
 		}
 		setStage(0.90, "正在校验安装包签名与架构…")
 		newAppPath, err := updater.ExtractAndVerifyAppBundle(stageCtx, zipPath, workDir, updater.DefaultBundleID, info.Version, currentAppPath)
 		if err != nil {
-			_ = os.RemoveAll(workDir)
+			removeDirIfSet(workDir)
 			return finishFail(err.Error(), false)
 		}
 		// Remove redundant archive once verified .app is extracted to avoid keeping extra disk footprint
@@ -437,9 +445,7 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 			s.UpdateStatusText = ""
 		}
 		s.mu.Unlock()
-		if discardDir != "" {
-			_ = os.RemoveAll(discardDir)
-		}
+		removeDirIfSet(discardDir)
 		s.notifyUI()
 		return false, ""
 	}
@@ -455,9 +461,7 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 	s.UpdateStatusText = fmt.Sprintf("v%s 已就绪，点击右上角「重启以安装更新」", info.Version)
 	s.mu.Unlock()
 
-	if prevDir != "" {
-		_ = os.RemoveAll(prevDir)
-	}
+	removeDirIfSet(prevDir)
 	s.notifyUI()
 	return true, ""
 }
@@ -465,8 +469,6 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 // SkipAvailableUpdate persists the currently advertised version as skipped, cancels any in-flight staging,
 // and cleans any staged archive.
 func (s *Service) SkipAvailableUpdate() {
-	var cleanWorkDir string
-	var cancelStage context.CancelFunc
 	s.mu.Lock()
 	if s.AvailableUpdate == nil || s.UpdateInstalling {
 		s.mu.Unlock()
@@ -476,27 +478,16 @@ func (s *Service) SkipAvailableUpdate() {
 	s.Settings.SkippedUpdateVersion = ver
 	s.AvailableUpdate = nil
 	s.updateManualRequired = false
-	s.stageGen++
-	cancelStage = s.stageCancel
-	s.stageCancel = nil
-	s.updateStaging = false
-	s.UpdateProgress = 0
-	s.UpdateStatusText = ""
+	cancelStage := s.cancelStagingLocked(true)
 	s.UpdateError = ""
-	if s.stagedUpdate != nil {
-		cleanWorkDir = s.stagedUpdate.WorkDir
-		s.stagedUpdate = nil
-	}
-	snap := s.cloneSettingsLocked()
+	cleanWorkDir := s.takeStagedWorkDirLocked()
 	s.mu.Unlock()
 
 	if cancelStage != nil {
 		cancelStage()
 	}
-	if cleanWorkDir != "" {
-		_ = os.RemoveAll(cleanWorkDir)
-	}
-	s.saveSettingsSnapshot(snap)
+	removeDirIfSet(cleanWorkDir)
+	s.saveSettings()
 	s.notifyUI()
 	s.ShowToast(fmt.Sprintf("已跳过 v%s，后续可在「设置」或点右上角版本号重新检查", ver))
 }
@@ -603,23 +594,13 @@ func (s *Service) RequestInstallUpdate() {
 
 	if manualRequired {
 		if windowsDownload {
-			if s.URLOpener != nil {
-				s.URLOpener(updater.SafeReleasePageURL(info.HTMLURL))
-			}
+			s.openURL(updater.SafeReleasePageURL(info.HTMLURL))
 			return
 		}
 		if manualErr == "" {
 			manualErr = "当前应用所在位置无法自动覆盖替换，请先拖入 /Applications 或前往 GitHub 手动下载新版。"
 		}
-		s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
-			ID:           uuid.New().String(),
-			Kind:         core.PromptUpdateManualGuide,
-			Title:        "当前位置无法自动替换更新",
-			Message:      manualErr,
-			URL:          updater.SafeReleasePageURL(info.HTMLURL),
-			PrimaryLabel: "打开 GitHub 下载页",
-			CancelLabel:  "关闭",
-		}, "正在等待 Google Drive 授权，请先完成或跳过授权后再查看更新指引")
+		s.presentManualUpdateGuide(info, manualErr)
 		return
 	}
 
@@ -697,16 +678,13 @@ func (s *Service) performUpdateInstall() {
 		return
 	}
 	info := *s.AvailableUpdate
-	hasStaged := s.stagedUpdate != nil && sameReleaseAsset(s.stagedUpdate.Info, info) && stagedFilesPresent(s.stagedUpdate)
+	hasStaged := s.hasValidStagedLocked(info)
 	var brokenDir string
-	if !hasStaged && s.stagedUpdate != nil {
-		brokenDir = s.stagedUpdate.WorkDir
-		s.stagedUpdate = nil
+	if !hasStaged {
+		brokenDir = s.takeStagedWorkDirLocked()
 	}
 	s.mu.Unlock()
-	if brokenDir != "" {
-		_ = os.RemoveAll(brokenDir)
-	}
+	removeDirIfSet(brokenDir)
 
 	// If not yet staged (or cached files disappeared from /tmp), prepare synchronously first
 	if !hasStaged {
@@ -716,15 +694,7 @@ func (s *Service) performUpdateInstall() {
 			manualReq := s.updateManualRequired
 			s.mu.RUnlock()
 			if manualReq {
-				s.PresentActionPromptIfNoDriveAuth(&core.UserActionPrompt{
-					ID:           uuid.New().String(),
-					Kind:         core.PromptUpdateManualGuide,
-					Title:        "当前位置无法自动替换更新",
-					Message:      errMsg,
-					URL:          updater.SafeReleasePageURL(info.HTMLURL),
-					PrimaryLabel: "打开 GitHub 下载页",
-					CancelLabel:  "关闭",
-				}, "正在等待 Google Drive 授权，请先完成或跳过授权后再查看更新指引")
+				s.presentManualUpdateGuide(info, errMsg)
 			}
 			return
 		}
@@ -738,9 +708,7 @@ func (s *Service) performUpdateInstall() {
 		return
 	}
 	if stoppingActive, stoppingNames := s.hasActiveStoppingLocked(); stoppingActive {
-		s.mu.Unlock()
 		msg := fmt.Sprintf("%s 正在关机止损，已暂缓本次重启以防云端漏关机；待停机完成后可再次点升级", stoppingNames)
-		s.mu.Lock()
 		s.UpdateError = msg
 		s.mu.Unlock()
 		s.notifyUI()
@@ -748,15 +716,12 @@ func (s *Service) performUpdateInstall() {
 		return
 	}
 	if !stagedFilesPresent(s.stagedUpdate) {
-		stale := s.stagedUpdate.WorkDir
-		s.stagedUpdate = nil
+		stale := s.takeStagedWorkDirLocked()
 		s.UpdateError = "已暂存的安装包文件失效，请再点一次重新下载"
 		s.UpdateProgress = 0
 		s.UpdateStatusText = ""
 		s.mu.Unlock()
-		if stale != "" {
-			_ = os.RemoveAll(stale)
-		}
+		removeDirIfSet(stale)
 		s.notifyUI()
 		s.ShowToast("已暂存的安装包已失效，请再次点击重试下载")
 		return
@@ -790,9 +755,7 @@ func (s *Service) performUpdateInstall() {
 			s.UpdateStatusText = ""
 		}
 		s.mu.Unlock()
-		if discardDir != "" {
-			_ = os.RemoveAll(discardDir)
-		}
+		removeDirIfSet(discardDir)
 		s.notifyUI()
 		s.ShowToast("自动升级暂缓：" + msg)
 	}

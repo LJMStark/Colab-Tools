@@ -10,6 +10,8 @@ import (
 
 	"github.com/LJMStark/Colab-Tools/assets"
 	"github.com/LJMStark/Colab-Tools/internal/core"
+	"github.com/LJMStark/Colab-Tools/internal/doctor"
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -113,144 +115,148 @@ func TrayIconPNG(running bool) []byte {
 }
 
 type Palette struct {
-	Dark                   bool
-	BgTop                  ui.Color
-	BgBottom               ui.Color
-	VibrancyScrimTop       ui.Color
-	VibrancyScrimBottom    ui.Color
-	CardBg                 ui.Color
-	CardTop                ui.Color
-	CardBottom             ui.Color
-	ModalBg                ui.Color
-	CardBorderTop          ui.Color
-	CardBorderBottom       ui.Color
-	CardInnerTopLight      ui.Color
-	CardShadow             ui.Color
-	RecessedBg             ui.Color
-	RecessedBorder         ui.Color
-	RecessedInnerShadow    ui.Color
-	SubtleBg               ui.Color
-	SubtleHoverBg          ui.Color
-	SubtleBorder           ui.Color
-	DisabledBg             ui.Color
-	DisabledBorder         ui.Color
-	RowSelectedBg          ui.Color
-	RowSelectedBorder      ui.Color
-	RowDivider             ui.Color
-	Divider                ui.Color
-	TextPrimary            ui.Color
-	TextMuted              ui.Color
-	TextFaint              ui.Color
-	NavBg                  ui.Color
-	NavPillBg              ui.Color
-	NavPillText            ui.Color
-	Emerald                ui.Color
-	Amber                  ui.Color
-	Sky                    ui.Color
-	Coral                  ui.Color
-	Cyan                   ui.Color
-	Violet                 ui.Color
-	PrimaryBtnBg           ui.Color
-	PrimaryBtnFg           ui.Color
-	PrimaryBtnTop          ui.Color
-	PrimaryBtnBottom       ui.Color
-	PrimaryBtnBorderTop    ui.Color
-	PrimaryBtnBorderBottom ui.Color
+	Dark                bool
+	BgTop               ui.Color
+	BgBottom            ui.Color
+	VibrancyScrimTop    ui.Color
+	VibrancyScrimBottom ui.Color
+	CardBg              ui.Color
+	CardTop             ui.Color
+	CardBottom          ui.Color
+	ModalBg             ui.Color
+	CardBorderTop       ui.Color
+	CardBorderBottom    ui.Color
+	CardInnerTopLight   ui.Color
+	RecessedBg          ui.Color
+	RecessedBorder      ui.Color
+	RecessedInnerShadow ui.Color
+	SubtleBg            ui.Color
+	SubtleHoverBg       ui.Color
+	SubtleBorder        ui.Color
+	DisabledBg          ui.Color
+	RowSelectedBg       ui.Color
+	RowDivider          ui.Color
+	Divider             ui.Color
+	TextPrimary         ui.Color
+	TextMuted           ui.Color
+	TextFaint           ui.Color
+	NavBg               ui.Color
+	NavPillBg           ui.Color
+	NavPillText         ui.Color
+	Emerald             ui.Color
+	Amber               ui.Color
+	Sky                 ui.Color
+	Coral               ui.Color
+	Cyan                ui.Color
+	Violet              ui.Color
+	PrimaryBtnFg        ui.Color
+	PrimaryBtnTop       ui.Color
+	PrimaryBtnBottom    ui.Color
 }
 
 func PaletteFor(dark bool) Palette {
 	if dark {
 		return Palette{
-			Dark:                   true,
-			BgTop:                  ui.RGB(62, 48, 29),
-			BgBottom:               ui.RGB(29, 23, 17),
-			VibrancyScrimTop:       ui.RGBA(34, 26, 17, 0.44),
-			VibrancyScrimBottom:    ui.RGBA(20, 16, 12, 0.56),
-			CardBg:                 ui.RGBA(22, 18, 13, 0.44),
-			CardTop:                ui.RGBA(28, 22, 16, 0.46),
-			CardBottom:             ui.RGBA(20, 16, 12, 0.38),
-			ModalBg:                ui.RGBA(36, 30, 23, 0.96),
-			CardBorderTop:          ui.RGBA(255, 246, 230, 0.085),
-			CardBorderBottom:       ui.RGBA(255, 246, 230, 0.025),
-			CardInnerTopLight:      ui.RGBA(255, 246, 230, 0.045),
-			CardShadow:             ui.RGBA(0, 0, 0, 0.22),
-			RecessedBg:             ui.RGBA(14, 11, 8, 0.34),
-			RecessedBorder:         ui.RGBA(255, 246, 230, 0.04),
-			RecessedInnerShadow:    ui.RGBA(0, 0, 0, 0.18),
-			SubtleBg:               ui.RGBA(255, 248, 235, 0.065),
-			SubtleHoverBg:          ui.RGBA(255, 248, 235, 0.12),
-			SubtleBorder:           ui.RGBA(255, 246, 230, 0.07),
-			DisabledBg:             ui.RGBA(255, 248, 235, 0.03),
-			DisabledBorder:         ui.RGBA(255, 246, 230, 0.04),
-			RowSelectedBg:          ui.RGBA(255, 248, 235, 0.055),
-			RowSelectedBorder:      ui.RGBA(255, 246, 230, 0.08),
-			RowDivider:             ui.RGBA(255, 246, 230, 0.045),
-			Divider:                ui.RGBA(255, 246, 230, 0.075),
-			TextPrimary:            ui.RGBA(253, 249, 242, 0.93),
-			TextMuted:              ui.RGBA(250, 243, 230, 0.58),
-			TextFaint:              ui.RGBA(248, 240, 224, 0.38),
-			NavBg:                  ui.RGBA(18, 14, 10, 0.36),
-			NavPillBg:              ui.RGBA(253, 250, 244, 0.95),
-			NavPillText:            ui.RGB(28, 23, 18),
-			Emerald:                ui.RGB(68, 206, 138),
-			Amber:                  ui.RGB(238, 178, 84),
-			Sky:                    ui.RGB(94, 168, 245),
-			Coral:                  ui.RGB(236, 106, 96),
-			Cyan:                   ui.RGB(84, 198, 214),
-			Violet:                 ui.RGB(160, 128, 246),
-			PrimaryBtnBg:           ui.RGB(238, 172, 68),
-			PrimaryBtnFg:           ui.RGB(26, 21, 16),
-			PrimaryBtnTop:          ui.RGB(246, 188, 88),
-			PrimaryBtnBottom:       ui.RGB(224, 152, 46),
-			PrimaryBtnBorderTop:    ui.RGBA(255, 236, 192, 0.55),
-			PrimaryBtnBorderBottom: ui.RGBA(172, 108, 20, 0.45),
+			Dark:                true,
+			BgTop:               ui.RGB(62, 48, 29),
+			BgBottom:            ui.RGB(29, 23, 17),
+			VibrancyScrimTop:    ui.RGBA(34, 26, 17, 0.44),
+			VibrancyScrimBottom: ui.RGBA(20, 16, 12, 0.56),
+			CardBg:              ui.RGBA(22, 18, 13, 0.44),
+			CardTop:             ui.RGBA(28, 22, 16, 0.46),
+			CardBottom:          ui.RGBA(20, 16, 12, 0.38),
+			ModalBg:             ui.RGBA(36, 30, 23, 0.96),
+			CardBorderTop:       ui.RGBA(255, 246, 230, 0.085),
+			CardBorderBottom:    ui.RGBA(255, 246, 230, 0.025),
+			CardInnerTopLight:   ui.RGBA(255, 246, 230, 0.045),
+			RecessedBg:          ui.RGBA(14, 11, 8, 0.34),
+			RecessedBorder:      ui.RGBA(255, 246, 230, 0.04),
+			RecessedInnerShadow: ui.RGBA(0, 0, 0, 0.18),
+			SubtleBg:            ui.RGBA(255, 248, 235, 0.065),
+			SubtleHoverBg:       ui.RGBA(255, 248, 235, 0.12),
+			SubtleBorder:        ui.RGBA(255, 246, 230, 0.07),
+			DisabledBg:          ui.RGBA(255, 248, 235, 0.03),
+			RowSelectedBg:       ui.RGBA(255, 248, 235, 0.055),
+			RowDivider:          ui.RGBA(255, 246, 230, 0.045),
+			Divider:             ui.RGBA(255, 246, 230, 0.075),
+			TextPrimary:         ui.RGBA(253, 249, 242, 0.93),
+			TextMuted:           ui.RGBA(250, 243, 230, 0.58),
+			TextFaint:           ui.RGBA(248, 240, 224, 0.38),
+			NavBg:               ui.RGBA(18, 14, 10, 0.36),
+			NavPillBg:           ui.RGBA(253, 250, 244, 0.95),
+			NavPillText:         ui.RGB(28, 23, 18),
+			Emerald:             ui.RGB(68, 206, 138),
+			Amber:               ui.RGB(238, 178, 84),
+			Sky:                 ui.RGB(94, 168, 245),
+			Coral:               ui.RGB(236, 106, 96),
+			Cyan:                ui.RGB(84, 198, 214),
+			Violet:              ui.RGB(160, 128, 246),
+			PrimaryBtnFg:        ui.RGB(26, 21, 16),
+			PrimaryBtnTop:       ui.RGB(246, 188, 88),
+			PrimaryBtnBottom:    ui.RGB(224, 152, 46),
 		}
 	}
 	return Palette{
-		Dark:                   false,
-		BgTop:                  ui.RGB(244, 240, 232),
-		BgBottom:               ui.RGB(231, 225, 214),
-		VibrancyScrimTop:       ui.RGBA(248, 244, 236, 0.56),
-		VibrancyScrimBottom:    ui.RGBA(238, 233, 222, 0.64),
-		CardBg:                 ui.RGBA(255, 253, 249, 0.72),
-		CardTop:                ui.RGBA(255, 254, 250, 0.78),
-		CardBottom:             ui.RGBA(250, 247, 240, 0.68),
-		ModalBg:                ui.RGBA(252, 250, 245, 0.97),
-		CardBorderTop:          ui.RGBA(255, 255, 255, 0.75),
-		CardBorderBottom:       ui.RGBA(38, 30, 20, 0.08),
-		CardInnerTopLight:      ui.RGBA(255, 255, 255, 0.65),
-		CardShadow:             ui.RGBA(36, 28, 18, 0.06),
-		RecessedBg:             ui.RGBA(38, 30, 20, 0.05),
-		RecessedBorder:         ui.RGBA(38, 30, 20, 0.06),
-		RecessedInnerShadow:    ui.RGBA(38, 30, 20, 0.05),
-		SubtleBg:               ui.RGBA(38, 30, 20, 0.055),
-		SubtleHoverBg:          ui.RGBA(38, 30, 20, 0.10),
-		SubtleBorder:           ui.RGBA(38, 30, 20, 0.08),
-		DisabledBg:             ui.RGBA(38, 30, 20, 0.03),
-		DisabledBorder:         ui.RGBA(38, 30, 20, 0.05),
-		RowSelectedBg:          ui.RGBA(218, 138, 30, 0.08),
-		RowSelectedBorder:      ui.RGBA(218, 138, 30, 0.18),
-		RowDivider:             ui.RGBA(38, 30, 20, 0.055),
-		Divider:                ui.RGBA(38, 30, 20, 0.085),
-		TextPrimary:            ui.RGB(28, 25, 21),
-		TextMuted:              ui.RGBA(28, 25, 21, 0.58),
-		TextFaint:              ui.RGBA(28, 25, 21, 0.38),
-		NavBg:                  ui.RGBA(38, 30, 20, 0.075),
-		NavPillBg:              ui.RGB(34, 30, 26),
-		NavPillText:            ui.RGB(252, 250, 245),
-		Emerald:                ui.RGB(20, 158, 96),
-		Amber:                  ui.RGB(212, 128, 18),
-		Sky:                    ui.RGB(36, 118, 224),
-		Coral:                  ui.RGB(212, 68, 58),
-		Cyan:                   ui.RGB(20, 146, 170),
-		Violet:                 ui.RGB(122, 82, 226),
-		PrimaryBtnBg:           ui.RGB(232, 156, 36),
-		PrimaryBtnFg:           ui.RGB(24, 20, 16),
-		PrimaryBtnTop:          ui.RGB(244, 170, 52),
-		PrimaryBtnBottom:       ui.RGB(220, 136, 18),
-		PrimaryBtnBorderTop:    ui.RGBA(255, 228, 168, 0.7),
-		PrimaryBtnBorderBottom: ui.RGBA(178, 102, 8, 0.45),
+		Dark:                false,
+		BgTop:               ui.RGB(244, 240, 232),
+		BgBottom:            ui.RGB(231, 225, 214),
+		VibrancyScrimTop:    ui.RGBA(248, 244, 236, 0.56),
+		VibrancyScrimBottom: ui.RGBA(238, 233, 222, 0.64),
+		CardBg:              ui.RGBA(255, 253, 249, 0.72),
+		CardTop:             ui.RGBA(255, 254, 250, 0.78),
+		CardBottom:          ui.RGBA(250, 247, 240, 0.68),
+		ModalBg:             ui.RGBA(252, 250, 245, 0.97),
+		CardBorderTop:       ui.RGBA(255, 255, 255, 0.75),
+		CardBorderBottom:    ui.RGBA(38, 30, 20, 0.08),
+		CardInnerTopLight:   ui.RGBA(255, 255, 255, 0.65),
+		RecessedBg:          ui.RGBA(38, 30, 20, 0.05),
+		RecessedBorder:      ui.RGBA(38, 30, 20, 0.06),
+		RecessedInnerShadow: ui.RGBA(38, 30, 20, 0.05),
+		SubtleBg:            ui.RGBA(38, 30, 20, 0.055),
+		SubtleHoverBg:       ui.RGBA(38, 30, 20, 0.10),
+		SubtleBorder:        ui.RGBA(38, 30, 20, 0.08),
+		DisabledBg:          ui.RGBA(38, 30, 20, 0.03),
+		RowSelectedBg:       ui.RGBA(218, 138, 30, 0.08),
+		RowDivider:          ui.RGBA(38, 30, 20, 0.055),
+		Divider:             ui.RGBA(38, 30, 20, 0.085),
+		TextPrimary:         ui.RGB(28, 25, 21),
+		TextMuted:           ui.RGBA(28, 25, 21, 0.58),
+		TextFaint:           ui.RGBA(28, 25, 21, 0.38),
+		NavBg:               ui.RGBA(38, 30, 20, 0.075),
+		NavPillBg:           ui.RGB(34, 30, 26),
+		NavPillText:         ui.RGB(252, 250, 245),
+		Emerald:             ui.RGB(20, 158, 96),
+		Amber:               ui.RGB(212, 128, 18),
+		Sky:                 ui.RGB(36, 118, 224),
+		Coral:               ui.RGB(212, 68, 58),
+		Cyan:                ui.RGB(20, 146, 170),
+		Violet:              ui.RGB(122, 82, 226),
+		PrimaryBtnFg:        ui.RGB(24, 20, 16),
+		PrimaryBtnTop:       ui.RGB(244, 170, 52),
+		PrimaryBtnBottom:    ui.RGB(220, 136, 18),
 	}
+}
+
+func resolveThemePalette(c *ui.Context, forceTheme, pref string) Palette {
+	dark := true
+	switch {
+	case forceTheme == "dark":
+		dark = true
+	case forceTheme == "light":
+		dark = false
+	case pref == "dark":
+		dark = true
+	case pref == "light":
+		dark = false
+	case mygo.App.IsReady():
+		dark = mygo.Theme.IsDark()
+	}
+	if dark {
+		c.SetTheme(ui.DarkTheme())
+	} else {
+		c.SetTheme(ui.LightTheme())
+	}
+	return PaletteFor(dark)
 }
 
 func WithAlpha(c ui.Color, a float32) ui.Color {
@@ -261,22 +267,18 @@ func WithAlpha(c ui.Color, a float32) ui.Color {
 // when available (explicitly clearing MyGo's opaque theme root fill), or paints a warm bronze/amber
 // ambient frosted-glass fallback when offscreen.
 func ApplyWindowBackdrop(c *ui.Context, el ui.Element, pal Palette) ui.Element {
-	if c.Vibrancy() {
+	vibrant := c.Vibrancy()
+	from, to := pal.BgTop, pal.BgBottom
+	if vibrant {
 		c.Root().Background(ui.Transparent)
-		return el.LinearGradient(ui.LinearGradient{
-			From:  pal.VibrancyScrimTop,
-			To:    pal.VibrancyScrimBottom,
-			Angle: 180,
-		}).Draw(func(p *ui.Painter, r ui.Rect) {
-			drawAmbientWarmth(p, r, pal, true)
-		})
+		from, to = pal.VibrancyScrimTop, pal.VibrancyScrimBottom
 	}
 	return el.LinearGradient(ui.LinearGradient{
-		From:  pal.BgTop,
-		To:    pal.BgBottom,
+		From:  from,
+		To:    to,
 		Angle: 180,
 	}).Draw(func(p *ui.Painter, r ui.Rect) {
-		drawAmbientWarmth(p, r, pal, false)
+		drawAmbientWarmth(p, r, pal, vibrant)
 	})
 }
 
@@ -389,23 +391,27 @@ func PrimaryBtn(c *ui.Context, pal Palette, label, iconName string, danger, disa
 	if disabled {
 		fg = pal.TextFaint
 		el.Background(pal.DisabledBg)
-	} else if danger {
-		topCol := pal.Coral
-		botCol := pal.Coral.Mix(ui.RGB(0, 0, 0), 0.14)
+	} else {
+		topCol, botCol := pal.PrimaryBtnTop, pal.PrimaryBtnBottom
+		hoverTop, hoverBot := float32(0.07), float32(0.05)
+		insetAlpha := float32(0.36)
+		shadowY, shadowBlur, shadowCol := float32(5), float32(16), ui.RGBA(235, 158, 36, 0.34)
+		if danger {
+			topCol = pal.Coral
+			botCol = pal.Coral.Mix(ui.RGB(0, 0, 0), 0.14)
+			hoverTop, hoverBot = 0.08, 0.06
+			insetAlpha = 0.22
+			shadowY, shadowBlur, shadowCol = 4, 14, WithAlpha(pal.Coral, 0.32)
+			fg = ui.RGB(255, 255, 255)
+		}
 		if el.Hovered() {
-			topCol = topCol.Mix(ui.RGB(255, 255, 255), 0.08)
-			botCol = botCol.Mix(ui.RGB(255, 255, 255), 0.06)
+			topCol = topCol.Mix(ui.RGB(255, 255, 255), hoverTop)
+			botCol = botCol.Mix(ui.RGB(255, 255, 255), hoverBot)
 		}
 		el.LinearGradient(ui.LinearGradient{From: topCol, To: botCol, Angle: 180}).
-			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.22)).
-			Shadow(0, 4, 14, -4, WithAlpha(pal.Coral, 0.32)).
+			InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, insetAlpha)).
+			Shadow(0, shadowY, shadowBlur, -4, shadowCol).
 			Cursor(ui.CursorPointer)
-		fg = ui.RGB(255, 255, 255)
-		if onClick != nil {
-			el.OnClick(onClick)
-		}
-	} else {
-		styleAmberMetallicButton(el, pal, false)
 		if onClick != nil {
 			el.OnClick(onClick)
 		}
@@ -474,13 +480,12 @@ func ChipToggle(c *ui.Context, pal Palette, label string, active, fill bool, onC
 	fg := pal.TextMuted
 	fw := 500
 	if active {
+		alpha := float32(0.20)
 		if pal.Dark {
-			bg = WithAlpha(pal.Amber, 0.24)
-			fg = pal.TextPrimary
-		} else {
-			bg = WithAlpha(pal.Amber, 0.20)
-			fg = pal.TextPrimary
+			alpha = 0.24
 		}
+		bg = WithAlpha(pal.Amber, alpha)
+		fg = pal.TextPrimary
 		fw = 600
 	} else if el.Hovered() {
 		bg = pal.SubtleHoverBg
@@ -534,13 +539,6 @@ func StatusPill(c *ui.Context, pal Palette, dotCol *ui.Color, label string) {
 			}
 			ui.Text(c, label).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
 		})
-}
-
-// NeutralBadge renders the uniform quiet dark-gray translucent pill used on every card top-right.
-func NeutralBadge(c *ui.Context, pal Palette, text string) {
-	ui.Row(c).Padding(3, 8).Radius(6).Background(pal.SubtleBg).Shrink(0).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, text).FontSize(11).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1)
-	})
 }
 
 func Badge(c *ui.Context, pal Palette, text string, tint *ui.Color) {
@@ -668,30 +666,6 @@ func DrawPrecisionLED(c *ui.Context, col ui.Color, size float32) {
 	})
 }
 
-func styleAmberMetallicButton(el ui.Element, pal Palette, disabled bool) {
-	if disabled {
-		el.Background(pal.DisabledBg)
-		return
-	}
-	topCol := pal.PrimaryBtnTop
-	botCol := pal.PrimaryBtnBottom
-	if el.Hovered() {
-		topCol = topCol.Mix(ui.RGB(255, 255, 255), 0.07)
-		botCol = botCol.Mix(ui.RGB(255, 255, 255), 0.05)
-	}
-	el.LinearGradient(ui.LinearGradient{
-		From: topCol, To: botCol, Angle: 180,
-	}).
-		InsetShadow(0, 1, 0, 0, ui.RGBA(255, 255, 255, 0.36)).
-		Shadow(0, 5, 16, -4, ui.RGBA(235, 158, 36, 0.34)).
-		Cursor(ui.CursorPointer)
-}
-
-// DrawPrecisionBackdrop is kept for compatibility; delegates to the warm ambient renderer.
-func DrawPrecisionBackdrop(p *ui.Painter, r ui.Rect, pal Palette) {
-	drawAmbientWarmth(p, r, pal, false)
-}
-
 func BentoCard(c *ui.Context, pal Palette, height float32, fn func()) {
 	el := PrecisionCard(c, pal, 16, 15, nil).Gap(6)
 	if height > 0 {
@@ -719,20 +693,125 @@ func SectionCard(c *ui.Context, pal Palette, title, rightNote string, fn func())
 	}).Gap(12)
 }
 
-// TileIconHeader renders the serene Concept-C card header: tiny line icon + muted label + uniform neutral badge.
-func TileIconHeader(c *ui.Context, pal Palette, iconName string, iconCol ui.Color, title, badge string, alertTint *ui.Color) {
+func tileIconHeaderWithRight(c *ui.Context, pal Palette, iconName string, iconCol ui.Color, title string, rightFn func()) {
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 		CardIcon(c, iconName, 13.5, iconCol)
 		ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(pal.TextMuted).MaxLines(1)
 		ui.Spacer(c)
+		if rightFn != nil {
+			rightFn()
+		}
+	})
+}
+
+// TileIconHeader renders the serene Concept-C card header: tiny line icon + muted label + uniform neutral badge.
+func TileIconHeader(c *ui.Context, pal Palette, iconName string, iconCol ui.Color, title, badge string, alertTint *ui.Color) {
+	tileIconHeaderWithRight(c, pal, iconName, iconCol, title, func() {
 		if badge != "" {
 			if alertTint != nil {
 				Badge(c, pal, badge, alertTint)
 			} else {
-				NeutralBadge(c, pal, badge)
+				StatusPill(c, pal, nil, badge)
 			}
 		}
 	})
+}
+
+func segmentedBar(c *ui.Context, pal Palette, bordered bool, fn func()) {
+	el := ui.Row(c).Padding(3).Radius(9).Background(pal.RecessedBg).Gap(2).Shrink(0)
+	if bordered {
+		el.Border(1, pal.RecessedBorder).InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow)
+	}
+	el.Children(fn)
+}
+
+func subtlePanel(c *ui.Context, pal Palette, padV, padH, radius float32, fn func()) ui.Element {
+	el := ui.Column(c).FillWidth().Padding(padV, padH).Radius(radius).Background(pal.SubtleBg).Border(1, pal.SubtleBorder)
+	if fn != nil {
+		el.Children(fn)
+	}
+	return el
+}
+
+func scrollUnlessPreview(c *ui.Context, preview bool, fn func()) {
+	if preview {
+		fn()
+		return
+	}
+	ui.Scroll(c).FillWidth().Grow(1).Children(fn)
+}
+
+func settingRow(c *ui.Context, pal Palette, title, subtitle string, titleSize float32, titleWeight int, subSize, gap float32, onTextClick, extraSub, right func()) {
+	row := ui.Row(c).FillWidth().AlignItems(ui.Center)
+	if gap > 0 {
+		row.Gap(gap)
+	}
+	row.Children(func() {
+		col := ui.Column(c).Grow(1).Gap(2)
+		if onTextClick != nil {
+			col.Cursor(ui.CursorPointer).OnClick(onTextClick)
+		}
+		col.Children(func() {
+			ui.Text(c, title).FontSize(titleSize).FontWeight(titleWeight).TextColor(pal.TextPrimary)
+			ui.Text(c, subtitle).FontSize(subSize).TextColor(pal.TextMuted)
+			if extraSub != nil {
+				extraSub()
+			}
+		})
+		if right != nil {
+			right()
+		}
+	})
+}
+
+func settingSwitchRow(c *ui.Context, pal Palette, title, subtitle string, titleSize float32, titleWeight int, subSize, gap float32, clickableText, value bool, onChange func(bool)) {
+	var onTextClick func()
+	if clickableText {
+		onTextClick = func() { onChange(!value) }
+	}
+	cur := value
+	settingRow(c, pal, title, subtitle, titleSize, titleWeight, subSize, gap, onTextClick, nil, func() {
+		if ui.Switch(c, &cur).Clicked() || cur != value {
+			onChange(cur)
+		}
+	})
+}
+
+func persistentMaxHours(hours int) int {
+	if hours <= 0 {
+		return 8
+	}
+	return hours
+}
+
+func accountEmailOrFallback(acc core.AccountProfile) string {
+	if acc.Email != "" {
+		return acc.Email
+	}
+	return "本机已登录的 Google 账号"
+}
+
+func formatCLIStatusDetail(installed bool, env doctor.Report, readyPrefix, missingMsg string) string {
+	if installed {
+		ver := ""
+		if env.ColabVersion != "" {
+			ver = " v" + env.ColabVersion
+		}
+		return fmt.Sprintf("%s%s · %s", readyPrefix, ver, env.ColabPath)
+	}
+	if env.ColabBrokenReason != "" {
+		return env.ColabBrokenReason
+	}
+	return missingMsg
+}
+
+func llmClientSyncStatus(acc core.AccountProfile, rt core.AccountRuntimeState) (hasTargets, allSynced bool) {
+	hasTargets = acc.AutoSyncCCSwitch || acc.AutoSyncOpenCode || acc.AutoSyncCodex
+	allSynced = hasTargets &&
+		(!acc.AutoSyncCCSwitch || rt.CCSwitchSynced) &&
+		(!acc.AutoSyncOpenCode || rt.OpenCodeSynced) &&
+		(!acc.AutoSyncCodex || rt.CodexSynced)
+	return hasTargets, allSynced
 }
 
 func TileHeader(c *ui.Context, pal Palette, dot ui.Color, title, badge string, badgeTint *ui.Color) {
@@ -890,51 +969,40 @@ func DrawGPUStepBars(c *ui.Context, pal Palette, utilPct int, history []float64,
 		if active && !useHistory {
 			litCount = int(math.Round(math.Min(100, math.Max(0, float64(utilPct))) / 100.0 * bars))
 		}
+		drawMuted := func(x float32) {
+			p.Fill(ui.Rect{X: x, Y: r.Y + r.H - 4, W: barW, H: 4}, pal.SubtleBg, 2)
+		}
+		drawLit := func(x, h, t, botAlpha float32) {
+			topCol := pal.Sky.Mix(pal.Emerald, t)
+			p.FillGradient(ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}, ui.LinearGradient{
+				From:  topCol,
+				To:    WithAlpha(topCol, botAlpha),
+				Angle: 180,
+			}, 2.5)
+		}
 		for i := 0; i < bars; i++ {
 			t := float32(i) / float32(bars-1)
 			x := r.X + float32(i)*(barW+gap)
 			if !active {
-				h := float32(4)
-				p.Fill(ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}, pal.SubtleBg, 2)
+				drawMuted(x)
 				continue
 			}
 			if useHistory {
-				srcIdx := int(math.Round(float64(t) * float64(len(history)-1)))
-				if srcIdx < 0 {
-					srcIdx = 0
-				}
-				if srcIdx >= len(history) {
-					srcIdx = len(history) - 1
-				}
+				srcIdx := min(len(history)-1, max(0, int(math.Round(float64(t)*float64(len(history)-1)))))
 				val := math.Min(100, math.Max(0, history[srcIdx]))
 				if val <= 0.5 {
-					h := float32(4)
-					p.Fill(ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}, pal.SubtleBg, 2)
+					drawMuted(x)
 					continue
 				}
-				h := max(float32(5), r.H*float32(val/100.0))
-				barRect := ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}
-				topCol := pal.Sky.Mix(pal.Emerald, t)
-				p.FillGradient(barRect, ui.LinearGradient{
-					From:  topCol,
-					To:    WithAlpha(topCol, 0.34),
-					Angle: 180,
-				}, 2.5)
+				drawLit(x, max(float32(5), r.H*float32(val/100.0)), t, 0.34)
 				continue
 			}
 			// Truthful proportional meter when <2 history points exist
 			hFrac := float32(0.38 + 0.62*float64(t))
-			h := max(float32(4), r.H*hFrac)
-			barRect := ui.Rect{X: x, Y: r.Y + r.H - h, W: barW, H: h}
 			if i < litCount {
-				topCol := pal.Sky.Mix(pal.Emerald, t)
-				p.FillGradient(barRect, ui.LinearGradient{
-					From:  topCol,
-					To:    WithAlpha(topCol, 0.38),
-					Angle: 180,
-				}, 2.5)
+				drawLit(x, max(float32(4), r.H*hFrac), t, 0.38)
 			} else {
-				p.Fill(ui.Rect{X: x, Y: r.Y + r.H - 4, W: barW, H: 4}, pal.SubtleBg, 2)
+				drawMuted(x)
 			}
 		}
 	})
@@ -1063,12 +1131,4 @@ func DrawVRAMSegments(c *ui.Context, pal Palette, ratio float64, tint ui.Color, 
 			}
 		}
 	})
-}
-
-func DrawSparkline(c *ui.Context, pal Palette, points []float64, tint ui.Color, height float32) {
-	DrawAmberAreaCurve(c, pal, points, tint, len(points) >= 2, height)
-}
-
-func DrawHorizonBar(c *ui.Context, pal Palette, progress float64, tint ui.Color, height float32) {
-	DrawSlimPillBar(c, pal, progress, tint, 0, height)
 }

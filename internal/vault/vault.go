@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -68,9 +70,7 @@ func NewMemoryBackend() *MemoryBackend {
 func (m *MemoryBackend) Set(key string, value []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cp := make([]byte, len(value))
-	copy(cp, value)
-	m.data[key] = cp
+	m.data[key] = bytes.Clone(value)
 	return nil
 }
 
@@ -81,9 +81,7 @@ func (m *MemoryBackend) Get(key string) ([]byte, error) {
 	if !ok {
 		return nil, ErrNotFound
 	}
-	cp := make([]byte, len(v))
-	copy(cp, v)
-	return cp, nil
+	return bytes.Clone(v), nil
 }
 
 func (m *MemoryBackend) Delete(key string) error {
@@ -132,26 +130,44 @@ func (v *Vault) DeleteProvisionProxyURL() error {
 	return v.backend.Delete(provisionProxyKey())
 }
 
-func legacyADCKeys(accountID string) []string {
-	keys := []string{"account:" + accountID}
-	if upper := strings.ToUpper(accountID); upper != accountID {
-		keys = append(keys, "account:"+upper)
+func legacyKeys(prefix, accountID string) []string {
+	keys := []string{prefix + accountID}
+	upper := strings.ToUpper(accountID)
+	if upper != accountID {
+		keys = append(keys, prefix+upper)
 	}
-	if lower := strings.ToLower(accountID); lower != accountID && lower != strings.ToUpper(accountID) {
-		keys = append(keys, "account:"+lower)
+	if lower := strings.ToLower(accountID); lower != accountID && lower != upper {
+		keys = append(keys, prefix+lower)
 	}
 	return keys
 }
 
-func legacyLLMAPIKeys(accountID string) []string {
-	keys := []string{"apikey:" + accountID}
-	if upper := strings.ToUpper(accountID); upper != accountID {
-		keys = append(keys, "apikey:"+upper)
+func (v *Vault) loadWithLegacy(newKey string, oldKeys []string, convert func(raw []byte) (value string, migrate []byte, ok bool)) (string, error) {
+	raw, err := v.backend.Get(newKey)
+	if err == nil {
+		return string(raw), nil
 	}
-	if lower := strings.ToLower(accountID); lower != accountID && lower != strings.ToUpper(accountID) {
-		keys = append(keys, "apikey:"+lower)
+	if errors.Is(err, ErrNotFound) {
+		for _, oldKey := range oldKeys {
+			if legacyRaw, lErr := v.backend.Get(oldKey); lErr == nil {
+				if val, migrate, ok := convert(legacyRaw); ok {
+					if migrate != nil && v.backend.Set(newKey, migrate) == nil {
+						_ = v.backend.Delete(oldKey)
+					}
+					return val, nil
+				}
+			}
+		}
 	}
-	return keys
+	return "", err
+}
+
+func (v *Vault) deleteWithLegacy(newKey string, oldKeys []string) error {
+	err := v.backend.Delete(newKey)
+	for _, oldKey := range oldKeys {
+		_ = v.backend.Delete(oldKey)
+	}
+	return err
 }
 
 // NormalizeADCCredentials validates and normalizes OAuth2 authorized_user JSON before storing in system vault.
@@ -191,32 +207,19 @@ func (v *Vault) SaveADCCredentials(accountID, rawJSON string) error {
 }
 
 func (v *Vault) LoadADCCredentials(accountID string) (string, error) {
-	raw, err := v.backend.Get(adcKey(accountID))
-	if err == nil {
-		return string(raw), nil
-	}
-	if errors.Is(err, ErrNotFound) {
-		for _, oldKey := range legacyADCKeys(accountID) {
-			if legacyRaw, lErr := v.backend.Get(oldKey); lErr == nil && len(legacyRaw) > 0 {
-				if norm, nErr := NormalizeADCCredentials(string(legacyRaw)); nErr == nil {
-					if sErr := v.backend.Set(adcKey(accountID), norm); sErr == nil {
-						_ = v.backend.Delete(oldKey)
-					}
-					return string(norm), nil
-				}
-				return string(legacyRaw), nil
-			}
+	return v.loadWithLegacy(adcKey(accountID), legacyKeys("account:", accountID), func(raw []byte) (string, []byte, bool) {
+		if len(raw) == 0 {
+			return "", nil, false
 		}
-	}
-	return "", err
+		if norm, err := NormalizeADCCredentials(string(raw)); err == nil {
+			return string(norm), norm, true
+		}
+		return string(raw), nil, true
+	})
 }
 
 func (v *Vault) DeleteADCCredentials(accountID string) error {
-	err := v.backend.Delete(adcKey(accountID))
-	for _, oldKey := range legacyADCKeys(accountID) {
-		_ = v.backend.Delete(oldKey)
-	}
-	return err
+	return v.deleteWithLegacy(adcKey(accountID), legacyKeys("account:", accountID))
 }
 
 func (v *Vault) SaveLLMAPIKey(accountID, key string) error {
@@ -228,32 +231,20 @@ func (v *Vault) SaveLLMAPIKey(accountID, key string) error {
 }
 
 func (v *Vault) LoadLLMAPIKey(accountID string) (string, error) {
-	raw, err := v.backend.Get(llmAPIKey(accountID))
-	if err == nil {
-		return strings.TrimSpace(string(raw)), nil
-	}
-	if errors.Is(err, ErrNotFound) {
-		for _, oldKey := range legacyLLMAPIKeys(accountID) {
-			if legacyRaw, lErr := v.backend.Get(oldKey); lErr == nil {
-				clean := strings.TrimSpace(string(legacyRaw))
-				if clean != "" {
-					if sErr := v.backend.Set(llmAPIKey(accountID), []byte(clean)); sErr == nil {
-						_ = v.backend.Delete(oldKey)
-					}
-					return clean, nil
-				}
-			}
+	val, err := v.loadWithLegacy(llmAPIKey(accountID), legacyKeys("apikey:", accountID), func(raw []byte) (string, []byte, bool) {
+		if clean := strings.TrimSpace(string(raw)); clean != "" {
+			return clean, []byte(clean), true
 		}
+		return "", nil, false
+	})
+	if err != nil {
+		return "", err
 	}
-	return "", err
+	return strings.TrimSpace(val), nil
 }
 
 func (v *Vault) DeleteLLMAPIKey(accountID string) error {
-	err := v.backend.Delete(llmAPIKey(accountID))
-	for _, oldKey := range legacyLLMAPIKeys(accountID) {
-		_ = v.backend.Delete(oldKey)
-	}
-	return err
+	return v.deleteWithLegacy(llmAPIKey(accountID), legacyKeys("apikey:", accountID))
 }
 
 func (v *Vault) CleanupStaleEphemeralFiles() {
@@ -301,14 +292,9 @@ func (v *Vault) WriteEphemeralFile(prefix, ext string, content []byte) (string, 
 		return "", err
 	}
 	_, wErr := f.Write(content)
-	cErr := f.Close()
-	if wErr != nil {
+	if err := cmp.Or(wErr, f.Close()); err != nil {
 		ShredAndRemove(dst)
-		return "", wErr
-	}
-	if cErr != nil {
-		ShredAndRemove(dst)
-		return "", cErr
+		return "", err
 	}
 	return dst, nil
 }

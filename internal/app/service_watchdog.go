@@ -15,14 +15,121 @@ import (
 
 // History / Single-Store Crash Recovery, Telemetry, Stop Verification, Watchdog & Action Prompts
 
-func (s *Service) recordHistory(rec core.HistoryRecord) bool {
+func (s *Service) recordHistory(rec core.HistoryRecord) {
 	if s.History != nil {
 		if err := s.History.AddRecord(rec); err != nil {
 			s.ShowToast("保存账单记录失败：" + err.Error())
-			return false
 		}
 	}
-	return true
+}
+
+func normalizeSessionHardware(hw, gpu string, fallbackGPU bool) string {
+	if n := core.NormalizeHardwareKey(hw); n != "" {
+		return n
+	}
+	if n := core.NormalizeHardwareKey(gpu); n != "" {
+		return n
+	}
+	if s := strings.TrimSpace(hw); s != "" || !fallbackGPU {
+		return s
+	}
+	return strings.TrimSpace(gpu)
+}
+
+func accrueEstimatedCU(curCU, measuredRate float64, hw string, lastSample, now time.Time) float64 {
+	if lastSample.IsZero() || !now.After(lastSample) {
+		return curCU
+	}
+	rate := measuredRate
+	if rate <= 0 {
+		rate = core.EstimatedHourlyCU(hw)
+	}
+	return curCU + rate*now.Sub(lastSample).Seconds()/3600.0
+}
+
+func mergeSessionUsageStats(rt *core.AccountRuntimeState, usage *colab.UsageSnapshot) {
+	if usage == nil {
+		return
+	}
+	if usage.ActiveAssignments > rt.SessionMaxAssignments {
+		rt.SessionMaxAssignments = usage.ActiveAssignments
+	}
+	if usage.ActiveAssignments <= 1 && usage.RatePerHour > 0 {
+		rt.SessionMeasuredSingleRate = usage.RatePerHour
+	}
+}
+
+func clampSessionDuration(startedAt, endedAt time.Time, minUptime int) int {
+	return max(0, max(minUptime, int(endedAt.Sub(startedAt).Seconds())))
+}
+
+func isEndpointStale(rt core.AccountRuntimeState, expectedEndpoint string) bool {
+	return !rt.Phase.IsRunning() || (expectedEndpoint != "" && rt.ActiveEndpoint != "" && rt.ActiveEndpoint != expectedEndpoint)
+}
+
+func effectiveTempVideoCount(acc core.AccountProfile, rt core.AccountRuntimeState) int {
+	if rt.TempOutputVideos > 0 {
+		return rt.TempOutputVideos
+	}
+	if rt.IsTempOutputActive(acc) && rt.SessionNewVideoCount > 0 {
+		return rt.SessionNewVideoCount
+	}
+	return 0
+}
+
+func resetIdleState(rt *core.AccountRuntimeState) {
+	rt.IdleSeconds = 0
+	rt.WarnedForCurrentIdle = false
+	rt.WatchdogDeferredForTempOutputs = false
+	rt.TempGuardGraceUntil = time.Time{}
+}
+
+// resetEndpointTelemetryAndDeploy clears non-locked endpoint telemetry and deploy bookkeeping fields.
+// Locked Session* profile fields remain directly written in applyServerSnapshotLocked for AST parity checks.
+func resetEndpointTelemetryAndDeploy(rt *core.AccountRuntimeState) {
+	rt.GPUName = ""
+	rt.VRAMUsedMB = 0
+	rt.VRAMTotalMB = 0
+	rt.RAMUsedMB = 0
+	rt.RAMTotalMB = 0
+	rt.GPUUtilPercent = 0
+	rt.PublicURL = ""
+	rt.LLMURLBoundEndpoint = ""
+	rt.DisplayUIURL = ""
+	rt.ServerHealthy = false
+	rt.DeployRunning = false
+	rt.DeployPreLaunch = false
+	rt.DeployFailed = false
+	rt.DeployError = ""
+	rt.DeployStartingUntil = time.Time{}
+	rt.DeployNotifiedFailEndpoint = ""
+	rt.DeployLogTail = ""
+	rt.DeployLogLoading = false
+	rt.RenderedVideoCount = 0
+	rt.SessionNewVideoCount = 0
+	rt.SessionOutputs = nil
+	rt.DownloadingOutput = false
+	rt.AutoOpenedEndpoint = ""
+	rt.DriveMountedKnown = false
+	rt.DriveActuallyMounted = false
+	rt.EffectiveOutputDir = ""
+	rt.TempOutputVideos = 0
+	rt.TempOutputScanKnown = false
+}
+
+func buildWatchdogInput(acc core.AccountProfile, rt core.AccountRuntimeState, now time.Time) core.WatchdogInput {
+	return core.WatchdogInput{
+		IsRunning:             rt.Phase.IsRunning(),
+		EnableLLMModule:       rt.EffectiveSessionEnableLLM(acc),
+		ActivitySignal:        rt.ActivitySignal,
+		AutoShutdownEnabled:   acc.AutoShutdownEnabled,
+		IdleSeconds:           rt.IdleSeconds,
+		TimeoutMinutes:        rt.EffectiveSessionIdleTimeout(acc),
+		WarnBeforeMinutes:     acc.WarnBeforeMinutes,
+		AlreadyWarned:         rt.WarnedForCurrentIdle,
+		Now:                   now,
+		AllowHardwareFallback: true,
+	}
 }
 
 func (s *Service) upsertInFlight(rec core.HistoryRecord) {
@@ -119,29 +226,12 @@ func buildInFlightRecordLocked(acc core.AccountProfile, rt core.AccountRuntimeSt
 	if rt.ActiveEndpoint == "" || (!rt.Phase.IsRunning() && rt.Phase.Kind != core.PhaseStopping) {
 		return nil
 	}
-	hw := core.NormalizeHardwareKey(rt.ActiveHardware)
-	if hw == "" {
-		hw = core.NormalizeHardwareKey(rt.GPUName)
-	}
-	if hw == "" {
-		hw = strings.TrimSpace(rt.ActiveHardware)
-	}
+	hw := normalizeSessionHardware(rt.ActiveHardware, rt.GPUName, false)
 	startedAt := rt.SessionStartedAt
 	if startedAt.IsZero() {
 		startedAt = now.Add(-time.Duration(max(0, rt.SessionUptimeSec)) * time.Second)
 	}
-	lastSample := rt.SessionLastSampleAt
-	if lastSample.IsZero() {
-		lastSample = now
-	}
-	estCU := rt.SessionEstimatedCU
-	if now.After(lastSample) {
-		rate := rt.SessionMeasuredSingleRate
-		if rate <= 0 {
-			rate = core.EstimatedHourlyCU(hw)
-		}
-		estCU += rate * now.Sub(lastSample).Seconds() / 3600.0
-	}
+	estCU := accrueEstimatedCU(rt.SessionEstimatedCU, rt.SessionMeasuredSingleRate, hw, rt.SessionLastSampleAt, now)
 	sampleAt := now
 	effAcc := core.SessionEffectiveProfile(acc, rt)
 	var gracePtr *time.Time
@@ -207,36 +297,14 @@ func buildClosedSessionRecordLocked(
 	reason core.ShutdownReason,
 	now time.Time,
 ) core.HistoryRecord {
-	hw := core.NormalizeHardwareKey(prevHardware)
-	if hw == "" {
-		hw = core.NormalizeHardwareKey(prevGPUName)
-	}
-	if hw == "" {
-		hw = strings.TrimSpace(prevHardware)
-		if hw == "" {
-			hw = strings.TrimSpace(prevGPUName)
-		}
-	}
-	if !rt.SessionLastSampleAt.IsZero() && now.After(rt.SessionLastSampleAt) {
-		dt := now.Sub(rt.SessionLastSampleAt).Seconds()
-		rate := rt.SessionMeasuredSingleRate
-		if rate <= 0 {
-			rate = core.EstimatedHourlyCU(hw)
-		}
-		rt.SessionEstimatedCU += rate * dt / 3600.0
-	}
+	hw := normalizeSessionHardware(prevHardware, prevGPUName, true)
+	rt.SessionEstimatedCU = accrueEstimatedCU(rt.SessionEstimatedCU, rt.SessionMeasuredSingleRate, hw, rt.SessionLastSampleAt, now)
 
 	startedAt := rt.SessionStartedAt
 	if startedAt.IsZero() {
 		startedAt = now.Add(-time.Duration(max(0, prevUptime)) * time.Second)
 	}
-	durSec := int(now.Sub(startedAt).Seconds())
-	if prevUptime > durSec {
-		durSec = prevUptime
-	}
-	if durSec < 0 {
-		durSec = 0
-	}
+	durSec := clampSessionDuration(startedAt, now, prevUptime)
 
 	if reason == "" {
 		if durSec >= acc.MaxSessionHours()*3600-300 {
@@ -312,13 +380,7 @@ func buildClosedRecordFromInFlight(
 	if startedAt.IsZero() {
 		startedAt = endedAt.Add(-time.Duration(max(0, entry.LastUptimeSec)) * time.Second)
 	}
-	durSec := int(endedAt.Sub(startedAt).Seconds())
-	if entry.LastUptimeSec > durSec {
-		durSec = entry.LastUptimeSec
-	}
-	if durSec < 0 {
-		durSec = 0
-	}
+	durSec := clampSessionDuration(startedAt, endedAt, entry.LastUptimeSec)
 	basis, consumed := computeSessionBilling(
 		acc.Tier, entry.Hardware, durSec,
 		entry.ConsumedCU, entry.MeasuredSingleRate,
@@ -367,10 +429,7 @@ func (s *Service) applyServerSnapshotLocked(
 	settleBusy bool,
 	shutdownHint core.ShutdownReason,
 ) (primaryEndpoint string, isRunning bool, closedRec *core.HistoryRecord, nextInFlight *core.HistoryRecord) {
-	rt := s.Runtime[accountID]
-	if rt.ContextLimit == 0 {
-		rt = core.NewAccountRuntimeState()
-	}
+	rt := s.ensureRuntimeLocked(accountID)
 	if rt.Phase.Kind == core.PhaseStopping && !settleBusy {
 		return rt.ActiveEndpoint, false, nil, nil
 	}
@@ -405,20 +464,8 @@ func (s *Service) applyServerSnapshotLocked(
 	if primary != nil {
 		if prevEndpoint == primary.Endpoint {
 			if usage != nil {
-				if usage.ActiveAssignments > rt.SessionMaxAssignments {
-					rt.SessionMaxAssignments = usage.ActiveAssignments
-				}
-				if usage.ActiveAssignments <= 1 && usage.RatePerHour > 0 {
-					rt.SessionMeasuredSingleRate = usage.RatePerHour
-				}
-				if !rt.SessionLastSampleAt.IsZero() && now.After(rt.SessionLastSampleAt) {
-					dt := now.Sub(rt.SessionLastSampleAt).Seconds()
-					rate := rt.SessionMeasuredSingleRate
-					if rate <= 0 {
-						rate = core.EstimatedHourlyCU(primary.Hardware)
-					}
-					rt.SessionEstimatedCU += rate * dt / 3600.0
-				}
+				mergeSessionUsageStats(&rt, usage)
+				rt.SessionEstimatedCU = accrueEstimatedCU(rt.SessionEstimatedCU, rt.SessionMeasuredSingleRate, primary.Hardware, rt.SessionLastSampleAt, now)
 				rt.SessionLastSampleAt = now
 			}
 		} else {
@@ -453,22 +500,11 @@ func (s *Service) applyServerSnapshotLocked(
 				rt.SessionFallbackUsed = inFlight.FallbackUsed
 				rt.SessionModelDowngraded = inFlight.ModelDowngraded
 				rt.SessionUsedStandardRAM = inFlight.UsedStandardRAM
-				if inFlight.LastSampleAt != nil && !inFlight.LastSampleAt.IsZero() && now.After(*inFlight.LastSampleAt) {
-					rate := rt.SessionMeasuredSingleRate
-					if rate <= 0 {
-						rate = core.EstimatedHourlyCU(primary.Hardware)
-					}
-					rt.SessionEstimatedCU += rate * now.Sub(*inFlight.LastSampleAt).Seconds() / 3600.0
+				if inFlight.LastSampleAt != nil {
+					rt.SessionEstimatedCU = accrueEstimatedCU(rt.SessionEstimatedCU, rt.SessionMeasuredSingleRate, primary.Hardware, *inFlight.LastSampleAt, now)
 				}
 				rt.SessionLastSampleAt = now
-				if usage != nil {
-					if usage.ActiveAssignments > rt.SessionMaxAssignments {
-						rt.SessionMaxAssignments = usage.ActiveAssignments
-					}
-					if usage.ActiveAssignments <= 1 && usage.RatePerHour > 0 {
-						rt.SessionMeasuredSingleRate = usage.RatePerHour
-					}
-				}
+				mergeSessionUsageStats(&rt, usage)
 			} else {
 				if inFlight != nil && closedRec == nil {
 					rec := buildClosedRecordFromInFlight(*inFlight, acc, usage, now)
@@ -492,44 +528,15 @@ func (s *Service) applyServerSnapshotLocked(
 					rt.SessionStartBalance = 0
 					rt.SessionStartBalanceValid = false
 				}
-				if usage != nil {
-					rt.SessionMaxAssignments = usage.ActiveAssignments
-					if usage.ActiveAssignments <= 1 && usage.RatePerHour > 0 {
-						rt.SessionMeasuredSingleRate = usage.RatePerHour
-					} else {
-						rt.SessionMeasuredSingleRate = 0
-					}
-				} else {
-					rt.SessionMaxAssignments = 0
-					rt.SessionMeasuredSingleRate = 0
-				}
+				rt.SessionMaxAssignments = 0
+				rt.SessionMeasuredSingleRate = 0
+				mergeSessionUsageStats(&rt, usage)
 			}
 
 			s.cancelDeployFlowLocked(accountID)
 			s.clearStaleEndpointPromptsLocked(accountID, primary.Endpoint)
 			// Clear prior endpoint hardware telemetry so a newly assigned GPU never inherits an old 80GB VRAM reading
-			rt.GPUName = ""
-			rt.VRAMUsedMB = 0
-			rt.VRAMTotalMB = 0
-			rt.RAMUsedMB = 0
-			rt.RAMTotalMB = 0
-			rt.GPUUtilPercent = 0
-			rt.PublicURL = ""
-			rt.LLMURLBoundEndpoint = ""
-			rt.DisplayUIURL = ""
-			rt.ServerHealthy = false
-			rt.DeployRunning = false
-			rt.DeployPreLaunch = false
-			rt.DeployFailed = false
-			rt.DeployError = ""
-			rt.DeployStartingUntil = time.Time{}
-			rt.DeployNotifiedFailEndpoint = ""
-			rt.DeployLogTail = ""
-			rt.DeployLogLoading = false
-			rt.RenderedVideoCount = 0
-			rt.SessionNewVideoCount = 0
-			rt.SessionOutputs = nil
-			rt.DownloadingOutput = false
+			resetEndpointTelemetryAndDeploy(&rt)
 			rt.SessionLocked = true
 			if inFlight != nil && inFlight.Endpoint == primary.Endpoint && inFlight.SessionRecipe != "" {
 				rt.SessionRecipe = inFlight.SessionRecipe
@@ -586,7 +593,6 @@ func (s *Service) applyServerSnapshotLocked(
 				rt.WatchdogDeferredForTempOutputs = false
 				rt.TempGuardGraceUntil = time.Time{}
 			}
-			rt.AutoOpenedEndpoint = ""
 			if h, ok := s.upgradeHandover[accountID]; ok {
 				delete(s.upgradeHandover, accountID)
 				if h.Endpoint == "" || h.Endpoint == primary.Endpoint {
@@ -609,11 +615,6 @@ func (s *Service) applyServerSnapshotLocked(
 					}
 				}
 			}
-			rt.DriveMountedKnown = false
-			rt.DriveActuallyMounted = false
-			rt.EffectiveOutputDir = ""
-			rt.TempOutputVideos = 0
-			rt.TempOutputScanKnown = false
 		}
 		if settleBusy || !rt.Phase.IsBusy() {
 			rt.Phase = core.InstancePhase{Kind: core.PhaseRunning}
@@ -690,31 +691,10 @@ func (s *Service) applyServerSnapshotLocked(
 	}
 	rt.ActiveEndpoint = ""
 	rt.ActiveHardware = ""
-	rt.GPUName = ""
-	rt.VRAMUsedMB = 0
-	rt.VRAMTotalMB = 0
-	rt.RAMUsedMB = 0
-	rt.RAMTotalMB = 0
-	rt.GPUUtilPercent = 0
 	rt.SessionUptimeSec = 0
 	s.cancelDeployFlowLocked(accountID)
 	s.clearStaleEndpointPromptsLocked(accountID, "")
-	rt.PublicURL = ""
-	rt.LLMURLBoundEndpoint = ""
-	rt.DisplayUIURL = ""
-	rt.ServerHealthy = false
-	rt.DeployRunning = false
-	rt.DeployPreLaunch = false
-	rt.DeployFailed = false
-	rt.DeployError = ""
-	rt.DeployStartingUntil = time.Time{}
-	rt.DeployNotifiedFailEndpoint = ""
-	rt.DeployLogTail = ""
-	rt.DeployLogLoading = false
-	rt.RenderedVideoCount = 0
-	rt.SessionNewVideoCount = 0
-	rt.SessionOutputs = nil
-	rt.DownloadingOutput = false
+	resetEndpointTelemetryAndDeploy(&rt)
 	rt.SessionIsVideoComfy = false
 	rt.SessionLocked = false
 	rt.SessionProfileComplete = false
@@ -736,22 +716,13 @@ func (s *Service) applyServerSnapshotLocked(
 	rt.SessionLLMContextSize = 0
 	rt.SessionMatchedRuleID = ""
 	rt.SessionAllocatedOpt = ""
-	rt.AutoOpenedEndpoint = ""
 	delete(s.upgradeHandover, accountID)
 	delete(s.pendingHandoverTunnel, accountID)
 	delete(s.handoverTunnelInFlight, accountID)
 	delete(s.pendingHandoverLLMKey, accountID)
-	rt.DriveMountedKnown = false
-	rt.DriveActuallyMounted = false
-	rt.EffectiveOutputDir = ""
-	rt.TempOutputVideos = 0
-	rt.TempOutputScanKnown = false
-	rt.WatchdogDeferredForTempOutputs = false
-	rt.TempGuardGraceUntil = time.Time{}
 	rt.QueueRunning = 0
 	rt.QueuePending = 0
-	rt.IdleSeconds = 0
-	rt.WarnedForCurrentIdle = false
+	resetIdleState(&rt)
 	rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalUnknown}
 	rt.SignalSource = core.SignalSourceNone
 	s.Runtime[accountID] = rt
@@ -915,43 +886,29 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 
 	sessionRecipe, sessionVariant, _, sessionEnableLLM := rt.EffectiveSessionState(acc)
 	if !sessionEnableLLM {
+		applySignal := func(src core.ActivitySignalSource, busy bool) {
+			rt.SignalSource = src
+			if busy {
+				rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalBusy, ObservedAt: now}
+				resetIdleState(&rt)
+			} else {
+				rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalIdle, ObservedAt: now}
+			}
+		}
 		handled := false
 		if rt.DeployRunning {
 			handled = true
-			rt.SignalSource = core.SignalSourceStatusFile
-			rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalBusy, ObservedAt: now}
-			rt.IdleSeconds = 0
-			rt.WarnedForCurrentIdle = false
-			rt.WatchdogDeferredForTempOutputs = false
-			rt.TempGuardGraceUntil = time.Time{}
+			applySignal(core.SignalSourceStatusFile, true)
 		}
 		if !handled && statusFresh {
 			if busy, ok := tel.StatusPayload.IsWorkloadBusy(); ok {
 				handled = true
-				rt.SignalSource = core.SignalSourceStatusFile
-				if busy {
-					rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalBusy, ObservedAt: now}
-					rt.IdleSeconds = 0
-					rt.WarnedForCurrentIdle = false
-					rt.WatchdogDeferredForTempOutputs = false
-					rt.TempGuardGraceUntil = time.Time{}
-				} else {
-					rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalIdle, ObservedAt: now}
-				}
+				applySignal(core.SignalSourceStatusFile, busy)
 			}
 		}
 		if !handled && tel.ComfyQueue != nil {
 			handled = true
-			rt.SignalSource = core.SignalSourceComfyQueue
-			if tel.ComfyQueue.IsBusy() {
-				rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalBusy, ObservedAt: now}
-				rt.IdleSeconds = 0
-				rt.WarnedForCurrentIdle = false
-				rt.WatchdogDeferredForTempOutputs = false
-				rt.TempGuardGraceUntil = time.Time{}
-			} else {
-				rt.ActivitySignal = core.ActivitySignal{Kind: core.SignalIdle, ObservedAt: now}
-			}
+			applySignal(core.SignalSourceComfyQueue, tel.ComfyQueue.IsBusy())
 		}
 		if !handled {
 			sig := core.EvaluateHardwareActivity(tel.GPUUtil, tel.CPUUtil, rt.IsTPUHardware(), now)
@@ -959,10 +916,7 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 			if sig.Kind != core.SignalUnknown {
 				rt.SignalSource = core.SignalSourceHardwareDualLowLoad
 				if sig.IsBusy() {
-					rt.IdleSeconds = 0
-					rt.WarnedForCurrentIdle = false
-					rt.WatchdogDeferredForTempOutputs = false
-					rt.TempGuardGraceUntil = time.Time{}
+					resetIdleState(&rt)
 				}
 			}
 		}
@@ -1075,19 +1029,12 @@ func (s *Service) StopAccountSession(accountID, specificSession, reason string) 
 
 func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason string) bool {
 	s.mu.Lock()
-	var acc core.AccountProfile
-	found := false
-	for _, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			acc = a
-			found = true
-			break
-		}
-	}
-	if !found {
+	idx := s.findAccountIndexLocked(accountID)
+	if idx < 0 {
 		s.mu.Unlock()
 		return true
 	}
+	acc := s.Settings.Accounts[idx]
 	targetSession := specificSession
 	if targetSession == "" {
 		targetSession = acc.SessionName
@@ -1178,30 +1125,11 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 	if targetSession == acc.SessionName {
 		shutdownHint = mapShutdownReason(reason)
 	}
-	var inFlight *core.HistoryRecord
-	if s.History != nil {
-		if rec, ok := s.History.InFlightByAccount()[accountID]; ok {
-			cp := rec
-			inFlight = &cp
-		}
-	}
+	inFlight := s.inFlightForAccount(accountID)
 	s.mu.Lock()
 	ep, isRunning, closedRec, nextInFlight := s.applyServerSnapshotLocked(accountID, acc, usage, sessions, inFlight, time.Now(), true, shutdownHint)
 	s.mu.Unlock()
-	if closedRec != nil {
-		s.recordHistory(*closedRec)
-		if closedRec.ShutdownReason == core.ShutdownExternalOrLost || closedRec.ShutdownReason == core.ShutdownCapReached {
-			hwLbl := strings.TrimSpace(closedRec.Hardware)
-			if hwLbl == "" {
-				hwLbl = "云端机器"
-			}
-			s.SendNotification("云端机器已被 Google 回收停机", fmt.Sprintf("%s 的 %s 已停止运行（非本软件关机），可在「记录」查看详情", acc.DisplayName, hwLbl), true)
-		}
-	}
-	if nextInFlight != nil {
-		s.upsertInFlight(*nextInFlight)
-	}
-	s.notifyUI()
+	s.commitSnapshotHistory(acc, closedRec, nextInFlight, true)
 	if isRunning {
 		go s.fetchAndApplyTelemetry(acc, ep)
 	}
@@ -1320,29 +1248,14 @@ func (s *Service) tempOutputGrace() time.Duration {
 }
 
 func (s *Service) WatchdogStatusFor(acc core.AccountProfile) core.WatchdogAction {
-	rt := s.StateFor(acc.ID)
-	return core.EvaluateWatchdog(core.WatchdogInput{
-		IsRunning:             rt.Phase.IsRunning(),
-		EnableLLMModule:       rt.EffectiveSessionEnableLLM(acc),
-		ActivitySignal:        rt.ActivitySignal,
-		AutoShutdownEnabled:   acc.AutoShutdownEnabled,
-		IdleSeconds:           rt.IdleSeconds,
-		TimeoutMinutes:        rt.EffectiveSessionIdleTimeout(acc),
-		WarnBeforeMinutes:     acc.WarnBeforeMinutes,
-		AlreadyWarned:         rt.WarnedForCurrentIdle,
-		Now:                   time.Now(),
-		AllowHardwareFallback: true,
-	})
+	return core.EvaluateWatchdog(buildWatchdogInput(acc, s.StateFor(acc.ID), time.Now()))
 }
 
 func (s *Service) ResetIdleTimer(accountID string) {
 	s.mu.Lock()
 	if rt, ok := s.Runtime[accountID]; ok {
-		rt.IdleSeconds = 0
+		resetIdleState(&rt)
 		rt.LastActiveAt = time.Now()
-		rt.WarnedForCurrentIdle = false
-		rt.WatchdogDeferredForTempOutputs = false
-		rt.TempGuardGraceUntil = time.Time{}
 		s.Runtime[accountID] = rt
 	}
 	s.mu.Unlock()
@@ -1350,26 +1263,25 @@ func (s *Service) ResetIdleTimer(accountID string) {
 }
 
 func (s *Service) handleOneSecondTick(now time.Time) {
-	var toShutdown []string
-	var toGraceExpiredShutdown []struct {
-		id       string
-		name     string
-		endpoint string
+	type graceExpiredItem struct {
+		id, name, endpoint string
 	}
-	var toTempGuard []struct {
-		id              string
-		name            string
-		endpoint        string
-		videos          int
-		rate            float64
-		driveDisabled   bool
-		graceMinutes    int
-		hasDownloadable bool
+	type tempGuardItem struct {
+		id, name, endpoint string
+		videos             int
+		rate               float64
+		driveDisabled      bool
+		graceMinutes       int
+		hasDownloadable    bool
 	}
-	var toWarn []struct {
+	type idleWarnItem struct {
 		name string
 		rem  int
 	}
+	var toShutdown []string
+	var toGraceExpiredShutdown []graceExpiredItem
+	var toTempGuard []tempGuardItem
+	var toWarn []idleWarnItem
 	needsRepaint := false
 	grace := s.tempOutputGrace()
 	graceMins := max(1, int((grace+time.Second*59)/time.Minute))
@@ -1396,26 +1308,11 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 			if acc.AutoShutdownEnabled && freshIdle {
 				rt.IdleSeconds++
 			}
-			effectiveTimeout := rt.EffectiveSessionIdleTimeout(*acc)
-			act := core.EvaluateWatchdog(core.WatchdogInput{
-				IsRunning:             true,
-				EnableLLMModule:       sessionEnableLLM,
-				ActivitySignal:        rt.ActivitySignal,
-				AutoShutdownEnabled:   acc.AutoShutdownEnabled,
-				IdleSeconds:           rt.IdleSeconds,
-				TimeoutMinutes:        effectiveTimeout,
-				WarnBeforeMinutes:     acc.WarnBeforeMinutes,
-				AlreadyWarned:         rt.WarnedForCurrentIdle,
-				Now:                   now,
-				AllowHardwareFallback: true,
-			})
+			act := core.EvaluateWatchdog(buildWatchdogInput(*acc, rt, now))
 			switch act.Kind {
 			case core.WatchdogWarn:
 				rt.WarnedForCurrentIdle = true
-				toWarn = append(toWarn, struct {
-					name string
-					rem  int
-				}{acc.DisplayName, act.RemainingMinutes})
+				toWarn = append(toWarn, idleWarnItem{acc.DisplayName, act.RemainingMinutes})
 			case core.WatchdogShutdown:
 				isVideoSession := rt.SessionIsVideoComfy || !sessionEnableLLM
 				var tempOutputsAtRisk bool
@@ -1429,24 +1326,12 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 					if !rt.WatchdogDeferredForTempOutputs {
 						rt.WatchdogDeferredForTempOutputs = true
 						rt.TempGuardGraceUntil = now.Add(grace)
-						vidCount := rt.TempOutputVideos
-						if vidCount <= 0 && rt.IsTempOutputActive(*acc) && rt.SessionNewVideoCount > 0 {
-							vidCount = rt.SessionNewVideoCount
-						}
-						if vidCount <= 0 && rt.TempOutputVideos >= 0 {
+						vidCount := effectiveTempVideoCount(*acc, rt)
+						if vidCount == 0 && rt.TempOutputVideos >= 0 {
 							vidCount = rt.RenderedVideoCount
 						}
 						hasDL := len(rt.SessionOutputs) > 0 || rt.TempOutputVideos != 0
-						toTempGuard = append(toTempGuard, struct {
-							id              string
-							name            string
-							endpoint        string
-							videos          int
-							rate            float64
-							driveDisabled   bool
-							graceMinutes    int
-							hasDownloadable bool
-						}{acc.ID, acc.DisplayName, rt.ActiveEndpoint, vidCount, rt.CURatePerHour, !acc.UseGoogleDrive, graceMins, hasDL})
+						toTempGuard = append(toTempGuard, tempGuardItem{acc.ID, acc.DisplayName, rt.ActiveEndpoint, vidCount, rt.CURatePerHour, !acc.UseGoogleDrive, graceMins, hasDL})
 					} else if !rt.TempGuardGraceUntil.IsZero() && !now.Before(rt.TempGuardGraceUntil) {
 						if rt.DownloadingOutput {
 							// Keep the machine alive while user is actively downloading the temporary video.
@@ -1454,11 +1339,7 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 						} else {
 							// Grace period exhausted: enforce shutdown to protect user's compute units.
 							rt.TempGuardGraceUntil = now.Add(60 * time.Second)
-							toGraceExpiredShutdown = append(toGraceExpiredShutdown, struct {
-								id       string
-								name     string
-								endpoint string
-							}{acc.ID, acc.DisplayName, rt.ActiveEndpoint})
+							toGraceExpiredShutdown = append(toGraceExpiredShutdown, graceExpiredItem{acc.ID, acc.DisplayName, rt.ActiveEndpoint})
 						}
 					}
 				} else {
@@ -1508,10 +1389,7 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 		item := ge
 		go func() {
 			rtNow := s.StateFor(item.id)
-			if !rtNow.Phase.IsRunning() || (item.endpoint != "" && rtNow.ActiveEndpoint != "" && rtNow.ActiveEndpoint != item.endpoint) {
-				return
-			}
-			if rtNow.DownloadingOutput {
+			if isEndpointStale(rtNow, item.endpoint) || rtNow.DownloadingOutput {
 				return
 			}
 			if s.stopAccountSessionVerified(item.id, "", "临时盘宽限到期自动关机") {
@@ -1557,12 +1435,7 @@ func (s *Service) PresentActionPrompt(prompt *core.UserActionPrompt) {
 		s.actionPrompt = &cp
 	}
 	s.mu.Unlock()
-	if oldDriveCh != nil {
-		select {
-		case oldDriveCh <- false:
-		default:
-		}
-	}
+	signalDriveAuth(oldDriveCh, false)
 	s.notifyUI()
 }
 
@@ -1591,148 +1464,134 @@ func (s *Service) ResolveActionPrompt(action string) {
 	s.ResolveActionPromptByID("", action)
 }
 
+func (s *Service) triggerTempSave(accountID string, hasDownloadable bool) {
+	if hasDownloadable {
+		go s.DownloadAllTempVideos(accountID)
+	} else {
+		go s.OpenComfyUI(accountID)
+	}
+}
+
+func (s *Service) openPromptColabURL(p core.UserActionPrompt, opener func(string)) {
+	if p.URL != "" && opener != nil {
+		opener(p.URL)
+	} else if p.AccountID != "" {
+		s.OpenColabInBrowser(p.AccountID)
+	}
+}
+
 func (s *Service) ResolveActionPromptByID(promptID, action string) {
 	s.mu.Lock()
 	prompt := s.actionPrompt
-	if prompt == nil {
-		s.mu.Unlock()
-		return
-	}
-	if promptID != "" && prompt.ID != promptID {
+	if prompt == nil || (promptID != "" && prompt.ID != promptID) {
 		s.mu.Unlock()
 		return
 	}
 	promptCopy := *prompt
 	opener := s.URLOpener
 
-	switch promptCopy.Kind {
-	case core.PromptDriveAuth:
-		if action == "open_url" {
-			s.mu.Unlock()
+	if action == "open_url" && (promptCopy.Kind == core.PromptDriveAuth || promptCopy.Kind == core.PromptComfyHelp) {
+		s.mu.Unlock()
+		if promptCopy.Kind == core.PromptDriveAuth {
 			if promptCopy.URL != "" && opener != nil {
 				opener(promptCopy.URL)
 			}
-			return
+		} else {
+			s.openPromptColabURL(promptCopy, opener)
 		}
-		ch := s.driveAuthResultCh
-		s.actionPrompt = nil
+		return
+	}
+
+	curRT := s.Runtime[promptCopy.AccountID]
+	s.actionPrompt = nil
+	var driveCh chan bool
+	var prepCancel context.CancelFunc
+	var quitFn func()
+	switch promptCopy.Kind {
+	case core.PromptDriveAuth:
+		driveCh = s.driveAuthResultCh
 		s.driveAuthResultCh = nil
-		var prepCancel context.CancelFunc
-		if ch == nil && action == "secondary" && promptCopy.AccountID != "" {
+		if driveCh == nil && action == "secondary" && promptCopy.AccountID != "" {
 			s.skipNextDriveMount[promptCopy.AccountID] = true
 			if mh, ok := s.driveMountCancels[promptCopy.AccountID]; ok && mh.cancel != nil {
 				prepCancel = mh.cancel
 				delete(s.driveMountCancels, promptCopy.AccountID)
 			}
 		}
-		s.mu.Unlock()
-		s.notifyUI()
+	case core.PromptConfirmQuit:
+		quitFn = s.pendingQuitCallback
+		s.pendingQuitCallback = nil
+	}
+	s.mu.Unlock()
+	s.notifyUI()
+
+	switch promptCopy.Kind {
+	case core.PromptDriveAuth:
 		if prepCancel != nil {
 			prepCancel()
 		}
-		if ch != nil {
-			proceed := action == "primary"
-			select {
-			case ch <- proceed:
-			default:
-			}
+		if driveCh != nil {
+			signalDriveAuth(driveCh, action == "primary")
 		} else if action == "secondary" {
 			s.ShowToast("已切换为纯云端运行，本次不再等待 Google Drive 授权")
 		}
 	case core.PromptComfyHelp:
-		if action == "open_url" {
-			s.mu.Unlock()
-			if promptCopy.URL != "" && opener != nil {
-				opener(promptCopy.URL)
-			} else if promptCopy.AccountID != "" {
-				s.OpenColabInBrowser(promptCopy.AccountID)
-			}
+		if promptCopy.AccountID == "" {
 			return
 		}
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		switch action {
 		case "primary":
-			if promptCopy.AccountID != "" {
-				if promptCopy.PrimaryAction == "open_colab" {
-					if promptCopy.URL != "" && opener != nil {
-						opener(promptCopy.URL)
-					} else {
-						s.OpenColabInBrowser(promptCopy.AccountID)
-					}
-				} else {
-					go s.OpenComfyUI(promptCopy.AccountID)
-				}
+			if promptCopy.PrimaryAction == "open_colab" {
+				s.openPromptColabURL(promptCopy, opener)
+			} else {
+				go s.OpenComfyUI(promptCopy.AccountID)
 			}
 		case "secondary":
-			if promptCopy.AccountID != "" {
-				if acc, ok := s.accountByID(promptCopy.AccountID); ok {
-					go s.launchVideoDeployFlow(acc)
-				}
+			if acc, ok := s.accountByID(promptCopy.AccountID); ok {
+				go s.launchVideoDeployFlow(acc)
 			}
 		}
 	case core.PromptConfirmStop:
-		expectedEP := promptCopy.ExpectedEndpoint
-		curRT := s.Runtime[promptCopy.AccountID]
-		curEP := curRT.ActiveEndpoint
-		isRunning := curRT.Phase.IsRunning()
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
-		if promptCopy.AccountID != "" {
-			stale := promptCopy.SessionName == "" && (!isRunning || (expectedEP != "" && curEP != "" && curEP != expectedEP))
-			switch action {
-			case "primary":
-				if stale {
-					s.ShowToast("云端机器已切换或已关机，已取消本次过期停机确认")
-					return
-				}
-				go s.StopAccountSession(promptCopy.AccountID, promptCopy.SessionName, "")
-			case "secondary":
-				if stale {
-					s.ShowToast("云端机器已停机或已切换，无法执行过期保存操作")
-					return
-				}
-				if promptCopy.HasDownloadableTemp {
-					go s.DownloadAllTempVideos(promptCopy.AccountID)
-				} else {
-					go s.OpenComfyUI(promptCopy.AccountID)
-				}
+		if promptCopy.AccountID == "" {
+			return
+		}
+		stale := promptCopy.SessionName == "" && isEndpointStale(curRT, promptCopy.ExpectedEndpoint)
+		switch action {
+		case "primary":
+			if stale {
+				s.ShowToast("云端机器已切换或已关机，已取消本次过期停机确认")
+				return
 			}
+			go s.StopAccountSession(promptCopy.AccountID, promptCopy.SessionName, "")
+		case "secondary":
+			if stale {
+				s.ShowToast("云端机器已停机或已切换，无法执行过期保存操作")
+				return
+			}
+			s.triggerTempSave(promptCopy.AccountID, promptCopy.HasDownloadableTemp)
 		}
 	case core.PromptConfirmStopAll:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		if action == "primary" {
 			go s.StopAllManagedSessions()
 		}
 	case core.PromptConfirmRemoveAccount:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
-		if promptCopy.AccountID != "" {
-			switch action {
-			case "primary":
-				go func(accID string) {
-					s.CancelQueue(accID)
-					if !s.StopAccountManagedSessions(accID) {
-						s.ShowToast("未能确认该账号云端机器已完全停机，为防计费失控已保留账号配置，请先在 Colab 网页确认")
-						return
-					}
-					s.RemoveAccount(accID)
-				}(promptCopy.AccountID)
-			case "secondary":
-				s.RemoveAccount(promptCopy.AccountID)
-			}
+		if promptCopy.AccountID == "" {
+			return
+		}
+		switch action {
+		case "primary":
+			go func(accID string) {
+				s.CancelQueue(accID)
+				if !s.StopAccountManagedSessions(accID) {
+					s.ShowToast("未能确认该账号云端机器已完全停机，为防计费失控已保留账号配置，请先在 Colab 网页确认")
+					return
+				}
+				s.RemoveAccount(accID)
+			}(promptCopy.AccountID)
+		case "secondary":
+			s.RemoveAccount(promptCopy.AccountID)
 		}
 	case core.PromptConfirmQuit:
-		quitFn := s.pendingQuitCallback
-		s.actionPrompt = nil
-		s.pendingQuitCallback = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		switch action {
 		case "primary":
 			go func() {
@@ -1750,71 +1609,45 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 			}
 		}
 	case core.PromptTempOutputGuard:
-		curRT := s.Runtime[promptCopy.AccountID]
-		stale := !curRT.Phase.IsRunning() || (promptCopy.ExpectedEndpoint != "" && curRT.ActiveEndpoint != "" && curRT.ActiveEndpoint != promptCopy.ExpectedEndpoint)
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		if promptCopy.AccountID != "" && (action == "primary" || action == "secondary") {
-			if stale {
+			if isEndpointStale(curRT, promptCopy.ExpectedEndpoint) {
 				s.ShowToast("原云端机器已停机或已切换，已忽略过期护片操作")
 				return
 			}
 			switch action {
 			case "primary":
 				s.ResetIdleTimer(promptCopy.AccountID)
-				if promptCopy.HasDownloadableTemp {
-					go s.DownloadAllTempVideos(promptCopy.AccountID)
-				} else {
-					go s.OpenComfyUI(promptCopy.AccountID)
-				}
+				s.triggerTempSave(promptCopy.AccountID, promptCopy.HasDownloadableTemp)
 			case "secondary":
 				go s.StopAccountSession(promptCopy.AccountID, "", "用户确认跳过临时盘护片关机")
 			}
 		}
 	case core.PromptSwitchModeWhileRunning:
-		curRT := s.Runtime[promptCopy.AccountID]
-		stale := !curRT.Phase.IsRunning() || (promptCopy.ExpectedEndpoint != "" && curRT.ActiveEndpoint != "" && curRT.ActiveEndpoint != promptCopy.ExpectedEndpoint)
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
-		if promptCopy.AccountID != "" {
-			switch action {
-			case "primary":
-				s.applyNextBootPresetOnly(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, true)
-			case "secondary":
-				if stale {
-					s.ShowToast("云端机器已停机或已切换，已取消过期原地重装")
-					return
-				}
-				go s.redeploySwitchedMode(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, promptCopy.ExpectedEndpoint)
+		if promptCopy.AccountID == "" {
+			return
+		}
+		switch action {
+		case "primary":
+			s.applyNextBootPresetOnly(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, true)
+		case "secondary":
+			if isEndpointStale(curRT, promptCopy.ExpectedEndpoint) {
+				s.ShowToast("云端机器已停机或已切换，已取消过期原地重装")
+				return
 			}
+			go s.redeploySwitchedMode(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, promptCopy.ExpectedEndpoint)
 		}
 	case core.PromptWebStopGuide:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		if action == "primary" && promptCopy.AccountID != "" {
 			s.OpenColabWebHome(promptCopy.AccountID)
 		}
 	case core.PromptConfirmUpgrade:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		if action == "primary" {
 			go s.performUpdateInstall()
 		}
 	case core.PromptUpdateManualGuide:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 		if (action == "primary" || action == "open_url") && promptCopy.URL != "" && opener != nil {
 			opener(promptCopy.URL)
 		}
-	default:
-		s.actionPrompt = nil
-		s.mu.Unlock()
-		s.notifyUI()
 	}
 }
 
@@ -1830,11 +1663,7 @@ func sessionStopRiskSummary(acc core.AccountProfile, rt core.AccountRuntimeState
 	if rt.QueuePending > 0 {
 		parts = append(parts, fmt.Sprintf("%d 条排队等待", rt.QueuePending))
 	}
-	tempCnt := rt.TempOutputVideos
-	if tempCnt <= 0 && rt.IsTempOutputActive(acc) && rt.SessionNewVideoCount > 0 {
-		tempCnt = rt.SessionNewVideoCount
-	}
-	if tempCnt > 0 {
+	if tempCnt := effectiveTempVideoCount(acc, rt); tempCnt > 0 {
 		parts = append(parts, fmt.Sprintf("%d 条视频仅存在云电脑上（关机后永久清空）", tempCnt))
 	} else if rt.TempOutputScanKnown && rt.TempOutputVideos < 0 {
 		parts = append(parts, "云电脑临时盘存在未确认成片（关机后永久清空）")
@@ -1856,10 +1685,8 @@ func (s *Service) aggregateManagedStopRisks() string {
 		}
 		totalRun += rt.QueueRunning
 		totalPend += rt.QueuePending
-		if rt.TempOutputVideos > 0 {
-			totalTemp += rt.TempOutputVideos
-		} else if rt.IsTempOutputActive(acc) && rt.SessionNewVideoCount > 0 {
-			totalTemp += rt.SessionNewVideoCount
+		if cnt := effectiveTempVideoCount(acc, rt); cnt > 0 {
+			totalTemp += cnt
 		} else if rt.TempOutputScanKnown && rt.TempOutputVideos < 0 {
 			unknownTemp = true
 		}
@@ -1995,25 +1822,15 @@ func (s *Service) RequestConfirmStopAll() {
 }
 
 func (s *Service) RequestConfirmRemoveAccount(accountID string) {
-	hasPendingInFlight := false
-	if s.History != nil {
-		_, hasPendingInFlight = s.History.InFlightByAccount()[accountID]
-	}
+	hasPendingInFlight := s.inFlightForAccount(accountID) != nil
 
 	s.mu.RLock()
-	var acc core.AccountProfile
-	found := false
-	for _, a := range s.Settings.Accounts {
-		if a.ID == accountID {
-			acc = a
-			found = true
-			break
-		}
-	}
-	if !found {
+	idx := s.findAccountIndexLocked(accountID)
+	if idx < 0 {
 		s.mu.RUnlock()
 		return
 	}
+	acc := s.Settings.Accounts[idx]
 	rt := s.Runtime[accountID]
 	managedCount := len(managedSessionsForAccountLocked(acc, rt))
 	inFlightOrActive := rt.PendingProvisionCheck || rt.QueueInFlight || s.ActiveQueueAccountID == accountID
