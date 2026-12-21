@@ -182,6 +182,7 @@ Read the [extended Google Colab desktop app FAQ](docs/faq.md) for GPU availabili
 
 - [Set up idle auto-shutdown on Google Colab](https://colab.tools/en/google-colab-auto-shutdown/)
 - [Run MiniMax H3 and H3 Flash in ComfyUI on Google Colab](https://colab.tools/en/minimax-h3-comfyui-colab/)
+- [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/LJMStark/Colab-Tools/blob/main/examples/minimax_h3_comfyui_google_colab_2026.ipynb) · [MiniMax H3 & H3 Flash VRAM Check Notebook (GitHub)](examples/minimax_h3_comfyui_google_colab_2026.ipynb)
 - [Set up the Google Colab desktop app on Windows or macOS](https://colab.tools/en/google-colab-desktop-app/)
 - [Configure the Google Colab GPU queue and fallback order](https://colab.tools/en/google-colab-gpu-queue/)
 - [Connect local coding tools to a Colab LLM proxy](https://colab.tools/en/colab-llm-proxy/)
