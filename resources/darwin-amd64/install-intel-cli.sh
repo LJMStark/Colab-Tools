@@ -32,9 +32,13 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 echo "正在下载 Intel Mac 安装工具…"
+# Use the original conda-forge archive. The standalone mirror can change
+# under the same release tag. Check both the archive and the pinned executable.
 curl --fail --silent --show-error --location --retry 2 --max-time 180 \
-  https://github.com/mamba-org/micromamba-releases/releases/download/2.10.0-0/micromamba-osx-64 \
-  -o "$work/micromamba"
+  https://conda.anaconda.org/conda-forge/osx-64/micromamba-2.10.0-0.tar.bz2 \
+  -o "$work/micromamba.tar.bz2"
+(cd "$work" && echo '17b20c4271d65c030a5c86788f5ca86eb575187209f626edabdb8c6a875c6838  micromamba.tar.bz2' | shasum -a 256 -c -)
+tar -xOjf "$work/micromamba.tar.bz2" bin/micromamba > "$work/micromamba"
 (cd "$work" && echo '8421462a1ef1df9f7acd114f9e2a24c1332ce4f4e29f44465b4acb44e2755172  micromamba' | shasum -a 256 -c -)
 chmod 700 "$work/micromamba"
 

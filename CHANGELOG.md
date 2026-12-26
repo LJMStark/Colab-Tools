@@ -23,6 +23,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 
 - 新增 Qwen4 35B 部署方案，按可用显存选择模型文件与上下文长度。模型通过测试回复后可同步到 CC Switch，首次同步保留当前渠道。
 
+### 兼容性
+
+- 修复 Intel Mac 首次安装时因镜像文件变化而校验失败的问题。安装工具从 conda-forge 原始包中提取，同时核对压缩包和程序。
+- 工作流与成片名称通过 JSON 转义传递，避免在非 UTF-8 环境中丢失中文文件名。
+
 ## [0.3.36] - 2026-12-07
 
 ### Refactored & Fixed

@@ -1516,7 +1516,11 @@ func TestReviewFixesDeployPreLaunchStopCancelAndQueueRace(t *testing.T) {
 	if err := os.WriteFile(shimColab, []byte(shimBody), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	fr := &fakeRunner{colabPath: shimColab}
+	cliFixture, err := runner.CLIPath(t.Context(), shimColab)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fr := &fakeRunner{colabPath: cliFixture}
 	fr.onShellOpts = func(cmd string, opts runner.RunOptions) runner.Result {
 		if strings.Contains(opts.Stdin, "colab-tools-deploy.sh") && strings.Contains(opts.Stdin, "DEPLOY_LAUNCHED=1") {
 			mu.Lock()
@@ -1564,10 +1568,13 @@ func TestReviewFixesDeployPreLaunchStopCancelAndQueueRace(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && svc.CurrentActionPrompt() == nil {
+	for time.Now().Before(deadline) {
+		if p := svc.CurrentActionPrompt(); p != nil && p.URL != "" {
+			break
+		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if p := svc.CurrentActionPrompt(); p == nil || p.Kind != core.PromptDriveAuth {
+	if p := svc.CurrentActionPrompt(); p == nil || p.Kind != core.PromptDriveAuth || p.URL == "" {
 		t.Fatalf("expected PromptDriveAuth during redeploy, got %+v", p)
 	}
 

@@ -818,7 +818,11 @@ if comfy_port:
     if %q == "h3_video":
         target = http_get(f"http://127.0.0.1:{comfy_port}/api/colab-tools/h3-workflow", max_bytes=8192)
         if target:
-            print("H3_WORKFLOW=" + target.replace("\n", " ").replace("\r", " "))
+            try:
+                # Keep the line protocol ASCII-safe even when filenames are not.
+                print("H3_WORKFLOW=" + json.dumps(json.loads(target), ensure_ascii=True))
+            except (ValueError, RecursionError):
+                pass
     hist_raw = http_get(f"http://127.0.0.1:{comfy_port}/history?max_items=50", timeout=2.5, max_bytes=524288)
     if hist_raw:
         try:
@@ -874,7 +878,7 @@ if session_total_new == 0 and eff_out_dir and ts_p.exists():
         pass
 if comfy_port or ts_p.exists():
     print(f"SESSION_NEW_VIDEOS={session_total_new}")
-    print("SESSION_OUTPUTS_JSON=" + json.dumps(session_outputs, ensure_ascii=False))
+    print("SESSION_OUTPUTS_JSON=" + json.dumps(session_outputs))
 meta_p = pathlib.Path("/tmp/llama-server.meta")
 if meta_p.exists():
     print("META=" + meta_p.read_text(errors="ignore").strip())
@@ -1113,7 +1117,7 @@ for _mt, root_s, sub, fn in found:
         continue
     seen.add(key)
     out.append({"filename": fn, "subfolder": sub, "type": root_s, "savedToDrive": False})
-print("TEMP_LIST_JSON=" + json.dumps({"files": out, "complete": complete}, ensure_ascii=False))
+print("TEMP_LIST_JSON=" + json.dumps({"files": out, "complete": complete}))
 `
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 25*time.Second)
 	if r.ExitCode != 0 || r.TimedOut || r.Canceled {

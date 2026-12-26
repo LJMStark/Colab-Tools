@@ -68,6 +68,8 @@ func TestH3WorkflowTelemetry(t *testing.T) {
 }
 
 func TestLiveH3WorkflowProbe(t *testing.T) {
+	// Reproduce the Windows pipe encoding even on a UTF-8 development machine.
+	t.Setenv("PYTHONIOENCODING", "cp1252")
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not available")
