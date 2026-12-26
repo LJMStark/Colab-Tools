@@ -30,16 +30,23 @@ type MainUI struct {
 	Svc         *app.Service
 	PreviewMode bool
 	ForceTheme  string // "", "dark", "light" (used for deterministic screenshot exports)
+	feedback    feedbackView
 
-	SelectedCopyProto    integrations.CopyProtocolKind
-	AgreedRemoteScript   bool
-	ShowTaskPicker       bool // Grouped task preset popover anchored to Card 3
-	ShowTaskConfig       bool // Focused overlay for the selected task's own parameters (Custom H3 / GGUF / LLM)
-	ShowHomeOptions      bool // Centered overlay inspector for GPU strategy, Drive & per-GPU override rules
-	ShowDeployLog        bool // Centered overlay showing remote deploy & ComfyUI logs
-	ShowErrorRaw         bool // Toggle raw CLI snippet in error banner
-	ShowAdvancedSettings bool // Collapsible advanced parameters in Settings (collapsed by default)
-	EditingTierAccountID string
+	SelectedCopyProto                   integrations.CopyProtocolKind
+	AgreedRemoteScript                  bool
+	ShowInstallDetails                  bool
+	videoRecord                         *core.HistoryRecord
+	showHomeDetails                     bool
+	lastVideoRecipe                     map[string]core.DeployRecipe
+	ShowTaskPicker                      bool
+	ShowTaskConfig                      bool // Focused overlay for the selected task's own parameters (Custom H3 / GGUF / LLM)
+	ShowHomeOptions                     bool
+	advancedHomeOptions                 *bool
+	ShowDeployLog                       bool // Centered overlay showing remote deploy & ComfyUI logs
+	ShowErrorRaw                        bool // Toggle raw CLI snippet in error banner
+	errorDetailAccount, errorDetailText string
+	ShowAdvancedSettings                bool // Collapsible advanced parameters in Settings (collapsed by default)
+	EditingTierAccountID                string
 
 	// OAuth2 Add-Account form state
 	formMu          sync.Mutex
@@ -80,6 +87,7 @@ type MainUI struct {
 func NewMainUI(svc *app.Service) *MainUI {
 	return &MainUI{
 		Svc:               svc,
+		lastVideoRecipe:   make(map[string]core.DeployRecipe),
 		SelectedCopyProto: integrations.ProtocolOpenAI,
 		HistoryDaysFilter: 7,
 		HistoryPageLimit:  60,
@@ -112,7 +120,7 @@ func (m *MainUI) importDefaultAccountButton(c *ui.Context, pal Palette, label st
 				}
 				return
 			}
-			m.Svc.ShowToast(missingToast)
+			m.Svc.ShowProblem("未能导入账号", missingToast)
 			if onMissing != nil {
 				onMissing()
 			}
@@ -199,18 +207,24 @@ func (m *MainUI) View(c *ui.Context) {
 				})
 			}
 
-			scrollUnlessPreview(c, m.PreviewMode, body)
+			if vs.SelectedSection == app.SectionHome && !m.showHomeDetails {
+				ui.Column(c).FillWidth().Grow(1).Justify(ui.Center).Children(body)
+			} else {
+				scrollUnlessPreview(c, m.PreviewMode, body)
+			}
 		}
 	})
 
 	// Centered Inspector Modal Overlays (scoped strictly to Home outside Onboarding)
 	if vs.SelectedSection != app.SectionHome || vs.ShowingOnboarding {
+		m.showHomeDetails = false
 		m.ShowTaskPicker = false
 		m.ShowTaskConfig = false
 		m.ShowHomeOptions = false
 		m.ShowDeployLog = false
 	}
-	if m.ShowTaskConfig || m.ShowHomeOptions || m.ShowDeployLog || m.Svc.CurrentActionPrompt() != nil {
+	prompt := m.Svc.CurrentActionPrompt()
+	if m.ShowTaskConfig || m.ShowHomeOptions || m.ShowDeployLog {
 		m.ShowTaskPicker = false
 	}
 	if m.ShowTaskConfig {
@@ -218,27 +232,23 @@ func (m *MainUI) View(c *ui.Context) {
 	}
 	if m.ShowHomeOptions {
 		m.renderHomeOptionsOverlay(c, pal)
+	} else {
+		m.advancedHomeOptions = nil
 	}
 	if m.ShowDeployLog {
 		m.renderDeployLogOverlay(c, pal)
 	}
-	if prompt := m.Svc.CurrentActionPrompt(); prompt != nil {
+	if vs.ShowingOnboarding || (vs.SelectedSection != app.SectionHome && vs.SelectedSection != app.SectionHistory) {
+		m.videoRecord = nil
+	}
+	if prompt != nil {
 		m.renderActionPromptOverlay(c, pal, prompt)
+		return
 	}
-
-	// Floating bottom-right toast banner (non-blocking PassThrough so clicks underneath always work)
-	if toast := vs.ToastMessage; toast != "" {
-		ui.Overlay(c, func() {
-			ui.Row(c).Absolute().Right(20).Bottom(20).PassThrough().
-				Gap(8).Padding(10, 16).Radius(999).
-				Background(pal.CardBg).Border(1, pal.SubtleBorder).
-				Shadow(0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.25)).
-				AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Width(8).Height(8).Radius(4).Background(pal.Emerald)
-				ui.Text(c, toast).FontSize(13).FontWeight(500).TextColor(pal.TextPrimary).MaxLines(1)
-			})
-		})
+	if m.videoRecord != nil {
+		m.renderVideoRecord(c, pal, *m.videoRecord)
 	}
+	m.feedback.render(c, pal, m.Svc, vs, false, m.ResolveProblem)
 }
 
 func modalBackdrop(c *ui.Context, scrimAlpha float32, onDismiss, content func()) {
@@ -310,7 +320,7 @@ func (m *MainUI) renderHomeOptionsOverlay(c *ui.Context, pal Palette) {
 	if m.PreviewMode {
 		scrollMaxH, cardMaxH = 820, 910
 	}
-	inspectorOverlay(c, pal, pal.Amber, "显卡策略与守候", 780, cardMaxH, scrollMaxH, func() {
+	inspectorOverlay(c, pal, pal.Amber, "调整设置", 780, cardMaxH, scrollMaxH, func() {
 		m.ShowHomeOptions = false
 	}, func() {
 		m.renderHomeOptionsDrawer(c, pal, acc, rt)
@@ -351,6 +361,8 @@ func (m *MainUI) renderDeployLogOverlay(c *ui.Context, pal Palette) {
 						sub += fmt.Sprintf(" · %s %s", rt.WorkloadMetricValue, rt.WorkloadMetricUnit)
 					} else if rt.DeployFailed {
 						sub += " · 上次部署中断"
+					} else if rt.ServerHealthy && rt.EffectiveSessionEnableLLM(acc) {
+						sub += " · 模型已就绪"
 					} else if rt.ServerHealthy {
 						sub += " · ComfyUI 已就绪"
 					} else if rt.Phase.IsRunning() {
@@ -447,6 +459,12 @@ func (m *MainUI) renderActionPromptOverlay(c *ui.Context, pal Palette, prompt *c
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 				DrawPrecisionLED(c, led, 13)
 				ui.Text(c, prompt.Title).FontSize(16.5).Bold().TextColor(pal.TextPrimary).Grow(1)
+				if prompt.Kind == core.PromptTempOutputGuard {
+					rt := m.Svc.StateFor(prompt.AccountID)
+					if sec := rt.RemainingTempGuardGraceSeconds(time.Now()); sec > 0 && rt.ActiveEndpoint == prompt.ExpectedEndpoint {
+						ui.Text(c, "剩余 "+countdown(sec)).FontSize(14).FontFeatures("tnum").TextColor(pal.Amber)
+					}
+				}
 			})
 
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
@@ -614,6 +632,7 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 					el.Background(pal.SubtleBg)
 				}
 				el.OnClick(func() {
+					m.showHomeDetails = false
 					m.Svc.SetSection(sec)
 				}).Children(func() {
 					fg := pal.TextMuted
@@ -647,8 +666,8 @@ func (m *MainUI) renderTopCapsuleBar(c *ui.Context, pal Palette) {
 }
 
 func (m *MainUI) topRightVersionPill(pal Palette, vs app.ViewStateSnapshot) (dot *ui.Color, label string, highlight *ui.Color, onClick func()) {
-	if !vs.CLIInstalled {
-		return &pal.Coral, "需安装 Colab CLI", &pal.Coral, func() { m.Svc.ReopenOnboarding() }
+	if !vs.CLIInstalled && vs.SelectedSection != app.SectionHome {
+		return &pal.Amber, "继续安装", &pal.Amber, m.Svc.ReopenOnboarding
 	}
 	if vs.UpdateInstalling {
 		return &pal.Emerald, "正在重启更新…", &pal.Emerald, func() {}
@@ -779,56 +798,60 @@ func (m *MainUI) rawErrorFooter(c *ui.Context, pal Palette, raw string) func() {
 	}
 }
 
-// MARK: - Tab 1: Mole-Style 3x2 Zero-Duplication Bento Status Dashboard + Conditional Live Session Table
-
 func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 	vs := m.Svc.ViewState()
-	if !vs.CLIInstalled {
-		detail := "打开开箱体检向导即可一键安装并绑定你的 Google Colab 账号。"
-		if vs.EnvReport.ColabBrokenReason != "" {
-			detail = vs.EnvReport.ColabBrokenReason
-		}
+	acc, hasAcc := m.Svc.SelectedAccount()
+	if !vs.CLIInstalled && m.showHomeDetails && hasAcc {
 		statusBannerBox(c, pal, statusBannerOpts{
 			tint:    pal.Amber,
 			bgAlpha: 0.10,
 			padV:    14,
 			padR:    16,
 			rowGap:  12,
-			title:   "未检测到可用的官方 google-colab-cli",
-			detail:  detail,
+			title:   "需要安装 Google Colab 工具",
+			detail:  "打开安装向导检查这台电脑，再继续安装。",
 			actions: func() {
-				PillButton(c, pal, "打开一键安装向导", true, false, func() {
-					m.Svc.ReopenOnboarding()
-				})
+				PillButton(c, pal, "打开安装向导", true, false, m.Svc.ReopenOnboarding)
 			},
 		})
 	}
 
-	acc, hasAcc := m.Svc.SelectedAccount()
 	if !hasAcc {
 		SectionCard(c, pal, "", "", func() {
 			ui.Column(c).FillWidth().Padding(32, 16).AlignItems(ui.Center).Gap(12).Children(func() {
 				if appIconBitmap != nil {
 					ui.Image(c, appIconBitmap).Width(60).Height(60).Radius(15).Clip()
 				}
-				ui.Text(c, "尚未绑定 Google Colab 账号").FontSize(20).Bold().TextColor(pal.TextPrimary)
-				ui.Text(c, "完成一键环境体检与官方 OAuth2 授权，即可在这里实时监控点数与云端 GPU。").FontSize(13.5).TextColor(pal.TextMuted)
-				ui.Row(c).Gap(10).Padding(6, 0, 0, 0).Children(func() {
-					PillButton(c, pal, "打开开箱引导向导", true, false, func() {
-						m.Svc.ReopenOnboarding()
-					})
-					PillButton(c, pal, "前往账号页手动添加", false, false, func() {
-						m.Svc.SetSection(app.SectionAccounts)
-					})
-				})
+				ui.Text(c, "用 Colab 生成视频或运行大模型").FontSize(20).Bold().TextColor(pal.TextPrimary)
+				hint, action := "先安装 Google 官方工具，再绑定账号。安装和授权都不会消耗点数。", "继续安装"
+				if vs.CLIInstalled {
+					hint, action = "绑定后就能查看点数并选择任务。绑定账号不会启动算力实例。", "绑定 Google 账号"
+				}
+				ui.Text(c, hint).FontSize(13.5).TextColor(pal.TextMuted)
+				PillButton(c, pal, action, true, false, m.Svc.ReopenOnboarding)
 			})
 		})
 		return
 	}
 
 	rt := m.Svc.StateFor(acc.ID)
+	if !m.showHomeDetails {
+		m.renderWorkstation(c, pal, acc, rt, vs.CLIInstalled)
+		return
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+		SmallActionButton(c, pal, "‹ 返回工作台", nil, false, func() {
+			m.showHomeDetails = false
+			m.ShowTaskPicker = false
+		})
+		ui.Text(c, "运行详情").FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
+	})
 
-	// Active queue, rate-limit cooldown, or actionable error banner (always plain Chinese with clear recovery)
+	// Active queue, rate-limit cooldown, or actionable error banner (concise plain Chinese)
+	if m.errorDetailAccount != acc.ID || m.errorDetailText != rt.LastErrorRaw {
+		m.ShowErrorRaw = false
+		m.errorDetailAccount, m.errorDetailText = acc.ID, rt.LastErrorRaw
+	}
 	if rt.Phase.IsQueuing() {
 		countdown := "正在按顺位尝试拿卡…"
 		if rt.Phase.Detail != "" {
@@ -836,17 +859,17 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		}
 		if rt.Phase.NextRetryAt != nil {
 			rem := max(0, int(math.Ceil(time.Until(*rt.Phase.NextRetryAt).Seconds())))
-			countdown = fmt.Sprintf("暂未有货，%02d:%02d 后自动再试下一轮", rem/60, rem%60)
+			countdown = fmt.Sprintf("暂未有货，%02d:%02d 后再试下一轮", rem/60, rem%60)
 		}
-		headline := fmt.Sprintf("自动排队抢卡中 · 第 %d/%d 轮（%s）· %s", rt.Phase.QueueAttempt, rt.Phase.QueueMax, rt.Phase.TargetsSummary, countdown)
-		subline := "可以关掉或切走窗口去忙别的，菜单栏或系统托盘会实时显示进度，抢到/装好或未抢到都会弹窗响铃通知你。"
+		headline := fmt.Sprintf("正在排队抢卡 · 第 %d/%d 轮（%s）", rt.Phase.QueueAttempt, rt.Phase.QueueMax, rt.Phase.TargetsSummary)
+		subline := fmt.Sprintf("%s。未抢到前不扣费，可关掉窗口忙别的，就绪会通知你。", countdown)
 		if rt.Phase.QueuePersistent {
 			maxH := rt.Phase.QueueMaxHours
 			if maxH <= 0 {
 				maxH = persistentMaxHours(acc.QueuePersistentMaxHours)
 			}
-			headline = fmt.Sprintf("持续守候抢卡中 · 守候 第 %d 轮（上限 %dh）· %s · %s", rt.Phase.QueueAttempt, maxH, rt.Phase.TargetsSummary, countdown)
-			subline = "前 2 轮自动冲刺（30–90 秒），第 3 轮后 90–180 秒，第 4 轮起每 4–6 分钟低频守候；遇限流立刻保护停机，抢到后自动开启闲置关机并响铃通知你。"
+			headline = fmt.Sprintf("正在持续守候 · 第 %d 轮（上限 %dh · %s）", rt.Phase.QueueAttempt, maxH, rt.Phase.TargetsSummary)
+			subline = fmt.Sprintf("%s。后台自动低频尝试（未抢到不扣费），抢到自动部署并开启闲置关机。", countdown)
 		}
 		statusBannerBox(c, pal, statusBannerOpts{
 			tint:        pal.Amber,
@@ -866,7 +889,7 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 				if !rt.Phase.QueuePersistent && !acc.QueuePersistentMode {
 					SmallActionButton(c, pal, "切持续守候", &pal.Amber, false, func() {
 						maxH := m.setPersistentQueueMode(acc, true)
-						m.Svc.ShowToast(fmt.Sprintf("已切为持续守候，下轮起将延续至 %d 小时（无需取消重来）", maxH))
+						m.Svc.ShowToast(fmt.Sprintf("已切为持续守候（最长 %d 小时）", maxH))
 					})
 				}
 			},
@@ -876,14 +899,9 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		isRealRateLimit := rt.LastRateLimitCode == "429" || rt.LastRateLimitCode == "ABUSE_BLOCK"
 		title := rt.LastErrorTitle
 		if title == "" {
-			title = "Google 提示请求偏频繁，先歇一会儿保护账号"
+			title = "请求较频繁，暂停申请保护账号"
 		}
-		detail := rt.LastError
-		if detail == "" {
-			detail = fmt.Sprintf("为保护账号安全，将在约 %d 分钟后自动恢复可申请状态。", remMin)
-		} else {
-			detail = fmt.Sprintf("%s（还剩约 %d 分钟）", detail, remMin)
-		}
+		detail := fmt.Sprintf("已停止自动重试。约 %d 分钟后可再次开机。", remMin)
 		statusBannerBox(c, pal, statusBannerOpts{
 			tint:    pal.Coral,
 			bgAlpha: 0.10,
@@ -892,7 +910,7 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			title:   title,
 			detail:  detail,
 			actions: func() {
-				m.rawErrorToggle(c, pal, rt.LastErrorRaw, "查看详情", "收起详情")
+				m.rawErrorToggle(c, pal, rt.LastErrorRaw, "详情", "收起")
 				if !isRealRateLimit {
 					SmallActionButton(c, pal, "解除等待", &pal.Amber, false, func() {
 						m.Svc.ClearCooldown(acc.ID)
@@ -901,10 +919,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			},
 			footer: m.rawErrorFooter(c, pal, rt.LastErrorRaw),
 		})
-	} else if rt.LastError != "" && !rt.Phase.IsRunning() {
+	} else if rt.LastError != "" && (!rt.Phase.IsRunning() || rt.LastErrorAction == "open_colab_web" ||
+		rt.LastErrorAction == "reauth" || (rt.LastErrorAction == "refresh" && !rt.DeployFailed)) {
 		title := rt.LastErrorTitle
 		if title == "" {
-			title = "刚才这次申请没成功"
+			title = "操作未完成"
 		}
 		statusBannerBox(c, pal, statusBannerOpts{
 			tint:    pal.Amber,
@@ -916,16 +935,21 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			actions: func() {
 				m.rawErrorToggle(c, pal, rt.LastErrorRaw, "详情", "收起")
 				switch rt.LastErrorAction {
+				case "refresh":
+					SmallActionButton(c, pal, "刷新状态", &pal.Amber, !vs.CLIInstalled, func() {
+						go m.Svc.RefreshAccount(acc.ID, true, false)
+					})
 				case "stop_existing":
-					SmallActionButton(c, pal, "停掉本号旧机器", &pal.Coral, false, func() {
+					SmallActionButton(c, pal, "关闭旧实例", &pal.Coral, false, func() {
 						go m.Svc.StopAccountManagedSessions(acc.ID)
 					})
 				case "reauth":
-					SmallActionButton(c, pal, "去重新授权", &pal.Amber, false, func() {
+					SmallActionButton(c, pal, "重新授权", &pal.Amber, false, func() {
+						m.ShowAddAccPanel = true
 						m.Svc.SetSection(app.SectionAccounts)
 					})
 				case "reconcile":
-					SmallActionButton(c, pal, "立即核对状态", &pal.Amber, !vs.CLIInstalled, func() {
+					SmallActionButton(c, pal, "确认状态", &pal.Amber, !vs.CLIInstalled, func() {
 						go m.Svc.ReconcilePendingProvision(acc.ID)
 					})
 					SmallActionButton(c, pal, "打开 Colab 网页", nil, false, func() {
@@ -935,15 +959,15 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 					SmallActionButton(c, pal, "打开 Colab 网页", &pal.Amber, false, func() {
 						m.Svc.OpenColabWebForAccount(acc.ID)
 					})
-					SmallActionButton(c, pal, "立即刷新", nil, !vs.CLIInstalled, func() {
-						m.Svc.RefreshAccount(acc.ID, true, true)
+					SmallActionButton(c, pal, "刷新状态", nil, !vs.CLIInstalled, func() {
+						go m.Svc.RefreshAccount(acc.ID, true, false)
 					})
 				case "open_settings":
-					SmallActionButton(c, pal, "去设置检查代理", &pal.Amber, false, func() {
+					SmallActionButton(c, pal, "检查代理", &pal.Amber, false, func() {
 						m.ShowAdvancedSettings = true
 						m.Svc.SetSection(app.SectionSettings)
 					})
-				default:
+				case "retry":
 					isH3Orig := acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal
 					isShortage := rt.LastAllocHadShortage || strings.Contains(rt.LastError, "无货") || strings.Contains(rt.LastError, "没货") || strings.Contains(rt.LastError, "503")
 					if isH3Orig {
@@ -962,11 +986,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 							m.Svc.DeployNow(acc.ID)
 						})
 					}
-					SmallActionButton(c, pal, "直接重试", &pal.Amber, !vs.CLIInstalled, func() {
+					SmallActionButton(c, pal, "重试开机", &pal.Amber, !vs.CLIInstalled, func() {
 						m.Svc.DeployNow(acc.ID)
 					})
 				}
-				if !rt.PendingProvisionCheck {
+				if !needsStatusCheck(rt) {
 					SmallActionButton(c, pal, "✕", nil, false, func() {
 						m.Svc.ClearAccountError(acc.ID)
 					})
@@ -977,15 +1001,15 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 	} else if rt.Phase.IsRunning() && rt.DeployFailed {
 		errDetail := rt.DeployError
 		if errDetail == "" {
-			errDetail = "请查看云端日志定位具体失败原因后重试。"
+			errDetail = "实例仍在计费。请点「查看日志」排查原因或点「重新部署」。"
 		}
-		isVRAMBlocked := strings.Contains(errDetail, "爆显存") || strings.Contains(errDetail, "不足以运行")
-		bannerTitle := "云端自动部署中断"
+		isVRAMBlocked := strings.Contains(errDetail, "爆显存") || strings.Contains(errDetail, "不足以运行") || strings.Contains(errDetail, "不够跑")
+		bannerTitle := "自动部署未完成"
 		if isVRAMBlocked {
 			if strings.Contains(errDetail, "未能确认") {
-				bannerTitle = "未能确认 A100 显存大小，已暂停部署 31B 原版"
+				bannerTitle = "未确认 A100 为 80G 显存，已暂停部署 31B 原版"
 			} else {
-				bannerTitle = "当前 A100 显存不足以运行 31B 原版，已暂停部署"
+				bannerTitle = "当前显存不够跑 31B 原版，已暂停部署"
 			}
 		}
 		statusBannerBox(c, pal, statusBannerOpts{
@@ -995,7 +1019,9 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			title:          bannerTitle,
 			detail:         errDetail,
 			detailMaxLines: 2,
+			column:         true,
 			actions: func() {
+				m.rawErrorToggle(c, pal, rt.LastErrorRaw, "详情", "收起")
 				if isVRAMBlocked {
 					SmallActionButton(c, pal, "改用轻量 GGUF", &pal.Emerald, false, func() {
 						m.Svc.SwitchToLightGGUFAndStart(acc.ID)
@@ -1012,18 +1038,19 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 					})
 				}
 			},
+			footer: m.rawErrorFooter(c, pal, rt.LastErrorRaw),
 		})
 	} else if rt.Phase.IsRunning() && !rt.ServerHealthy && !rt.DeployRunning {
 		if hasWarn, warnMsg := rt.HasVRAMWarningForRecipe(acc); hasWarn {
 			statusBannerBox(c, pal, statusBannerOpts{
 				tint:    pal.Amber,
 				bgAlpha: 0.11,
-				title:   "当前显卡显存与所选视频模型不匹配",
+				title:   "当前显存不够跑所选模型",
 				detail:  warnMsg,
 				actions: func() {
 					SmallActionButton(c, pal, "改用轻量 GGUF", &pal.Amber, false, func() {
 						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.H3Variant = core.H3VariantFlashGGUF })
-						m.Svc.ShowToast("已切为 H3 Flash 轻量 (GGUF)，点「立即部署」即可开始安装")
+						m.Svc.ShowToast("已切为轻量 GGUF，点「立即部署」即可安装")
 					})
 					SmallActionButton(c, pal, "调整方案", nil, false, func() {
 						m.ShowHomeOptions = true
@@ -1036,10 +1063,11 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 			tint:           pal.Amber,
 			bgAlpha:        0.11,
 			borderAlpha:    0.32,
-			title:          "上次云端机器已被 Google 自动回收停机",
+			title:          "上次连接意外中断，请在 Colab 检查是否仍在计费",
 			detail:         rt.LastUnexpectedStopMsg,
 			detailMaxLines: 2,
 			actions: func() {
+				SmallActionButton(c, pal, "打开 Colab 网页", &pal.Amber, false, func() { m.Svc.OpenColabWebForAccount(acc.ID) })
 				SmallActionButton(c, pal, "查看记录", nil, false, func() {
 					m.Svc.SetSection(app.SectionHistory)
 				})
@@ -1050,7 +1078,6 @@ func (m *MainUI) renderStatusPage(c *ui.Context, pal Palette) {
 		})
 	}
 
-	// Concept C: Unified 4x2 Frosted Bento Matrix (Top Row: Monitoring + Hero Power Orb; Bottom Row: Controls)
 	ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(12).Children(func() {
 		m.bentoPowerHero(c, pal, acc, rt)
 		m.bentoGPULoad(c, pal, rt)

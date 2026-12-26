@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -77,6 +78,27 @@ func NormalizeHardwareKey(raw string) string {
 	return strings.TrimSpace(raw)
 }
 
+// VideoResult records observations for one session. Counts never imply that a
+// batch is complete. Downloads are local basenames, and -1 means no temp count.
+type VideoResult struct {
+	Outputs       []SessionVideoOutput `json:"outputs,omitempty"`
+	Downloads     []string             `json:"downloads,omitempty"`
+	ObservedCount int                  `json:"observedCount"`
+	TempCount     int                  `json:"tempCount"`
+	Partial       bool                 `json:"partial,omitempty"`
+	StopVerified  bool                 `json:"stopVerified,omitempty"`
+}
+
+func (r *VideoResult) Clone() *VideoResult {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.Outputs = slices.Clone(r.Outputs)
+	cp.Downloads = slices.Clone(r.Downloads)
+	return &cp
+}
+
 type HistoryRecord struct {
 	ID              string               `json:"id"`
 	Kind            HistoryEntryKind     `json:"kind"`
@@ -101,6 +123,7 @@ type HistoryRecord struct {
 	Rounds          int                  `json:"rounds,omitempty"`
 	AllocOutcome    AllocationOutcomeTag `json:"allocOutcome,omitempty"`
 	Detail          string               `json:"detail,omitempty"`
+	VideoResult     *VideoResult         `json:"videoResult,omitempty"`
 
 	// In-flight crash-recovery metadata (only persisted while InFlight == true, stripped on close)
 	StartBalance             float64           `json:"startBalance,omitempty"`
@@ -231,6 +254,7 @@ func (s *HistoryStore) IsCorruptReadOnly() bool {
 }
 
 func cloneRecord(rec HistoryRecord) HistoryRecord {
+	rec.VideoResult = rec.VideoResult.Clone()
 	if rec.EndedAt != nil {
 		t := *rec.EndedAt
 		rec.EndedAt = &t
@@ -238,6 +262,10 @@ func cloneRecord(rec HistoryRecord) HistoryRecord {
 	if rec.LastSampleAt != nil {
 		t := *rec.LastSampleAt
 		rec.LastSampleAt = &t
+	}
+	if rec.TempGuardGraceUntil != nil {
+		t := *rec.TempGuardGraceUntil
+		rec.TempGuardGraceUntil = &t
 	}
 	return rec
 }
@@ -353,7 +381,8 @@ func (s *HistoryStore) AddRecord(rec HistoryRecord) error {
 			}
 			continue
 		}
-		if cur.InFlight && rec.Kind == HistoryKindSession && cur.AccountID == rec.AccountID && cur.Endpoint == rec.Endpoint {
+		if cur.InFlight && rec.Kind == HistoryKindSession && cur.AccountID == rec.AccountID &&
+			cur.Endpoint == rec.Endpoint && !cur.StartedAt.After(rec.StartedAt) {
 			continue
 		}
 		next = append(next, cur)
@@ -529,6 +558,22 @@ func (s *HistoryStore) ImportLegacyActiveSessions(legacyPath string) error {
 	}
 	_ = os.Rename(legacyPath, legacyPath+".migrated")
 	return nil
+}
+
+// LatestVideoResult returns a result only when it belongs to the account's latest session.
+func (s *HistoryStore) LatestVideoResult(accountID string) (HistoryRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.records {
+		if rec.AccountID != accountID || rec.Kind != HistoryKindSession {
+			continue
+		}
+		if accountID == "" || rec.InFlight || rec.VideoResult == nil {
+			break
+		}
+		return cloneRecord(rec), true
+	}
+	return HistoryRecord{}, false
 }
 
 func (s *HistoryStore) Query(filter HistoryFilter, now time.Time) ([]HistoryRecord, HistorySummary) {

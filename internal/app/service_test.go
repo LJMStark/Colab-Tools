@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ type fakeRunner struct {
 	onShellOpts func(cmd string, opts runner.RunOptions) runner.Result
 	onRun       func(name string, args []string) runner.Result
 	colabPath   string
+	whoamiEmail string
 	commands    []string
 }
 
@@ -60,6 +62,9 @@ func (f *fakeRunner) RunShell(_ context.Context, shellCmd string, opts runner.Ru
 	fnOpts := f.onShellOpts
 	fn := f.onShell
 	f.mu.Unlock()
+	if f.whoamiEmail != "" && strings.Contains(shellCmd, "whoami") {
+		return runner.Result{Stdout: "Email: " + f.whoamiEmail + "\n"}
+	}
 	if fnOpts != nil {
 		return fnOpts(shellCmd, opts)
 	}
@@ -92,7 +97,7 @@ func TestPhaseSettlementPostAllocAndStopVerification(t *testing.T) {
 	rt.Phase = core.InstancePhase{Kind: core.PhaseStarting, Detail: "申请中"}
 	svc.Runtime[acc.ID] = rt
 
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	serverAlive := true
 	verifyFail := false
 	fr.onShell = func(cmd string) runner.Result {
@@ -128,19 +133,17 @@ func TestPhaseSettlementPostAllocAndStopVerification(t *testing.T) {
 
 	// 2. StopAccountSession when post-stop verification fails must NOT stay stuck in PhaseStopping or claim confirmed stop
 	verifyFail = true
-	var lastToast string
 	svc.NotifySender = func(_, _ string) {}
 	svc.StopAccountSession(acc.ID, "", "")
 	got = svc.StateFor(acc.ID)
-	svc.mu.RLock()
-	lastToast = svc.ToastMessage
-	svc.mu.RUnlock()
+	problem := svc.ViewState().Problem
 	if got.Phase.Kind == core.PhaseStopping {
 		t.Fatalf("must not remain stuck in PhaseStopping when verification fails: %+v", got.Phase)
 	}
-	if !strings.Contains(lastToast, "未能") {
-		t.Fatalf("expected unverified warning toast, got %q", lastToast)
+	if !strings.Contains(problem.Title, "未能") || !strings.Contains(problem.Message, "扣点") {
+		t.Fatalf("expected persistent unverified warning, got %+v", problem)
 	}
+	svc.DismissProblem(problem.ID)
 
 	// 3. StopAccountSession when post-stop verification succeeds must settle cleanly to PhaseOffline
 	verifyFail = false
@@ -202,7 +205,7 @@ func TestVideoIdleAutoShutdownAndDeployRecipeSync(t *testing.T) {
 
 	// Unified IdleTimeoutMinutes (10m) triggers auto-shutdown after ComfyUI queue drains
 	var stopped atomicStopTracker
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		if strings.Contains(cmd, "stop") || strings.Contains(cmd, "rm") {
 			stopped.mark()
@@ -394,6 +397,9 @@ func TestFailureNotificationsTestNotificationAndTrayLiveStatus(t *testing.T) {
 	}
 	for _, fc := range failureCases {
 		svc.handleProvisionFailure(acc, fc)
+		if p := svc.ViewState().Problem; p.Title == "" || p.Message != fc.Message || !svc.DismissProblem(p.ID) {
+			t.Fatalf("missing persistent provisioning failure: %+v", p)
+		}
 		if fc.Kind == core.OutcomePrecondition412 {
 			// This case refreshes the account asynchronously. Finish it before simulating the next failure.
 			select {
@@ -592,11 +598,8 @@ func TestDeployTruthfulnessAndOpenComfyUIGuards(t *testing.T) {
 	mu.Unlock()
 
 	svc.OpenComfyUI(acc.ID)
-	svc.mu.RLock()
-	failToast := svc.ToastMessage
-	svc.mu.RUnlock()
-	if !strings.Contains(failToast, "部署中断") {
-		t.Fatalf("expected deploy-failed OpenComfyUI hint, got %q", failToast)
+	if p := svc.ViewState().Problem; !strings.Contains(p.Title, "部署中断") || !strings.Contains(p.Message, "重新部署") {
+		t.Fatalf("expected deploy-failed OpenComfyUI guidance, got %+v", p)
 	}
 }
 
@@ -652,7 +655,7 @@ func TestHistoryLedgerLifecycle_SessionAndAllocationAndHybridCU(t *testing.T) {
 	svc.mu.Unlock()
 
 	// 4. StopAccountSession (auto_idle) settles measured CU and prevents duplicate closed record
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		if strings.Contains(cmd, "usage") {
 			return runner.Result{ExitCode: 0, Stdout: "Current balance: 97.67 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n"}
@@ -1024,6 +1027,9 @@ exit 0
 	if !strings.Contains(prompt.Message, "第 1 步") || !strings.Contains(prompt.Message, "第 2 步") || !strings.Contains(prompt.Message, "第 3 步") {
 		t.Fatalf("expected clear 3-step instructions in PromptDriveAuth, got %q", prompt.Message)
 	}
+	if prompt.CancelLabel != "" || !strings.Contains(prompt.SecondaryLabel, "临时盘") || !strings.Contains(prompt.Message, "关机") || strings.Contains(prompt.Message, "90 秒") {
+		t.Errorf("video auth must distinguish temporary storage from cancelling startup: %+v", prompt)
+	}
 	if !strings.Contains(prompt.Message, acc.Email) {
 		t.Fatalf("expected account email in PromptDriveAuth, got %q", prompt.Message)
 	}
@@ -1066,6 +1072,7 @@ exit 0
 	svc.Runtime[acc.ID] = rt
 	svc.mu.Unlock()
 
+	acc.QueuePersistentMode = true
 	doneSkip := make(chan struct{})
 	go func() {
 		defer close(doneSkip)
@@ -1081,12 +1088,19 @@ exit 0
 	if p := svc.CurrentActionPrompt(); p == nil || p.URL == "" {
 		t.Fatalf("expected second ready PromptDriveAuth before skip, got %+v", p)
 	}
+	if p := svc.CurrentActionPrompt(); p == nil || !strings.Contains(p.Message, "90 秒") || !strings.Contains(p.Message, "临时盘") {
+		t.Errorf("persistent mode must explain the timeout before falling back: %+v", p)
+	}
 	svc.ResolveActionPrompt("secondary")
 	<-doneSkip
 	svc.cancelDeployWatcher(acc.ID)
+	if p := svc.ViewState().Problem; p.ID != 0 {
+		t.Fatalf("choosing temporary storage should not be reported as a failure: %+v", p)
+	}
+	if st := svc.StateFor(acc.ID); !st.DriveMountedKnown || st.DriveActuallyMounted || st.EffectiveOutputDir != "/content/output" {
+		t.Fatalf("skipping Drive should keep the temporary output location visible: %q", st.EffectiveOutputDir)
+	}
 
-	// StartAccountSession immediately pops preparing Drive auth reminder upfront while user is still present,
-	// and clicking "secondary" ("先不挂，纯云端跑") MUST survive launchVideoDeployFlow initialization without re-prompting.
 	svcPre := NewService(true)
 	defer svcPre.Shutdown()
 	svcPre.NotifySender = func(_, _ string) {}
@@ -1145,6 +1159,9 @@ exit 0
 	}
 	if p := svcPre.CurrentActionPrompt(); p != nil {
 		t.Fatalf("expected no re-prompt after skipping Drive during upfront preparing modal, got %+v", p)
+	}
+	if p := svcPre.ViewState().Problem; p.ID != 0 {
+		t.Fatalf("an explicit skip before boot is not a drive error: %+v", p)
 	}
 	svcPre.cancelDeployWatcher(preAcc.ID)
 
@@ -1257,7 +1274,7 @@ func TestRequestConfirmStopAndResolveLifecycle(t *testing.T) {
 	serverAlive := true
 	stopCalls := 0
 	var mu sync.Mutex
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "rm") || strings.Contains(cmd, "stop"):
@@ -1527,6 +1544,7 @@ func TestReviewFixesDeployPreLaunchStopCancelAndQueueRace(t *testing.T) {
 	svc.Engine = colab.NewEngine(fr, svc.Vault)
 
 	acc := core.NewDefaultAccountProfile("ReDeployUser", "redeploy@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	fr.whoamiEmail = acc.Email
 	acc.UseGoogleDrive = true
 	acc.DeployRecipe = core.RecipeH3Video
 	svc.Settings.Accounts = []core.AccountProfile{acc}
@@ -1702,6 +1720,7 @@ func TestStopSessionFlushesWorkspaceAndOpenCloudTerminal(t *testing.T) {
 	svc.OSRunner = nil // Isolate unit test from host colab CLI installation.
 
 	acc := core.NewDefaultAccountProfile("FlushAcc", "flush@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	fr.whoamiEmail = acc.Email
 	acc.SessionName = "colab-flush"
 	acc.UseGoogleDrive = true
 	acc.DeployRecipe = core.RecipeH3Video
@@ -1747,6 +1766,9 @@ func TestStopSessionFlushesWorkspaceAndOpenCloudTerminal(t *testing.T) {
 	if afterFree != 1 {
 		t.Fatalf("free tier OpenCloudTerminal must not launch terminal, got %d calls", afterFree)
 	}
+	if p := svc.ViewState().Problem; !strings.Contains(p.Title, "免费版") || !svc.DismissProblem(p.ID) {
+		t.Fatalf("missing free tier explanation: %+v", p)
+	}
 
 	var notices []string
 	svc.NotifySender = func(title, body string) {
@@ -1770,9 +1792,11 @@ func TestStopSessionFlushesWorkspaceAndOpenCloudTerminal(t *testing.T) {
 	if afterIsoMissing != 1 {
 		t.Fatalf("isolated ADC account with missing credentials must NOT launch terminal, got %d calls", afterIsoMissing)
 	}
-	if !strings.Contains(svc.ViewState().ToastMessage, "凭据") {
-		t.Fatalf("expected credential error toast for missing isolated ADC, got %q", svc.ViewState().ToastMessage)
+	credentialProblem := svc.ViewState().Problem
+	if !strings.Contains(credentialProblem.Message, "凭据") {
+		t.Fatalf("expected credential error for missing isolated ADC, got %+v", credentialProblem)
 	}
+	svc.DismissProblem(credentialProblem.ID)
 
 	// StopAccountSession triggers flush BEFORE stop, still stops on flush error, and notifies user of flush failure
 	svc.StopAccountSession(acc.ID, "", "测试关机")
@@ -1786,8 +1810,8 @@ func TestStopSessionFlushesWorkspaceAndOpenCloudTerminal(t *testing.T) {
 	if svc.StateFor(acc.ID).Phase.Kind != core.PhaseOffline {
 		t.Fatalf("expected PhaseOffline after stop even when flush failed, got %+v", svc.StateFor(acc.ID).Phase)
 	}
-	if !strings.Contains(svc.ViewState().ToastMessage, "工作流最终同步未完成") {
-		t.Fatalf("expected flush failure warning in stop toast, got %q", svc.ViewState().ToastMessage)
+	if p := svc.ViewState().Problem; !strings.Contains(p.Title, "工作流最终同步未完成") || !strings.Contains(p.Message, "确认关机") {
+		t.Fatalf("expected separate flush and stop outcomes, got %+v", p)
 	}
 	hasFlushNotice := false
 	for _, n := range gotNotices {
@@ -1841,7 +1865,7 @@ func TestV0320SafetyGuardsLedgerRecoveryAndDriveOutputs(t *testing.T) {
 
 	var mu sync.Mutex
 	var stoppedCmds []string
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc1.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "stop"):
@@ -2025,7 +2049,7 @@ func TestV0320CodexReviewFixesStopGuardPromptIDAndTempDir(t *testing.T) {
 	rt.Sessions = []core.ColabSessionItem{{Name: "sess-guard", Endpoint: "ep-guard-1", Hardware: "A100"}}
 	svc.Runtime[acc.ID] = rt
 
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "stop"):
@@ -2055,9 +2079,18 @@ func TestV0320CodexReviewFixesStopGuardPromptIDAndTempDir(t *testing.T) {
 	waitForStopResult := func(message string) {
 		t.Helper()
 		deadline := time.Now().Add(10 * time.Second)
-		for !strings.Contains(svc.ViewState().ToastMessage, message) {
+		for {
+			vs := svc.ViewState()
+			p := vs.Problem
+			if p.ID != 0 {
+				if vs.ProblemCount != 1 || !strings.Contains(p.Message, message) || !strings.Contains(p.Message, "扣点") || !strings.Contains(p.Message, "Colab") {
+					t.Fatalf("expected one explanation including %q, billing and recovery: %+v (%d)", message, p, vs.ProblemCount)
+				}
+				svc.DismissProblem(p.ID)
+				return
+			}
 			if time.Now().After(deadline) {
-				t.Fatalf("stop verification did not finish: %q", svc.ViewState().ToastMessage)
+				t.Fatalf("stop verification did not finish: %+v", p)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
@@ -2090,8 +2123,8 @@ func TestV0320CodexReviewFixesStopGuardPromptIDAndTempDir(t *testing.T) {
 	svc.Runtime[acc.ID] = cur
 	svc.mu.Unlock()
 	svc.ResolveActionPromptByID(pStop.ID, "primary")
-	if !strings.Contains(svc.ViewState().ToastMessage, "已取消本次过期停机确认") {
-		t.Fatalf("expected stale endpoint guard toast, got %q", svc.ViewState().ToastMessage)
+	if p := svc.ViewState().Problem; !strings.Contains(p.Message, "已取消本次过期停机确认") {
+		t.Fatalf("expected stale endpoint guard, got %+v", p)
 	}
 
 	// 3. Even after Drive remount succeeds, non-zero TempOutputVideos in /content/output still defers auto-shutdown
@@ -2289,7 +2322,7 @@ func TestStopVerificationRejectsStillAliveOrphanEndpointAndPreservesVideoGuard(t
 
 	// Stop verification: even if session name turns into [?], matching endpoint still present MUST return false (not confirmed stopped)
 	flushed := false
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		switch {
 		case strings.Contains(cmd, "exec"):
@@ -2399,7 +2432,7 @@ func TestRunningModeSwitchPromptPreservesSessionWatchdogAndSupportsRedeploy(t *t
 	if p == nil || p.Kind != core.PromptSwitchModeWhileRunning {
 		t.Fatalf("expected PromptSwitchModeWhileRunning, got %+v", p)
 	}
-	if !strings.Contains(p.Message, "1 条正在渲染") || !strings.Contains(p.Message, "2 条排队中") || !strings.Contains(p.Message, "2 条未存网盘的视频") {
+	if !strings.Contains(p.Message, "1 条正在渲染") || !strings.Contains(p.Message, "2 条排队中") || !strings.Contains(p.Message, "临时盘有 2 条成片") || !strings.Contains(p.Message, "先下载") {
 		t.Fatalf("expected active risk details in switch prompt, got %q", p.Message)
 	}
 
@@ -2481,17 +2514,17 @@ func TestTempOutputGuardWithDriveDisabledEnforcesGraceExpiryAndManualStopWarning
 	if stopPrompt == nil || stopPrompt.Kind != core.PromptConfirmStop {
 		t.Fatalf("expected PromptConfirmStop, got %+v", stopPrompt)
 	}
-	if !strings.Contains(stopPrompt.Message, "1 条正在生成") || !strings.Contains(stopPrompt.Message, "3 条排队等待") || !strings.Contains(stopPrompt.Message, "2 条视频仅存在云电脑上") {
+	if !strings.Contains(stopPrompt.Message, "1 条正在生成") || !strings.Contains(stopPrompt.Message, "3 条排队等待") || !strings.Contains(stopPrompt.Message, "临时盘有 2 条成片") {
 		t.Fatalf("expected queue & temp risks in manual stop modal, got %q", stopPrompt.Message)
 	}
-	if stopPrompt.SecondaryLabel != "先下回本机" || stopPrompt.PrimaryLabel != "放弃并立刻关机" {
+	if stopPrompt.SecondaryLabel != "先下载到本机" || stopPrompt.PrimaryLabel != "放弃并立刻关机" {
 		t.Fatalf("expected 3-button risk modal labels, got primary=%q secondary=%q", stopPrompt.PrimaryLabel, stopPrompt.SecondaryLabel)
 	}
 	svc.PresentActionPrompt(nil)
 
 	// Idle shutdown tick with Drive disabled + temp videos MUST first defer with 15m grace (not instant stop)
 	stoppedCh := make(chan string, 1)
-	fr := &fakeRunner{}
+	fr := &fakeRunner{whoamiEmail: acc.Email}
 	fr.onShell = func(cmd string) runner.Result {
 		if strings.Contains(cmd, "stop") {
 			select {
@@ -3152,4 +3185,127 @@ func TestProvisionReconcilePendingRecoveryProxyVaultAndA100VRAMGuard(t *testing.
 			t.Fatalf("known endpoint still alive as [?] must remain running and unsettled without named telemetry, got phase=%v ep=%q tel=%v closed=%v nextIF=%v", afterRT.Phase.Kind, ep, canTelemetry, closedRec, nextIF)
 		}
 	})
+}
+
+func TestQwen4DoesNotSyncStaleCredentials(t *testing.T) {
+	tmp := t.TempDir()
+	for _, name := range []string{"COLAB_TOOLS_CONFIG_DIR", "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(name, tmp)
+	}
+	svc := NewService(true)
+	defer svc.Shutdown()
+	acc := core.NewDefaultAccountProfile("Qwen", "qwen@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	acc.LLMModelFile, acc.LLMContextSize = "old.gguf", 4096
+	acc = buildLLMPresetProfile(acc, core.LLMPresetQwen4Uncensored, true)
+	if acc.LLMModelFile != "" || acc.LLMContextSize != 0 || !acc.AutoSyncCCSwitch {
+		t.Fatal("previous model overrides leaked into Qwen4")
+	}
+	svc.Settings.Accounts = []core.AccountProfile{acc}
+	rt := core.NewAccountRuntimeState()
+	rt.Phase.Kind, rt.ServerHealthy = core.PhaseRunning, true
+	rt.ActiveEndpoint, rt.LLMURLBoundEndpoint = "ep-new", "ep-new"
+	rt.PublicURL = "https://current.trycloudflare.com"
+	rt.ModelAlias, rt.ContextLimit = core.LLMPresetQwen4Uncensored, 32768
+	svc.Runtime[acc.ID] = rt
+	if err := svc.Vault.SaveLLMAPIKey(acc.ID, "old-test-key"); err != nil {
+		t.Fatal(err)
+	}
+	svc.Engine = colab.NewEngine(&fakeRunner{onShell: func(string) runner.Result { return runner.Result{ExitCode: 1} }}, svc.Vault)
+	if key, err := svc.modelKeyForConnection(acc, rt); err == nil || key != "" {
+		t.Fatal("reused a key from a previous session")
+	}
+	if runtime.GOOS == "windows" {
+		return
+	} // Native Windows uses WSL path translation.
+	svc.Engine = colab.NewEngine(&fakeRunner{onShell: func(cmd string) runner.Result {
+		if !strings.Contains(cmd, "download") {
+			return runner.Result{ExitCode: 1}
+		}
+		parts := strings.Split(cmd, "'")
+		if len(parts) < 3 || filepath.Base(parts[len(parts)-2]) != "api_key.txt" || !strings.Contains(parts[len(parts)-2], "keydl") {
+			return runner.Result{ExitCode: 1}
+		}
+		if err := os.WriteFile(parts[len(parts)-2], []byte("fresh-test-key"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return runner.Result{}
+	}}, svc.Vault)
+	if key, err := svc.modelKeyForConnection(acc, rt); err != nil || key != "fresh-test-key" {
+		t.Fatalf("failed to bind current key: %v", err)
+	}
+	cur := svc.StateFor(acc.ID)
+	if cur.LLMKeyURL != rt.PublicURL {
+		t.Fatal("key not bound to new URL")
+	}
+	cur.CCSwitchSynced = true
+	resetModelConnection(&cur)
+	if cur.LLMKeyURL != "" || cur.CCSwitchSynced || cur.ContextLimit != 0 {
+		t.Fatal("connection state survived redeployment")
+	}
+}
+
+func TestRefreshErrorSeparationAndQwen4CCSwitchPresetSelection(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
+	svc := NewService(true)
+	defer svc.Shutdown()
+
+	acc := core.NewDefaultAccountProfile("Main", "main@example.com", core.TierAIPro, core.AuthSystemDefaultOAuth2)
+	svc.Settings.Accounts = []core.AccountProfile{acc}
+	now := time.Now()
+	rt := core.NewAccountRuntimeState()
+	rt.LastUsageFetchAt = &now
+	rt.CUBalance = 120.5
+	svc.Runtime[acc.ID] = rt
+
+	mode := "transient_fail"
+	fr := &fakeRunner{
+		onShell: func(_ string) runner.Result {
+			if mode == "auth_fail" {
+				return runner.Result{ExitCode: 1, Stderr: "HTTPError: 401 Unauthorized - invalid_grant"}
+			}
+			return runner.Result{ExitCode: 1, Stderr: "connection timed out"}
+		},
+	}
+	svc.Engine = colab.NewEngine(fr, svc.Vault)
+
+	// 1. Silent background refresh transient failure with existing cached usage must NOT surface an error banner
+	svc.RefreshAccount(acc.ID, false, true)
+	if st := svc.StateFor(acc.ID); st.LastError != "" {
+		t.Fatalf("expected silent transient refresh failure suppressed when cache exists, got LastError=%q", st.LastError)
+	}
+
+	// Background polls must not overwrite the action for a previous failure.
+	rt.LastErrorAction, rt.LastError, rt.LastErrorRaw = "stop_existing", "已有实例", "original"
+	svc.Runtime[acc.ID] = rt
+	svc.RefreshAccount(acc.ID, false, true)
+	if st := svc.StateFor(acc.ID); st.LastErrorAction != "stop_existing" || st.LastErrorRaw != "original" {
+		t.Errorf("background refresh replaced a pending action with %q", st.LastErrorAction)
+	}
+	svc.ClearAccountError(acc.ID)
+	// Manual refresh exposes a refresh action and keeps technical output in details.
+	svc.RefreshAccount(acc.ID, true, false)
+	stManual := svc.StateFor(acc.ID)
+	if stManual.LastErrorAction != "refresh" || stManual.LastErrorTitle != "账号状态暂未更新" || !strings.Contains(stManual.LastErrorRaw, "timed out") {
+		t.Fatalf("unexpected manual refresh error state: title=%q action=%q err=%q raw=%q",
+			stManual.LastErrorTitle, stManual.LastErrorAction, stManual.LastError, stManual.LastErrorRaw)
+	}
+
+	// 3. Auth failure surfaces action="reauth" even on silent background refresh
+	svc.ClearAccountError(acc.ID)
+	mode = "auth_fail"
+	svc.RefreshAccount(acc.ID, false, true)
+	stAuth := svc.StateFor(acc.ID)
+	if stAuth.LastErrorAction != "reauth" || stAuth.LastErrorTitle != "Google 登录已过期" {
+		t.Fatalf("expected auth error routed to reauth, got title=%q action=%q", stAuth.LastErrorTitle, stAuth.LastErrorAction)
+	}
+
+	// 4. One-click RequestSelectLLMPreset configures Qwen4 35B Uncensored + CC Switch sync automatically
+	svc.RequestSelectLLMPreset(acc.ID, core.LLMPresetQwen4Uncensored, true)
+	updated, _ := svc.SelectedAccount()
+	if updated.DeployRecipe != core.RecipeLLMProxy || !updated.EnableLLMModule || updated.LLMPreset != core.LLMPresetQwen4Uncensored || !updated.AutoSyncCCSwitch {
+		t.Fatalf("expected Qwen4 Uncensored & AutoSyncCCSwitch enabled, got %+v", updated)
+	}
+	if !strings.Contains(updated.CCSwitchName, "Qwen4 35B 无审查") {
+		t.Fatalf("expected intuitive CCSwitchName for Qwen4 Uncensored, got %q", updated.CCSwitchName)
+	}
 }

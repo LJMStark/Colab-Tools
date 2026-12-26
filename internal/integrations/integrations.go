@@ -32,6 +32,7 @@ var (
 	ErrUnsafeFilePath     = errors.New("目标路径或备份目录不安全，已取消写入")
 	ErrDatabaseNotFound   = errors.New("未检测到 CC Switch 数据库 (~/.cc-switch/cc-switch.db)")
 	ErrActiveProviderLock = errors.New("目标渠道当前处于激活或官方状态，已跳过覆写以保护配置")
+	ErrCCSwitchProxy      = errors.New("CC Switch 正在代理 Claude Code，请在 CC Switch 中选择此渠道")
 	ErrBackupFailed       = errors.New("数据库在线备份失败，已中止写入")
 	ErrIO                 = errors.New("读写配置文件失败")
 )
@@ -85,6 +86,13 @@ func DefaultCCSwitchDBPath() string {
 
 func DefaultCCSwitchBackupDir() string {
 	return filepath.Join(userHome(), ".cc-switch", "backups")
+}
+
+func DefaultClaudeSettingsPath() string {
+	if claudeDir := os.Getenv("CLAUDE_CONFIG_DIR"); claudeDir != "" {
+		return filepath.Join(claudeDir, "settings.json")
+	}
+	return filepath.Join(userHome(), ".claude", "settings.json")
 }
 
 func DefaultOpenCodeConfigPath() string {
@@ -393,6 +401,63 @@ func SyncCCSwitch(
 	gpuLabel, accountLabel string,
 	dbPath, backupDir string,
 ) (string, error) {
+	return syncCCSwitchInternal(providerID, providerName, baseURL, apiKey, modelAlias, contextLimit, gpuLabel, accountLabel, dbPath, backupDir, false, "")
+}
+
+// ActivateCCSwitch upserts the managed Colab Tools provider in CC Switch, marks it as the active Claude provider,
+// and mirrors the live Anthropic-compatible environment directly into ~/.claude/settings.json for instant use.
+func ActivateCCSwitch(
+	providerID, providerName, baseURL, apiKey, modelAlias string,
+	contextLimit int,
+	gpuLabel, accountLabel string,
+	dbPath, backupDir, claudeSettingsPath string,
+) (string, error) {
+	return syncCCSwitchInternal(providerID, providerName, baseURL, apiKey, modelAlias, contextLimit, gpuLabel, accountLabel, dbPath, backupDir, true, claudeSettingsPath)
+}
+
+func BuildCCSwitchManagedEnv(baseURL, apiKey, modelAlias string, contextLimit int) map[string]string {
+	if contextLimit <= 0 {
+		contextLimit = 65536
+	}
+	autoCompact := contextLimit - min(16384, contextLimit/4)
+	return map[string]string{
+		"ANTHROPIC_BASE_URL":                       trimBaseURL(baseURL),
+		"ANTHROPIC_AUTH_TOKEN":                     apiKey,
+		"ANTHROPIC_MODEL":                          modelAlias,
+		"ANTHROPIC_SMALL_FAST_MODEL":               modelAlias,
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":            modelAlias,
+		"ANTHROPIC_DEFAULT_SONNET_MODEL":           modelAlias,
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":             modelAlias,
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":            modelAlias,
+		"CLAUDE_CODE_SUBAGENT_MODEL":               modelAlias,
+		"CLAUDE_CODE_MAX_OUTPUT_TOKENS":            fmt.Sprint(min(16384, contextLimit/4)),
+		"API_TIMEOUT_MS":                           "600000",
+		"CLAUDE_CODE_DISABLE_1M_CONTEXT":           "1",
+		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":           fmt.Sprintf("%d", contextLimit),
+		"CLAUDE_CODE_AUTO_COMPACT_WINDOW":          fmt.Sprintf("%d", autoCompact),
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+	}
+}
+
+func isManagedCCSwitchRow(providerID, category, notes, meta string) bool {
+	if strings.EqualFold(strings.TrimSpace(category), "official") {
+		return false
+	}
+	var marker struct {
+		Managed bool `json:"x_colab_tools_managed"`
+	}
+	_ = json.Unmarshal([]byte(meta), &marker)
+	return marker.Managed || (strings.HasPrefix(providerID, "colab-tools-") && strings.HasPrefix(notes, "Colab Tools ["))
+}
+
+func syncCCSwitchInternal(
+	providerID, providerName, baseURL, apiKey, modelAlias string,
+	contextLimit int,
+	gpuLabel, accountLabel string,
+	dbPath, backupDir string,
+	activate bool,
+	claudeSettingsPath string,
+) (string, error) {
 	if dbPath == "" {
 		dbPath = DefaultCCSwitchDBPath()
 	}
@@ -402,8 +467,14 @@ func SyncCCSwitch(
 	if _, err := os.Stat(dbPath); err != nil {
 		return "", ErrDatabaseNotFound
 	}
+	if !keyRe.MatchString(providerID) {
+		return "", ErrInvalidIdentifier
+	}
 	if !core.IsValidEndpointURL(baseURL) || strings.TrimSpace(apiKey) == "" || !core.IsValidModelAlias(modelAlias) {
 		return "", ErrInvalidEndpoint
+	}
+	if strings.TrimSpace(providerName) == "" {
+		providerName = "Colab " + modelAlias
 	}
 
 	mu.Lock()
@@ -444,27 +515,16 @@ func SyncCCSwitch(
 		_ = os.Chmod(bakPath, 0o600)
 	}
 
-	autoCompact := contextLimit - 16384
-	if autoCompact < 32768 {
-		autoCompact = 32768
-	}
-	managedEnv := map[string]string{
-		"ANTHROPIC_BASE_URL":                       baseURL,
-		"ANTHROPIC_AUTH_TOKEN":                     apiKey,
-		"ANTHROPIC_MODEL":                          modelAlias,
-		"ANTHROPIC_SMALL_FAST_MODEL":               modelAlias,
-		"ANTHROPIC_DEFAULT_HAIKU_MODEL":            modelAlias,
-		"ANTHROPIC_DEFAULT_SONNET_MODEL":           modelAlias,
-		"ANTHROPIC_DEFAULT_OPUS_MODEL":             modelAlias,
-		"CLAUDE_CODE_DISABLE_1M_CONTEXT":           "1",
-		"CLAUDE_CODE_MAX_CONTEXT_TOKENS":           fmt.Sprintf("%d", contextLimit),
-		"CLAUDE_CODE_AUTO_COMPACT_WINDOW":          fmt.Sprintf("%d", autoCompact),
-		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-	}
+	managedEnv := BuildCCSwitchManagedEnv(baseURL, apiKey, modelAlias, contextLimit)
 	if gpuLabel == "" {
 		gpuLabel = "GPU"
 	}
-	notes := fmt.Sprintf("Colab Tools [%s] · %s (%dK) · 自动同步", accountLabel, gpuLabel, contextLimit/1024)
+	effCtx := contextLimit
+	if effCtx <= 0 {
+		effCtx = 65536
+	}
+	notes := fmt.Sprintf("Colab Tools [%s] · %s · %s (%dK) · 自动同步", accountLabel, modelAlias, gpuLabel, effCtx/1024)
+	managedMeta := `{"x_colab_tools_managed":true}`
 
 	if _, err := db.Exec("BEGIN IMMEDIATE"); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrIO, err)
@@ -477,29 +537,52 @@ func SyncCCSwitch(
 	}()
 
 	var isCurrent int
-	var rawCfg, category string
+	var rawCfg, category, existingNotes, existingMeta string
 	rowErr := db.QueryRow(
-		"SELECT is_current, settings_config, COALESCE(category, '') FROM providers WHERE id=? AND app_type='claude'",
+		"SELECT is_current, settings_config, COALESCE(category, ''), COALESCE(notes, ''), COALESCE(meta, '') FROM providers WHERE id=? AND app_type='claude'",
 		providerID,
-	).Scan(&isCurrent, &rawCfg, &category)
+	).Scan(&isCurrent, &rawCfg, &category, &existingNotes, &existingMeta)
 
-	msg := "已新增 CC Switch 待机渠道（官方订阅保持激活）"
+	// CC Switch reads the per-device selection before falling back to is_current.
+	device, err := readClientSettings(filepath.Join(filepath.Dir(dbPath), "settings.json"))
+	if err != nil {
+		return "", err
+	}
+	selected, _ := device.root["currentProviderClaude"].(string)
+	shouldMirrorLiveClaude := activate
+	previousURL := ""
+	msg := "已写入 CC Switch 渠道"
 	if rowErr == nil {
-		if isCurrent != 0 || category == "official" {
+		isManaged := isManagedCCSwitchRow(providerID, category, existingNotes, existingMeta)
+		if !isManaged {
 			return "", ErrActiveProviderLock
 		}
 		rootObj := map[string]any{}
-		_ = json.Unmarshal([]byte(rawCfg), &rootObj)
-		envObj := ensureMap(rootObj, "env")
-		for k, v := range managedEnv {
-			envObj[k] = v
+		if json.Unmarshal([]byte(rawCfg), &rootObj) != nil || rootObj == nil {
+			return "", ErrMalformedConfig
 		}
+		envObj := ensureMap(rootObj, "env")
+		previousURL, _ = envObj["ANTHROPIC_BASE_URL"].(string)
+		applyClaudeEnv(envObj, managedEnv)
 		rootObj["env"] = envObj
 		mergedBytes, _ := json.Marshal(rootObj)
 
+		metaToSave := existingMeta
+		if strings.TrimSpace(metaToSave) == "" || strings.TrimSpace(metaToSave) == "{}" {
+			metaToSave = managedMeta
+		}
+		targetCurrent := isCurrent
+		if activate {
+			if _, err := db.Exec("UPDATE providers SET is_current=0 WHERE app_type='claude' AND id<>?", providerID); err != nil {
+				return "", fmt.Errorf("%w: %v", ErrIO, err)
+			}
+			targetCurrent = 1
+		}
+		shouldMirrorLiveClaude = activate || selected == providerID || (selected == "" && targetCurrent != 0)
+
 		res, err := db.Exec(
-			"UPDATE providers SET name=?, settings_config=?, notes=? WHERE id=? AND app_type='claude' AND is_current=0",
-			providerName, string(mergedBytes), notes, providerID,
+			"UPDATE providers SET name=?, settings_config=?, notes=?, meta=?, is_current=? WHERE id=? AND app_type='claude'",
+			providerName, string(mergedBytes), notes, metaToSave, targetCurrent, providerID,
 		)
 		if err != nil {
 			return "", fmt.Errorf("%w: %v", ErrIO, err)
@@ -507,10 +590,23 @@ func SyncCCSwitch(
 		if affected, _ := res.RowsAffected(); affected != 1 {
 			return "", ErrActiveProviderLock
 		}
-		msg = "已安全更新 CC Switch 待机渠道（官方订阅未受影响）"
+		if activate {
+			msg = "已直连并激活 CC Switch 渠道，可直接打开 Claude Code 使用"
+		} else if shouldMirrorLiveClaude {
+			msg = "已热更新当前激活的 CC Switch 渠道参数"
+		} else {
+			msg = "已更新 CC Switch 待机渠道（不影响当前官方订阅）"
+		}
 	} else if !errors.Is(rowErr, sql.ErrNoRows) {
 		return "", fmt.Errorf("%w: %v", ErrIO, rowErr)
 	} else {
+		targetCurrent := 0
+		if activate {
+			if _, err := db.Exec("UPDATE providers SET is_current=0 WHERE app_type='claude'"); err != nil {
+				return "", fmt.Errorf("%w: %v", ErrIO, err)
+			}
+			targetCurrent = 1
+		}
 		newBytes, _ := json.Marshal(map[string]any{"env": managedEnv})
 		var maxSort int
 		_ = db.QueryRow("SELECT COALESCE(MAX(sort_index), 0) FROM providers WHERE app_type='claude'").Scan(&maxSort)
@@ -519,16 +615,132 @@ func SyncCCSwitch(
 				id, app_type, name, settings_config, website_url, category,
 				created_at, sort_index, notes, icon, icon_color, meta,
 				is_current, in_failover_queue, cost_multiplier, provider_type
-			) VALUES (?, 'claude', ?, ?, 'https://colab.research.google.com', 'custom', ?, ?, ?, 'google', '#F59E0B', '{}', 0, 0, '0.0', NULL)
-		`, providerID, providerName, string(newBytes), time.Now().UnixMilli(), maxSort+1, notes); err != nil {
+			) VALUES (?, 'claude', ?, ?, 'https://colab.research.google.com', 'custom', ?, ?, ?, 'google', '#F59E0B', ?, ?, 0, '0.0', NULL)
+		`, providerID, providerName, string(newBytes), time.Now().UnixMilli(), maxSort+1, notes, managedMeta, targetCurrent); err != nil {
 			return "", fmt.Errorf("%w: %v", ErrIO, err)
+		}
+		if activate {
+			msg = "已新增并激活 CC Switch 渠道，可直接打开 Claude Code 使用"
+		} else {
+			msg = "已新增 CC Switch 待机渠道（官方订阅保持激活）"
+		}
+	}
+	if shouldMirrorLiveClaude {
+		if claudeSettingsPath == "" {
+			claudeSettingsPath = DefaultClaudeSettingsPath()
+			if dir, ok := device.root["claudeConfigDir"].(string); ok && dir != "" {
+				if strings.HasPrefix(dir, "~/") {
+					dir = filepath.Join(userHome(), dir[2:])
+				}
+				if !filepath.IsAbs(dir) {
+					return "", ErrUnsafeFilePath
+				}
+				claudeSettingsPath = filepath.Join(dir, "settings.json")
+			}
+		}
+		live, err := readClientSettings(claudeSettingsPath)
+		if err != nil {
+			return "", err
+		}
+		env, ok := live.root["env"].(map[string]any)
+		if !ok && live.root["env"] != nil {
+			return "", ErrMalformedConfig
+		}
+		currentURL, _ := env["ANTHROPIC_BASE_URL"].(string)
+		proxied := env["ANTHROPIC_AUTH_TOKEN"] == "PROXY_MANAGED" || env["ANTHROPIC_API_KEY"] == "PROXY_MANAGED"
+		if proxied && activate {
+			return "", ErrCCSwitchProxy
+		}
+		// Never take over a live file that has independently switched to another channel.
+		if activate || (!proxied && previousURL != "" && currentURL == previousURL) {
+			env = ensureMap(live.root, "env")
+			applyClaudeEnv(env, managedEnv)
+			live.root["env"] = env
+			if err := live.save("claude-settings", backupDir); err != nil {
+				return "", err
+			}
+			defer func() {
+				if !committed {
+					live.restore()
+				}
+			}()
+			if activate && selected != providerID {
+				device.root["currentProviderClaude"] = providerID
+				if err := device.save("cc-switch-settings", backupDir); err != nil {
+					return "", err
+				}
+				defer func() {
+					if !committed {
+						device.restore()
+					}
+				}()
+			}
+		} else {
+			msg = "已同步到 CC Switch，保留当前连接"
 		}
 	}
 	if _, err := db.Exec("COMMIT"); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrIO, err)
 	}
 	committed = true
+
 	return msg, nil
+}
+
+func applyClaudeEnv(env map[string]any, managed map[string]string) {
+	for _, key := range []string{"ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"} {
+		delete(env, key)
+	}
+	for k, v := range managed {
+		env[k] = v
+	}
+}
+
+type clientSettings struct {
+	resolvedTarget
+	raw  []byte
+	root map[string]any
+}
+
+func readClientSettings(path string) (*clientSettings, error) {
+	target, err := resolveSafeWritableTarget(path)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &clientSettings{resolvedTarget: target, root: map[string]any{}}
+	if target.Exists {
+		cfg.raw, err = os.ReadFile(target.ResolvedPath)
+		if err != nil {
+			return nil, err
+		}
+		if json.Unmarshal(cfg.raw, &cfg.root) != nil || cfg.root == nil {
+			return nil, ErrMalformedConfig
+		}
+	}
+	return cfg, nil
+}
+
+func (c *clientSettings) save(prefix, backupDir string) error {
+	if c.Exists {
+		if err := createPrivateBackup(c.raw, prefix, "json", backupDir); err != nil {
+			return err
+		}
+	} else if err := os.MkdirAll(filepath.Dir(c.ResolvedPath), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(c.root, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomicallyPreservingMode(append(data, '\n'), c.ResolvedPath, 0o600)
+}
+
+func (c *clientSettings) restore() {
+	if c.Exists {
+		_ = writeAtomicallyPreservingMode(c.raw, c.ResolvedPath, c.FileMode)
+	} else {
+		_ = os.Remove(c.ResolvedPath)
+	}
 }
 
 func openCCSwitchDB(path string) (*sql.DB, error) {

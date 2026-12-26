@@ -41,6 +41,10 @@ func init() {
   <path d="M7.05 6.45A7.5 7.5 0 1 0 16.95 6.45"/>
 </svg>`))
 	cardIcons = map[string]*ui.SVG{
+		"warning": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <circle cx="12" cy="12" r="9.5"/>
+  <path d="M12 7.5v5.5M12 16.5v.1"/>
+</svg>`)),
 		"power": ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
   <path d="M13 2.5L4.8 13.4H12L11 21.5L19.2 10.6H12L13 2.5Z"/>
 </svg>`)),
@@ -345,7 +349,15 @@ func WorkloadColor(pal Palette, w core.WorkloadKind) ui.Color {
 
 // AccountDisplayStatus returns the shared human-readable status label and semantic color
 // for an account across MainUI and PopoverUI.
+func needsStatusCheck(rt core.AccountRuntimeState) bool {
+	return rt.PendingProvisionCheck || rt.LastErrorAction == "reconcile" || rt.LastErrorAction == "open_colab_web" || rt.LastErrorAction == "refresh" || rt.LastErrorAction == "reauth" ||
+		(!rt.Phase.IsRunning() && rt.LastUnexpectedStopMsg != "")
+}
+
 func AccountDisplayStatus(acc core.AccountProfile, rt core.AccountRuntimeState, pal Palette) (string, ui.Color) {
+	if needsStatusCheck(rt) && !rt.Phase.IsQueuing() {
+		return "状态待确认", pal.Amber
+	}
 	if rt.Phase.IsRunning() {
 		if rt.DeployRunning {
 			return "部署中", pal.Amber
@@ -354,6 +366,9 @@ func AccountDisplayStatus(acc core.AccountProfile, rt core.AccountRuntimeState, 
 			return "部署中断", pal.Coral
 		}
 		sessRecipe, _, _, sessLLM := rt.EffectiveSessionState(acc)
+		if sessLLM && (!rt.ServerHealthy || rt.PublicURL == "") {
+			return "模型未就绪", pal.Amber
+		}
 		if !sessLLM && sessRecipe.IsVideoComfy() && !rt.ServerHealthy {
 			return "未部署", pal.Amber
 		}

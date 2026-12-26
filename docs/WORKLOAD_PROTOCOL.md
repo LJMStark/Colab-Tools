@@ -65,3 +65,13 @@ echo "WORKLOAD_NAME=Custom Workload"
 echo "PUBLIC_URL=https://..."   # optional for authenticated LLM proxy
 echo "WORKLOAD_READY=1"
 ```
+
+## H3 workflow shortcuts and output records
+
+The H3 deployment installs a ComfyUI extension. A live queue plus a validated `H3_WORKFLOW` response lets Home offer a saved workflow or a starter template that matches the deployed model. When deployment finishes with no queued jobs or new clips, the app tries to open this target. Ordinary canvas access and reconnection do not select a workflow. A local URL fragment carries a file identifier. The extension checks it again before opening a separate tab. It leaves the active canvas untouched if the file has changed, there are unsaved edits, or automatic queueing is on. Opening a workflow does not submit a job. Save edits in ComfyUI to include them in the next backup.
+
+Input backup is off by default. With Drive connected and `BACKUP_WORKFLOW_INPUTS=1` at deployment, the workflow synchronizer can also copy PNG, JPEG and WebP images referenced by active top-level `LoadImage` nodes to `ColabTools/inputs`. An input conflict must leave the existing image intact. The app can still save the workflow JSON. The H3 extension sends `inputWarning` when a referenced image cannot be verified so the user can select it again before running.
+
+Session history keeps observed file names, locations, completed downloads, and the outcome of the stop check. A Drive observation means the mounted output directory contained a nonempty file at the time of the probe. A single sample lists at most 50 files. The app marks partial lists and counts downloads separately from generated clips. Idle shutdown protects the temporary download from file discovery through publication to local storage.
+
+The app records a verified stop only after a fresh session listing excludes both the original endpoint and session name. For the system default account with a known email, the app also checks the active identity. If the account changed, Home directs the user to check the original account in Colab.

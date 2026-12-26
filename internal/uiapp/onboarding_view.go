@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/LJMStark/Colab-Tools/internal/app"
 	"github.com/LJMStark/Colab-Tools/internal/core"
 	"github.com/LJMStark/Colab-Tools/internal/doctor"
 	"github.com/egoist/mygo/ui"
@@ -12,279 +13,180 @@ import (
 
 func (m *MainUI) renderOnboarding(c *ui.Context, pal Palette) {
 	vs := m.Svc.ViewState()
-	topPad := float32(28)
-	if !m.PreviewMode && runtime.GOOS == "darwin" {
-		topPad = 36
+	accounts := m.Svc.AccountsSnapshot()
+	method := vs.EnvReport.RecommendedMethod
+	ready := vs.CLIInstalled && !vs.IsCheckingEnv && !vs.IsInstallingCLI
+	manual := method.ManualOnly() || method == doctor.MethodWSLRetry
+	width, top := float32(520), float32(144)
+	if ready || manual || m.ShowInstallDetails {
+		width, top = 760, 48
 	}
-	step := vs.OnboardingStep
-	if step != 2 {
-		step = 1
-	}
-
-	content := func() {
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(topPad, 28, 32, 28).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(840).Gap(18).Children(func() {
-				// Top header
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
-					if appIconBitmap != nil {
-						ui.Image(c, appIconBitmap).Width(48).Height(48).Radius(12).Clip().Border(1, pal.SubtleBorder)
-					}
-					ui.Column(c).Grow(1).Gap(3).Children(func() {
-						ui.Text(c, "欢迎使用 Colab Tools").FontSize(22).Bold().TextColor(pal.TextPrimary)
-						ui.Text(c, "2 步完成环境体检与 Google 账号绑定，即可管理云端 GPU 与 ComfyUI").FontSize(13).TextColor(pal.TextMuted)
-					})
-					SmallActionButton(c, pal, "先跳过，直接看界面", nil, false, func() {
-						m.Svc.CompleteOnboarding()
-					})
-				})
-
-				// 2-step indicator pills
-				steps := []string{"1. 环境体检与安装", "2. 绑定 Google 账号"}
-				ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1)).Gap(10).Children(func() {
-					for i, title := range steps {
-						stepNum := i + 1
-						active := step == stepNum
-						bg, border, fg, ledCol, ledSz := pal.RecessedBg, pal.RecessedBorder, pal.TextMuted, pal.TextFaint, float32(10)
-						if active {
-							bg, border, fg, ledCol, ledSz = WithAlpha(pal.Amber, 0.11), WithAlpha(pal.Amber, 0.58), pal.TextPrimary, pal.Amber, 12
-						}
-						el := ui.Row(c).FillWidth().Padding(10, 14).Radius(11).Background(bg).Border(1, border).Justify(ui.Center).AlignItems(ui.Center).Gap(8).Cursor(ui.CursorPointer).OnClick(func() {
-							m.Svc.SetOnboardingStep(stepNum)
-						})
-						if active {
-							el.InsetShadow(0, 1, 0, 0, pal.CardInnerTopLight)
-						} else {
-							el.InsetShadow(0, 1, 1, 0, pal.RecessedInnerShadow)
-						}
-						el.Children(func() {
-							DrawPrecisionLED(c, ledCol, ledSz)
-							ui.Text(c, title).FontSize(13).FontWeight(600).TextColor(fg)
-						})
-					}
-				})
-
-				if step == 1 {
-					m.onboardingStep1Doctor(c, pal)
+	scrollUnlessPreview(c, m.PreviewMode, func() {
+		ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(top, 28, 32, 28).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(width).Gap(18).AlignItems(ui.Center).Children(func() {
+				if appIconBitmap != nil {
+					ui.Image(c, appIconBitmap).Width(64).Height(64).Radius(15).Clip()
+				}
+				ui.Text(c, "欢迎使用 Colab Tools").FontSize(24).Bold().TextColor(pal.TextPrimary)
+				if ready {
+					m.onboardingAccounts(c, pal, accounts, vs.IsImportingDefault)
 				} else {
-					m.onboardingStep2Accounts(c, pal)
+					m.onboardingInstall(c, pal, vs, len(accounts) > 0)
+				}
+				if !vs.IsInstallingCLI && (!ready || len(accounts) == 0) {
+					SilentLinkBtn(c, pal, "稍后设置，先看主页", nil, false, m.Svc.CompleteOnboarding)
 				}
 			})
 		})
-	}
-
-	scrollUnlessPreview(c, m.PreviewMode, content)
-}
-
-func onboardingCardHeader(c *ui.Context, pal Palette, title, subtitle string, rightFn func()) {
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Grow(1).Gap(3).Children(func() {
-			ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, subtitle).FontSize(12.5).TextColor(pal.TextMuted)
-		})
-		if rightFn != nil {
-			rightFn()
-		}
 	})
-	ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 }
 
-func recessedRow(c *ui.Context, pal Palette, padV, padH, gap float32, fn func()) {
-	ui.Row(c).FillWidth().Padding(padV, padH).Radius(12).
-		Background(pal.RecessedBg).
-		Border(1, pal.RecessedBorder).
-		InsetShadow(0, 1, 2, 0, pal.RecessedInnerShadow).
-		AlignItems(ui.Center).Gap(gap).Children(fn)
-}
-
-func (m *MainUI) onboardingStep1Doctor(c *ui.Context, pal Palette) {
-	vs := m.Svc.ViewState()
+func (m *MainUI) onboardingInstall(c *ui.Context, pal Palette, vs app.ViewStateSnapshot, hasAccount bool) {
 	env := vs.EnvReport
-	accounts := m.Svc.AccountsSnapshot()
-
-	SectionCard(c, pal, "", "", func() {
-		onboardingCardHeader(c, pal, "本机运行环境体检", "Colab Tools 完全基于 Google 官方 google-colab-cli 驱动，不私自绕过任何官方接口。", func() {
-			lbl := "重新体检"
-			if vs.IsCheckingEnv {
-				lbl = "检测中…"
+	method := env.RecommendedMethod
+	recheck := func() { go m.Svc.RefreshEnvironmentCheck() }
+	PrecisionCard(c, pal, 18, 24, func() {
+		switch {
+		case vs.IsInstallingCLI:
+			if vs.IsCancellingCLIInstall {
+				ui.Text(c, "正在取消安装…").FontSize(14).TextColor(pal.TextPrimary)
+			} else {
+				ui.Text(c, "正在安装 Google Colab 工具…").FontSize(14).TextColor(pal.TextPrimary)
+				SmallActionButton(c, pal, "取消安装", &pal.Coral, false, m.Svc.CancelCLIInstall)
 			}
-			ActionBtn(c, pal, lbl, nil, "refresh", false, vs.IsCheckingEnv || vs.IsInstallingCLI, func() {
-				go m.Svc.RefreshEnvironmentCheck()
-			})
-		})
-
-		cliDetail := ""
-		if env.RecommendedMethod == doctor.MethodWSLRetry {
-			cliDetail = "Ubuntu 恢复正常后，重新体检即可继续检查 Google Colab 工具"
-		} else if env.RecommendedMethod.ManualOnly() {
-			cliDetail = "完成下方 Ubuntu 设置后即可安装 Google Colab 工具"
-		} else {
-			cliDetail = formatCLIStatusDetail(vs.CLIInstalled, env, "已安装", "未检测到 colab 命令，可点击下方按钮自动为你安装")
-		}
-		m.doctorRow(c, pal, "官方 google-colab-cli", vs.CLIInstalled, cliDetail)
-
-		if env.RecommendedMethod != doctor.MethodIntelMac {
-			pkgOK := env.UVPath != "" || env.PipxPath != "" || env.BrewPath != ""
-			title := "包管理环境（uv / pipx / Homebrew）"
-			if runtime.GOOS == "windows" {
-				title = "WSL 2 · Ubuntu 24.04"
-				pkgOK = !env.RecommendedMethod.ManualOnly() && env.RecommendedMethod != doctor.MethodWSLRetry && !env.CheckedAt.IsZero()
+		case vs.IsCheckingEnv:
+			ui.Text(c, "正在检查这台电脑上的 Google Colab 工具…").FontSize(14).TextColor(pal.TextPrimary)
+			return
+		case method.ManualOnly() || method == doctor.MethodWSLRetry:
+			if env.WSLFailureReason != "" {
+				ui.Text(c, env.WSLFailureReason).FontSize(15).FontWeight(600).TextColor(pal.TextPrimary)
 			}
-			m.doctorRow(c, pal, title, pkgOK, env.PackageManagerSummary())
-		}
-
-		accDetail := "尚未绑定账号（下一步可一键通过 Google 官方授权登录）"
-		if len(accounts) > 0 {
-			accDetail = fmt.Sprintf("已绑定 %d 个账号", len(accounts))
-		}
-		m.doctorRow(c, pal, "Google Colab 账号授权", len(accounts) > 0, accDetail)
-
-		if !vs.CLIInstalled {
-			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
-			ui.Column(c).FillWidth().Gap(12).Children(func() {
-				ui.Text(c, env.RecommendedMethod.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-
-				if env.RecommendedMethod != doctor.MethodWSLRetry {
-					subtlePanel(c, pal, 12, 12, 9, func() {
-						ui.Text(c, env.RecommendedMethod.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
+			if method.ManualOnly() {
+				ui.Text(c, method.DisplayTitle()).FontSize(13).TextColor(pal.TextPrimary)
+				ui.Text(c, method.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextMuted)
+				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+					PillButton(c, pal, method.ShortButtonTitle(), true, false, func() {
+						m.Svc.CopyToClipboard(method.ManualShellCommand(), "WSL 安装命令")
 					})
-					if runtime.GOOS == "windows" && !env.RecommendedMethod.ManualOnly() {
-						ui.Text(c, "手动安装时，请在 Ubuntu 24.04 终端中执行上面的命令。").FontSize(12).TextColor(pal.TextMuted)
-					}
-				}
-				if env.DiagnosticDetail != "" {
-					subtlePanel(c, pal, 12, 12, 9, func() {
-						ui.Text(c, "诊断详情").FontSize(12.5).FontWeight(600).TextColor(pal.TextMuted)
-						ui.Text(c, env.DiagnosticDetail).FontSize(12).TextColor(pal.TextMuted)
-					}).Gap(4)
-				}
-
-				if env.RecommendedMethod.RequiresRemoteScriptConsent() {
-					ui.Checkbox(c, &m.AgreedRemoteScript, "我知晓并将从 Astral 官方地址（astral.sh/uv/install.sh）安装 uv 及 google-colab-cli")
-				}
-
-				ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-					if vs.IsInstallingCLI {
-						status := "正在安装 google-colab-cli，请稍候…"
-						cancelLabel := "取消安装"
-						if vs.IsCancellingCLIInstall {
-							status = "正在终止安装进程组…"
-							cancelLabel = "正在取消…"
-						}
-						ui.Text(c, status).FontSize(13).FontWeight(500).TextColor(pal.Amber)
-						SmallActionButton(c, pal, cancelLabel, &pal.Coral, vs.IsCancellingCLIInstall, func() {
-							m.Svc.CancelCLIInstall()
-						})
-					} else if env.RecommendedMethod == doctor.MethodWSLRetry {
-						PillButton(c, pal, "重新体检", true, vs.IsCheckingEnv, func() {
-							go m.Svc.RefreshEnvironmentCheck()
-						})
-					} else if env.RecommendedMethod.ManualOnly() {
-						PillButton(c, pal, env.RecommendedMethod.ShortButtonTitle(), true, false, func() { m.Svc.CopyToClipboard(env.RecommendedMethod.ManualShellCommand(), "WSL 安装命令") })
-					} else {
-						installDisabled := env.CheckedAt.IsZero() || vs.IsCheckingEnv || (env.RecommendedMethod.RequiresRemoteScriptConsent() && !m.AgreedRemoteScript)
-						PillButton(c, pal, env.RecommendedMethod.ShortButtonTitle(), true, installDisabled, func() {
-							m.Svc.InstallColabCLIAutomatically()
-						})
-						PillButton(c, pal, "复制命令自己装", false, false, func() {
-							m.Svc.CopyToClipboard(env.RecommendedMethod.ManualShellCommand(), "CLI 安装命令")
-						})
-					}
-					ui.Spacer(c)
+					SmallActionButton(c, pal, "重新体检", nil, false, recheck)
 				})
+			} else {
+				PillButton(c, pal, "重新体检", true, false, recheck)
+			}
+			if env.DiagnosticDetail != "" {
+				ui.Text(c, "诊断详情").FontSize(12.5).FontWeight(600).TextColor(pal.TextMuted)
+				ui.Text(c, env.DiagnosticDetail).FontSize(12).TextColor(pal.TextMuted)
+			}
+			return
+		case env.CheckedAt.IsZero() || method == "":
+			ui.Text(c, "未能确认本机是否已安装 Google Colab 工具。").FontSize(14).TextColor(pal.TextPrimary)
+			PillButton(c, pal, "重新体检", true, false, recheck)
+			if env.DiagnosticDetail == "" && env.ColabBrokenReason == "" && vs.CLIInstallError == "" {
+				return
+			}
+		default:
+			title := "先安装 Google 官方工具，再绑定 Google 账号。"
+			if hasAccount {
+				title = "安装 Google 官方工具后，继续使用已绑定的账号。"
+			}
+			ui.Text(c, title).FontSize(15).FontWeight(600).TextColor(pal.TextPrimary)
+			ui.Text(c, "安装和授权都不会消耗 Colab 点数。").FontSize(13).TextColor(pal.TextMuted)
+			label := "安装 Google Colab 工具"
+			switch {
+			case strings.HasPrefix(vs.CLIInstallError, "已取消"):
+				ui.Text(c, "安装已取消。").FontSize(13).TextColor(pal.TextMuted)
+			case vs.CLIInstallError != "":
+				ui.Text(c, "安装未完成。请重试，或展开安装详情查看原因。").FontSize(13).TextColor(pal.Coral)
+				label = "重新安装"
+			case env.ColabBrokenReason != "":
+				ui.Text(c, "原来的工具无法运行，请重新安装。").FontSize(13).TextColor(pal.Coral)
+				label = "重新安装"
+			}
+			consent := method.RequiresRemoteScriptConsent()
+			if consent {
+				ui.Checkbox(c, &m.AgreedRemoteScript, "我同意运行 Astral 官方脚本（astral.sh/uv/install.sh）安装 uv")
+			}
+			PillButton(c, pal, label, true, consent && !m.AgreedRemoteScript, m.Svc.InstallColabCLIAutomatically)
+		}
 
-				if vs.CLIInstallError != "" {
-					ui.Text(c, "⚠ "+vs.CLIInstallError).FontSize(12.5).TextColor(pal.Coral)
-				}
-
-				if len(vs.CLIInstallLogs) > 0 {
-					ui.Column(c).FillWidth().Padding(10).Radius(8).Background(ui.RGBA(0, 0, 0, 0.25)).Children(func() {
-						tail := vs.CLIInstallLogs
-						if len(tail) > 8 {
-							tail = tail[len(tail)-8:]
+		toggle := "安装详情 ▾"
+		if m.ShowInstallDetails {
+			toggle = "收起详情 ▴"
+		}
+		SilentLinkBtn(c, pal, toggle, nil, false, func() { m.ShowInstallDetails = !m.ShowInstallDetails })
+		if m.ShowInstallDetails {
+			ui.Column(c).FillWidth().Gap(10).Children(func() {
+				ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
+				if method != "" && !env.CheckedAt.IsZero() {
+					ui.Text(c, method.DisplayTitle()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Text(c, env.PackageManagerSummary()).FontSize(12.5).TextColor(pal.TextMuted)
+					subtlePanel(c, pal, 12, 12, 9, func() {
+						ui.Text(c, method.ManualShellCommand()).FontSize(12.5).Font("monospace").TextColor(pal.TextPrimary)
+					})
+					if !vs.IsInstallingCLI {
+						if runtime.GOOS == "windows" {
+							ui.Text(c, "手动安装时，请在 Ubuntu 24.04 终端中执行上面的命令。").FontSize(12).TextColor(pal.TextMuted)
 						}
-						ui.Text(c, strings.Join(tail, "\n")).FontSize(11.5).Font("monospace").TextColor(pal.TextMuted)
-					})
+						ui.Row(c).Gap(10).Children(func() {
+							SmallActionButton(c, pal, "复制命令", nil, false, func() {
+								m.Svc.CopyToClipboard(method.ManualShellCommand(), "安装命令")
+							})
+							ActionBtn(c, pal, "重新体检", nil, "refresh", false, false, recheck)
+						})
+					}
 				}
-			})
-		} else {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Padding(6, 0, 0, 0).Children(func() {
-				ui.Text(c, "✓ 环境已就绪，google-colab-cli 可正常工作").FontSize(13.5).FontWeight(600).TextColor(pal.Emerald)
-				ui.Spacer(c)
-				if len(accounts) > 0 {
-					PillButton(c, pal, "进入 Colab Tools 主控制台 →", true, false, func() {
-						m.Svc.CompleteOnboarding()
-					})
-				} else {
-					m.importDefaultAccountButton(c, pal, "导入终端已登账号并进入", vs.IsImportingDefault,
-						"未检测到终端默认 colab 登录，请点击下一步完成 Google 授权",
-						func() { m.Svc.CompleteOnboarding() },
-						func() { m.Svc.SetOnboardingStep(2) },
-					)
-					PillButton(c, pal, "下一步：绑定 Google 账号 →", true, false, func() {
-						m.Svc.SetOnboardingStep(2)
-					})
+				for _, detail := range []string{env.ColabBrokenReason, env.DiagnosticDetail, vs.CLIInstallError} {
+					if detail != "" {
+						ui.Text(c, detail).FontSize(12).TextColor(pal.TextMuted)
+					}
+				}
+				if tail := vs.CLIInstallLogs; len(tail) > 0 {
+					tail = tail[max(0, len(tail)-8):]
+					ui.Text(c, strings.Join(tail, "\n")).FontSize(11.5).Font("monospace").TextColor(pal.TextMuted)
 				}
 			})
 		}
-	})
+	}).AlignItems(ui.Center).Gap(16)
 }
 
-func (m *MainUI) doctorRow(c *ui.Context, pal Palette, title string, ok bool, detail string) {
-	recessedRow(c, pal, 12, 14, 12, func() {
-		dotCol := pal.Amber
-		badgeText := "待完成"
-		if ok {
-			dotCol = pal.Emerald
-			badgeText = "已就绪"
-		}
-		DrawPrecisionLED(c, dotCol, 14)
-		ui.Column(c).Grow(1).Gap(2).Children(func() {
-			ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, detail).FontSize(12).TextColor(pal.TextMuted)
-		})
-		StatusPill(c, pal, &dotCol, badgeText)
-	})
-}
-
-func (m *MainUI) onboardingStep2Accounts(c *ui.Context, pal Palette) {
-	vs := m.Svc.ViewState()
-	accounts := m.Svc.AccountsSnapshot()
+func (m *MainUI) onboardingAccounts(c *ui.Context, pal Palette, accounts []core.AccountProfile, importing bool) {
 	SectionCard(c, pal, "", "", func() {
-		onboardingCardHeader(c, pal, "绑定你的第一个 Google Colab 账号", "凭证保存在本机系统凭据库。绑定后即可查看邮箱、余额与可用显卡。", func() {
-			m.importDefaultAccountButton(c, pal, "自动导入终端已登账号", !vs.CLIInstalled || vs.IsImportingDefault,
-				"未检测到终端默认 colab 登录，请用下方按钮走官方授权", nil, nil)
-		})
-
-		if len(accounts) > 0 {
-			for _, acc := range accounts {
-				rt := m.Svc.StateFor(acc.ID)
-				recessedRow(c, pal, 12, 12, 10, func() {
-					DrawPrecisionLED(c, AccountTagColor(pal, acc.ColorTag), 13)
-					ui.Column(c).Grow(1).Gap(2).Children(func() {
-						ui.Textf(c, "%s · %s", acc.DisplayName, acc.DisplayTierBadge()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-						ui.Textf(c, "%s · 可用显卡：%s", accountEmailOrFallback(acc), acc.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
-					})
-					balTxt := "读取中…"
-					if rt.LastUsageFetchAt != nil {
-						balTxt = fmt.Sprintf("%s CU", core.FormatCU(rt.CUBalance))
-					}
-					ui.Text(c, balTxt).FontSize(14).FontWeight(600).FontFeatures("tnum").TextColor(pal.TextPrimary)
-					StatusPill(c, pal, &pal.Emerald, "已绑定")
-				})
+		if len(accounts) == 0 && importing {
+			ui.Text(c, "正在检查本机已登录的 Google 账号…").FontSize(14).TextColor(pal.TextPrimary)
+			return
+		}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			title := "绑定 Google 账号"
+			if len(accounts) > 0 {
+				title = "已绑定的 Google 账号"
 			}
-			ui.Row(c).FillWidth().Padding(6, 0, 0, 0).Children(func() {
-				PillButton(c, pal, "← 返回体检", false, false, func() {
-					m.Svc.SetOnboardingStep(1)
+			ui.Text(c, title).FontSize(16).FontWeight(600).TextColor(pal.TextPrimary)
+			ui.Spacer(c)
+			m.importDefaultAccountButton(c, pal, "导入本机账号", importing,
+				"没有找到已登录的 Colab 账号，请在浏览器中授权。", nil, nil)
+		})
+		if len(accounts) == 0 {
+			m.renderEmbeddedOAuthBinder(c, pal, m.Svc.CompleteOnboarding)
+			return
+		}
+		for _, acc := range accounts {
+			rt := m.Svc.StateFor(acc.ID)
+			ui.Row(c).FillWidth().Padding(12).Radius(12).Background(pal.RecessedBg).Border(1, pal.RecessedBorder).
+				AlignItems(ui.Center).Gap(10).Children(func() {
+				DrawPrecisionLED(c, AccountTagColor(pal, acc.ColorTag), 13)
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Textf(c, "%s · %s", acc.DisplayName, acc.DisplayTierBadge()).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
+					ui.Textf(c, "%s · 可用显卡：%s", accountEmailOrFallback(acc), acc.EligibleCardsSummary()).FontSize(12).TextColor(pal.TextMuted)
 				})
-				ui.Spacer(c)
-				PillButton(c, pal, "进入 Colab Tools 主控制台 →", true, false, func() {
-					m.Svc.CompleteOnboarding()
-				})
-			})
-		} else {
-			m.renderEmbeddedOAuthBinder(c, pal, func() {
-				m.Svc.CompleteOnboarding()
+				balTxt := "读取中…"
+				if rt.LastUsageFetchAt != nil {
+					balTxt = fmt.Sprintf("%s CU", core.FormatCU(rt.CUBalance))
+				}
+				ui.Text(c, balTxt).FontSize(14).FontWeight(600).FontFeatures("tnum").TextColor(pal.TextPrimary)
 			})
 		}
+		ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+			PillButton(c, pal, "进入主页", true, false, m.Svc.CompleteOnboarding)
+		})
 	})
 }

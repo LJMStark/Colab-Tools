@@ -81,6 +81,14 @@ func TestOpenCodeCodexPerAccountIsolationAndBackups(t *testing.T) {
 
 func TestCCSwitchZeroCGOWALBackupAndActiveProtection(t *testing.T) {
 	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+	t.Setenv("USERPROFILE", tmp)
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", tmp)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(tmp, ".claude"))
+	device := filepath.Join(tmp, "settings.json")
+	if err := os.WriteFile(device, []byte(`{"currentProviderClaude":"official-claude","keep":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	dbPath := filepath.Join(tmp, "cc-switch.db")
 	bakDir := filepath.Join(tmp, "backups")
 
@@ -122,7 +130,7 @@ func TestCCSwitchZeroCGOWALBackupAndActiveProtection(t *testing.T) {
 	}
 
 	// Inserts new standby provider cleanly and writes WAL-safe backup
-	if _, err := integrations.SyncCCSwitch("colab-standby", "Colab Qwen", "https://demo.trycloudflare.com", "sk-test", "qwen", 262144, "L4", "Acc", dbPath, bakDir); err != nil {
+	if _, err := integrations.SyncCCSwitch("colab-standby", "Colab Qwen", "https://demo.trycloudflare.com", "sk-test", "qwen4-35b-uncensored", 131072, "A100", "Acc", dbPath, bakDir); err != nil {
 		t.Fatalf("standby insert failed: %v", err)
 	}
 	entries, _ := os.ReadDir(bakDir)
@@ -130,6 +138,103 @@ func TestCCSwitchZeroCGOWALBackupAndActiveProtection(t *testing.T) {
 		t.Fatal("expected VACUUM INTO WAL-safe backup file")
 	}
 
+	// Activating our managed CC Switch provider sets is_current=1, demotes previous current provider,
+	// writes full Claude Code env (including API_TIMEOUT_MS), and mirrors ~/.claude/settings.json.
+	claudeSettings := filepath.Join(tmp, ".claude", "settings.json")
+	if _, err := os.Stat(claudeSettings); !os.IsNotExist(err) {
+		t.Fatal("standby sync touched Claude settings")
+	}
+	if err := os.MkdirAll(filepath.Dir(claudeSettings), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(claudeSettings, []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	activate := func() error {
+		_, err := integrations.ActivateCCSwitch("colab-standby", "Qwen4", "https://live1.trycloudflare.com", "sk-live-1", "qwen4-35b-uncensored", 131072, "A100", "Acc", dbPath, bakDir, claudeSettings)
+		return err
+	}
+	if activate() == nil {
+		t.Fatal("must not report success with malformed Claude settings")
+	}
+	if err := os.WriteFile(claudeSettings, []byte(`{"env":{"ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if activate() != integrations.ErrCCSwitchProxy {
+		t.Fatal("must not hijack CC Switch proxy mode")
+	}
+	db, err = sql.Open("sqlite", "file:"+filepath.ToSlash(dbPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	assertCurrent := func(id string) {
+		t.Helper()
+		var got string
+		if err := db.QueryRow("SELECT GROUP_CONCAT(id) FROM providers WHERE app_type='claude' AND is_current=1").Scan(&got); err != nil || got != id {
+			t.Fatalf("current provider %q, expected %q, err=%v", got, id, err)
+		}
+		raw, err := os.ReadFile(device)
+		var prefs map[string]any
+		if err != nil || json.Unmarshal(raw, &prefs) != nil || prefs["currentProviderClaude"] != id || prefs["keep"] != true {
+			t.Fatalf("device pointer or unrelated values lost: %v", err)
+		}
+	}
+	assertCurrent("official-claude")
+	if err := os.WriteFile(claudeSettings, []byte(`{"env":{"ANTHROPIC_API_KEY":"old","keep":"yes"},"permissions":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := integrations.ActivateCCSwitch("colab-standby", "Qwen4 无审查", "https://live1.trycloudflare.com/", "sk-live-1", "qwen4-35b-uncensored", 131072, "A100", "Acc", dbPath, bakDir, claudeSettings); err != nil {
+		t.Fatalf("ActivateCCSwitch failed: %v", err)
+	}
+	rawClaude1, err := os.ReadFile(claudeSettings)
+	assertCurrent("colab-standby")
+	if strings.Contains(string(rawClaude1), "ANTHROPIC_API_KEY") || !strings.Contains(string(rawClaude1), `"keep": "yes"`) {
+		t.Fatal("conflicting auth or unrelated setting lost")
+	}
+	if err != nil {
+		t.Fatalf("expected ~/.claude/settings.json created: %v", err)
+	}
+	if !strings.Contains(string(rawClaude1), `"ANTHROPIC_BASE_URL": "https://live1.trycloudflare.com"`) ||
+		!strings.Contains(string(rawClaude1), `"ANTHROPIC_MODEL": "qwen4-35b-uncensored"`) ||
+		!strings.Contains(string(rawClaude1), `"API_TIMEOUT_MS": "600000"`) {
+		t.Fatalf("unexpected mirrored claude settings: %s", string(rawClaude1))
+	}
+
+	// Subsequent SyncCCSwitch on an ALREADY-ACTIVE managed provider must hot-update the new Cloudflare URL
+	// instead of failing with ErrActiveProviderLock, while also refreshing ~/.claude/settings.json!
+	if _, err := integrations.SyncCCSwitch("colab-standby", "Qwen4 无审查", "https://live2.trycloudflare.com", "sk-live-2", "qwen4-35b-uncensored", 131072, "H100", "Acc", dbPath, bakDir); err != nil {
+		t.Fatalf("hot-updating active managed CC Switch provider must succeed, got: %v", err)
+	}
+	rawClaude2, _ := os.ReadFile(claudeSettings)
+	if !strings.Contains(string(rawClaude2), `"ANTHROPIC_BASE_URL": "https://live2.trycloudflare.com"`) ||
+		!strings.Contains(string(rawClaude2), `"ANTHROPIC_AUTH_TOKEN": "sk-live-2"`) {
+		t.Fatalf("expected active claude settings hot-updated to live2 URL/key, got:\n%s", string(rawClaude2))
+	}
+
+	// Local settings take priority over a stale database pointer.
+	if err := os.WriteFile(device, []byte(`{"currentProviderClaude":"official-claude"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := integrations.SyncCCSwitch("colab-standby", "Qwen4", "https://live3.trycloudflare.com", "sk-live-3", "qwen4-35b-uncensored", 8192, "T4", "Acc", dbPath, bakDir); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(claudeSettings); err != nil || string(after) != string(rawClaude2) {
+		t.Fatal("standby update changed another provider's settings")
+	}
+	var cfg string
+	if err := db.QueryRow("SELECT settings_config FROM providers WHERE id='colab-standby'").Scan(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	var provider struct {
+		Env map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal([]byte(cfg), &provider); err != nil {
+		t.Fatal(err)
+	}
+	if provider.Env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] != "8192" || provider.Env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] != "6144" || provider.Env["ANTHROPIC_AUTH_TOKEN"] != "sk-live-3" {
+		t.Fatal("provider did not receive actual serving limits or rotated credentials")
+	}
 	// Refuses writing when CC Switch schema changed (missing expected columns)
 	badDBPath := filepath.Join(tmp, "cc-switch-changed.db")
 	badDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(badDBPath))

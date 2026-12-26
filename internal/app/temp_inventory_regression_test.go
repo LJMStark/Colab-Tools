@@ -36,9 +36,10 @@ func TestDownloadAllTempVideosInventory(t *testing.T) {
 		saved   string // comma-separated local filenames in directory order
 		message string
 	}{
-		{"unavailable", runner.Result{ExitCode: 1}, []string{"a.mp4", "b.mp4"}, "a.mp4,b.mp4", "已保存 2 条；" + unknown},
-		{"missing reply", runner.Result{}, []string{"a.mp4"}, "a.mp4", "已保存 1 条；" + unknown},
-		{"some downloads failed", runner.Result{ExitCode: 1}, []string{"a.mp4", "missing.mp4"}, "a.mp4", "1/2 条，以下未保存：missing.mp4（暂勿关机）；" + unknown},
+		{"unavailable", runner.Result{ExitCode: 1}, []string{"a.mp4", "b.mp4"}, "a.mp4,b.mp4", "已保存 2 条。\n" + unknown},
+		{"missing reply", runner.Result{}, []string{"a.mp4"}, "a.mp4", "已保存 1 条。\n" + unknown},
+		{"some downloads failed", runner.Result{ExitCode: 1}, []string{"a.mp4", "missing.mp4"}, "a.mp4", "已保存 1/2 条，暂勿关机。\n" + unknown + "，请重试下载。\n未保存的文件\nmissing.mp4"},
+		{"some failed with full list", runner.Result{Stdout: `TEMP_LIST_JSON={"files":[{"filename":"a.mp4"},{"filename":"missing.mp4"}],"complete":true}`}, nil, "a.mp4", "已保存 1/2 条，暂勿关机。\n请重试下载。\n未保存的文件\nmissing.mp4"},
 		{"verified empty", runner.Result{Stdout: `TEMP_LIST_JSON={"files":[],"complete":true}`}, []string{"a.mp4", "b.mp4"}, "", "临时盘未发现成片"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -72,8 +73,16 @@ func TestDownloadAllTempVideosInventory(t *testing.T) {
 			for _, file := range files {
 				names = append(names, file.Name())
 			}
-			if strings.Join(names, ",") != tc.saved || !strings.Contains(svc.ToastMessage, tc.message) || strings.Contains(svc.ToastMessage, "已全部") {
-				t.Fatalf("files %v, toast %q", names, svc.ToastMessage)
+			state := svc.ViewState()
+			message := state.ToastMessage
+			if tc.saved != "" {
+				if state.ProblemCount != 1 || message != "" {
+					t.Fatalf("partial downloads need a persistent explanation: %+v", state.Problem)
+				}
+				message = state.Problem.Message
+			}
+			if strings.Join(names, ",") != tc.saved || !strings.Contains(message, tc.message) || strings.Contains(message, "已全部") {
+				t.Fatalf("files %v, message %q", names, message)
 			}
 		})
 	}

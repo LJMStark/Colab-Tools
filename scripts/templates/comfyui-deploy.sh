@@ -558,10 +558,21 @@ fi
 
 # 4. Install lightweight one-way workflow backup (Drive -> NVMe on boot, flock-guarded Local -> Drive incremental backup)
 #    plus optional custom_nodes snapshot & cloud-side idle unload guard.
+stop_pidfile_matching /tmp/colab-tools-wf-sync.pid "colab-tools-wf-sync.py" "" never
 LOCAL_WF_DIR="$COMFY_DIR/user/default/workflows"
 mkdir -p "$LOCAL_WF_DIR" "$LOCAL_WF_DIR/examples"
 
 printf '%s\n' "$H3_VARIANT" > /tmp/colab-tools-h3-variant.txt 2>/dev/null || true
+input_backup=0
+if [ "${BACKUP_WORKFLOW_INPUTS:-0}" = "1" ] && [ "$USE_GOOGLE_DRIVE" = "1" ]; then
+  input_backup=1
+fi
+if [ ! -e "$COMFY_DIR/.colab-tools-inputs" ] && [ -e "$COMFY_DIR/input/first_frame.png" ] && [ ! -L "$COMFY_DIR/.colab-tools-legacy-frame" ]; then
+  touch "$COMFY_DIR/.colab-tools-legacy-frame"
+fi
+if [ ! -L "$COMFY_DIR/.colab-tools-inputs" ]; then
+  printf '%s\n' "$input_backup" > "$COMFY_DIR/.colab-tools-inputs"
+fi
 
 cat > /tmp/colab-tools-flush.py <<'PY'
 import configparser
@@ -595,11 +606,13 @@ if not H3_VARIANT:
 LOCAL_WF_DIR = COMFY_DIR / "user" / "default" / "workflows"
 DRIVE_ROOT = pathlib.Path(os.environ.get("DRIVE_WORKSPACE_ROOT", "/content/drive/MyDrive/ColabTools"))
 DRIVE_WF_DIR = DRIVE_ROOT / "workflows"
+INPUT_FLAG = COMFY_DIR / ".colab-tools-inputs"
+BACKUP_INPUTS = not INPUT_FLAG.is_symlink() and INPUT_FLAG.is_file() and INPUT_FLAG.read_text().strip() == "1"
 DRIVE_SNAP_FILE = DRIVE_ROOT / "snapshots" / "custom_nodes.json"
 LOCK_FILE = pathlib.Path(os.environ.get("WF_SYNC_LOCK_FILE", "/tmp/colab-tools-wf-sync.lock"))
 DRIVE_MOUNT_CHECK = pathlib.Path(os.environ.get("DRIVE_MOUNT_CHECK", "/content/drive/MyDrive"))
 
-BUILTIN_NODES = {"ComfyUI-Workflow-Models-Downloader", "ComfyUI-Manager"}
+BUILTIN_NODES = {"ComfyUI-Workflow-Models-Downloader", "ComfyUI-Manager", "ColabToolsH3"}
 if COMFY_RECIPE == "h3":
     if H3_VARIANT == "flash":
         BUILTIN_NODES |= {"ComfyUI-HyperFlow-Flash", "comfyui_hyperflow_int8_nodes"}
@@ -642,7 +655,7 @@ def sha256_file(p: pathlib.Path) -> str:
 
 
 def iter_workflows(root: pathlib.Path):
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != "examples" and not d.startswith(".")]
@@ -651,8 +664,141 @@ def iter_workflows(root: pathlib.Path):
             if not fname.endswith(".json") or fname.startswith(".") or ".part." in fname:
                 continue
             p = cur / fname
-            if p.is_file():
+            if not p.is_symlink() and p.is_file():
                 yield p, p.relative_to(root).as_posix()
+
+
+def workflow_inputs(raw):
+    try:
+        graph = json.loads(raw)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(graph, dict) or not isinstance(graph.get("nodes"), list):
+        return
+    for node in graph["nodes"]:
+        if not isinstance(node, dict) or node.get("type") != "LoadImage" or node.get("mode") in (2, 4):
+            continue
+        values = node.get("widgets_values", node.get("widgets_values_named"))
+        if isinstance(values, dict):
+            values = [values.get("image")]
+        if not isinstance(values, list) or not values or not isinstance(values[0], str):
+            continue
+        name = values[0].removesuffix(" [input]")
+        if name and name != "ColabTools_sample.png" and not name.endswith((" [output]", " [temp]")):
+            yield name
+
+
+def checked_path(base, rel):
+    path = base / rel
+    if base.is_symlink() or path.is_symlink() or path.resolve() != base.resolve() / rel:
+        raise OSError(f"路径包含链接，已跳过：{rel}")
+    return path
+
+
+def local_input(name):
+    if not name.isprintable() or "\\" in name or ":" in name or any(not p or p.startswith(".") for p in name.split("/")):
+        raise OSError("原图路径无效，请重新上传图片并保存工作流")
+    if name == "first_frame.png" and (COMFY_DIR / ".colab-tools-legacy-frame").exists():
+        raise OSError("无法确认 first_frame.png 是否为旧版示例图，请改名后重新上传并保存工作流")
+    return checked_path(COMFY_DIR, "input/" + name)
+
+
+def sync_input(name, restore, expected):
+    if restore and not expected:
+        return
+    local = local_input(name)
+    remote = checked_path(DRIVE_ROOT, "inputs/" + name)
+    src, dst = (remote, local) if restore else (local, remote)
+    if not src.is_file():
+        if not dst.exists() and not restore:
+            return
+        raise OSError(f"找不到原图，请在画布中重新选图并保存工作流：{name}")
+    with src.open("rb") as fh:
+        header = fh.read(12)
+        suffix = src.suffix.lower()
+        png = suffix == ".png" and header.startswith(b"\x89PNG\r\n\x1a\n")
+        jpeg = suffix in (".jpg", ".jpeg") and header.startswith(b"\xff\xd8\xff")
+        webp = suffix == ".webp" and header[:4] == b"RIFF" and header[8:] == b"WEBP"
+        if not (png or jpeg or webp):
+            raise OSError(f"请上传 PNG、JPEG 或 WebP 格式的原图：{name}")
+        digest = sha256_file(src)
+        if restore and digest != expected:
+            raise OSError(f"Drive 上的原图已改变，未自动恢复。请重新选图并保存工作流：{name}")
+        if dst.exists():
+            if dst.is_file() and digest == sha256_file(dst):
+                return digest
+            raise OSError(f"同名原图内容不同，未覆盖文件。请将新图改名后上传并保存工作流：{name}")
+
+        def stage(part):
+            fh.seek(0)
+            with part.open("xb") as out:
+                shutil.copyfileobj(fh, out)
+            if sha256_file(part) != digest or dst.exists() or dst.is_symlink():
+                raise OSError(f"复制时原图发生变化，未覆盖文件：{name}")
+
+        _atomic_stage(dst, stage)
+        return digest
+
+
+def read_record(path):
+    if not path.is_symlink() and path.is_file():
+        try:
+            record = json.loads(path.read_bytes())
+            if isinstance(record, dict):
+                return record
+        except (ValueError, RecursionError):
+            pass
+    return {}
+
+
+def sync_workflow_inputs(path, restore, imported=False):
+    rel = path.relative_to(LOCAL_WF_DIR).as_posix()
+    local = checked_path(COMFY_DIR, ".colab-tools-input-checks/" + rel)
+    remote = checked_path(DRIVE_WF_DIR, ".colab-tools-inputs/" + rel)
+    if not BACKUP_INPUTS and not restore and not remote.is_file():
+        return
+    saved = path.stat().st_mtime_ns
+    raw = path.read_bytes()
+    identity = hashlib.sha256(rel.encode() + b"\0" + raw).hexdigest()
+    if not BACKUP_INPUTS and not restore:
+        previous = read_record(remote)
+        if previous and (previous.get("id") != identity or previous.get("saved") != saved):
+            atomic_write_text(remote, "{}")
+        return
+    names = set(workflow_inputs(raw))
+    if BACKUP_INPUTS and "first_frame.png" in names and rel.startswith("01_H3_"):
+        meta = read_record(COMFY_DIR / "custom_nodes/ColabToolsH3/deployment.json")
+        if rel == meta.get("starter") and hashlib.sha256(raw).hexdigest() == meta.get("legacy_starter_hash"):
+            frame = checked_path(COMFY_DIR, "input/first_frame.png")
+            sample = checked_path(COMFY_DIR, "input/ColabTools_sample.png")
+            if not frame.exists() or (sample.is_file() and sha256_file(frame) == sha256_file(sample)):
+                names.discard("first_frame.png")
+    if not names and not remote.is_file():
+        return
+    previous = read_record(remote if restore else local) if BACKUP_INPUTS else {}
+    known = (previous.get("id") == identity and isinstance(previous.get("images"), dict)
+             and (restore or previous.get("saved") == saved))
+    verified = {}
+    errors = []
+    for name in names:
+        try:
+            expected = previous["images"].get(name) if known else None
+            if not restore and known and not expected:
+                if local_input(name).exists():
+                    raise OSError(f"无法确认原图，请重新选图并保存工作流：{name}")
+                continue
+            digest = sync_input(name, restore, expected)
+            if digest:
+                verified[name] = digest
+        except (OSError, RuntimeError) as exc:
+            errors.append(str(exc))
+    record = {"id": identity, "saved": saved, "images": verified}
+    if not restore and (verified or remote.is_file()) and read_record(remote) != record:
+        atomic_write_text(remote, json.dumps(record))
+    if (imported or (BACKUP_INPUTS and local.is_file())) and read_record(local) != record:
+        atomic_write_text(local, json.dumps(record))
+    if errors:
+        raise RuntimeError("; ".join(errors[:5]))
 
 
 def bootstrap_workflows_from_drive() -> int:
@@ -664,13 +810,15 @@ def bootstrap_workflows_from_drive() -> int:
     with LOCK_FILE.open("w") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         for src, rel in iter_workflows(DRIVE_WF_DIR):
-            dst = LOCAL_WF_DIR / rel
-            if not dst.exists():
-                try:
+            try:
+                dst = checked_path(LOCAL_WF_DIR, rel)
+                imported = not dst.exists()
+                if imported:
                     atomic_copy(src, dst)
                     copied += 1
-                except OSError:
-                    pass
+                sync_workflow_inputs(dst, restore=True, imported=imported)
+            except (OSError, RuntimeError) as exc:
+                print(f"[wf-sync] {rel}: {exc}", flush=True)
     return copied
 
 
@@ -685,13 +833,13 @@ def backup_workflows_to_drive() -> int:
     with LOCK_FILE.open("w") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         for src, rel in iter_workflows(LOCAL_WF_DIR):
-            dst = DRIVE_WF_DIR / rel
             try:
-                if dst.is_file() and dst.stat().st_size == src.stat().st_size and sha256_file(dst) == sha256_file(src):
-                    continue
-                atomic_copy(src, dst)
-                copied += 1
-            except OSError as exc:
+                dst = checked_path(DRIVE_WF_DIR, rel)
+                if not dst.is_file() or dst.stat().st_size != src.stat().st_size or sha256_file(dst) != sha256_file(src):
+                    atomic_copy(src, dst)
+                    copied += 1
+                sync_workflow_inputs(src, restore=False)
+            except (OSError, RuntimeError) as exc:
                 errors.append(f"{rel}: {exc}")
     if errors:
         raise RuntimeError("workflow backup failed: " + "; ".join(errors[:5]))
@@ -847,6 +995,14 @@ def local_tree_sig(root: pathlib.Path):
         try:
             st = p.stat()
             sig[rel] = (st.st_mtime_ns, st.st_size)
+            if not flush_mod.BACKUP_INPUTS:
+                continue
+            for name in flush_mod.workflow_inputs(p.read_bytes()):
+                try:
+                    st = flush_mod.local_input(name).stat()
+                    sig[("input", name)] = (st.st_mtime_ns, st.st_size)
+                except (OSError, RuntimeError):
+                    pass
         except OSError:
             pass
     return sig
@@ -904,9 +1060,11 @@ if __name__ == "__main__":
             if flush_mod.DRIVE_MOUNT_CHECK.is_dir():
                 cur_local = local_tree_sig(flush_mod.LOCAL_WF_DIR)
                 if cur_local != last_local:
-                    flush_mod.backup_workflows_to_drive()
-                    # Record pre-backup snapshot so any edits made during copy trigger the next cycle.
-                    last_local = cur_local
+                    try:
+                        flush_mod.backup_workflows_to_drive()
+                        last_local = cur_local
+                    except RuntimeError as exc:
+                        print(f"[wf-sync] {exc}", flush=True)
                 if os.environ.get("RESTORE_CUSTOM_NODES_SNAPSHOT", "0") == "1":
                     cur_nodes = take_nodes_state()
                     if cur_nodes != last_nodes:
@@ -934,10 +1092,15 @@ if [ "$DRIVE_AVAILABLE" = "1" ]; then
 fi
 
 # Prepare a single verified starter workflow matching this deployment's exact model filenames
-# without overwriting user-edited workflows, and ensure input/first_frame.png exists.
+H3_EXTENSION="$COMFY_DIR/custom_nodes/ColabToolsH3"
+if [ "$COMFY_RECIPE" = "h3" ]; then
+  mkdir -p "$H3_EXTENSION/web"
+  printf '{}\n' > "$H3_EXTENSION/deployment.json"
+fi
 COMFY_RECIPE="$COMFY_RECIPE" H3_VARIANT="$H3_VARIANT" H3_GGUF_QUANT="$H3_GGUF_QUANT" \
   ACTUAL_FL2VA_MODEL="${ACTUAL_FL2VA_MODEL:-}" ACTUAL_REF2VA_MODEL="${ACTUAL_REF2VA_MODEL:-}" \
   python3 - "$COMFY_DIR" "$LOCAL_WF_DIR" <<'PY' || true
+import hashlib
 import json
 import os
 import pathlib
@@ -952,9 +1115,8 @@ input_dir = comfy_dir / "input"
 input_dir.mkdir(parents=True, exist_ok=True)
 wf_dir.mkdir(parents=True, exist_ok=True)
 
-# 1. Ensure input/first_frame.png exists without overwriting user-provided input images.
-first_frame = input_dir / "first_frame.png"
-if not (first_frame.is_file() and first_frame.stat().st_size > 100):
+first_frame = input_dir / "ColabTools_sample.png"
+if not input_dir.is_symlink() and not first_frame.exists() and not first_frame.is_symlink():
     created = False
     try:
         from PIL import Image
@@ -1001,9 +1163,8 @@ if not (first_frame.is_file() and first_frame.stat().st_size > 100):
             + _chunk(b"IDAT", zlib.compress(raw_img, level=6))
             + _chunk(b"IEND", b"")
         )
-        tmp_png = first_frame.with_suffix(".png.tmp")
-        tmp_png.write_bytes(png_bytes)
-        tmp_png.replace(first_frame)
+        with first_frame.open("xb") as out:
+            out.write(png_bytes)
 
 recipe = os.environ.get("COMFY_RECIPE", "h3").strip().lower()
 variant = os.environ.get("H3_VARIANT", "flash").strip().lower()
@@ -1066,6 +1227,11 @@ elif variant == "original":
 else:
     preferred = gguf_prefs if fl2va_model.lower().endswith(".gguf") else int8_prefs
     starter_name = "01_H3_自定义_起步模板.json"
+deployment = {"variant": variant, "quant": gguf_quant, "starter": starter_name, "models": [fl2va_model, ref2va_model]}
+deployment_path = nodes_root / "ColabToolsH3" / "deployment.json"
+deployment_path.parent.mkdir(parents=True, exist_ok=True)
+deployment_path.write_text(json.dumps(deployment), encoding="utf-8")
+
 src_wf = next((c for c in preferred if c.is_file()), None)
 
 if src_wf is None:
@@ -1073,10 +1239,6 @@ if src_wf is None:
     sys.exit(0)
 
 dst_wf = wf_dir / starter_name
-if dst_wf.exists():
-    # Never overwrite an existing starter workflow (the user may have customized it and synced it via Drive).
-    sys.exit(0)
-
 try:
     data = json.loads(src_wf.read_text(encoding="utf-8"))
 except Exception:
@@ -1088,7 +1250,7 @@ def rewrite_value(v):
     low = v.lower()
     if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
         if "first_frame" in low or "example" in low or "input" in low or "/" not in v:
-            return "first_frame.png"
+            return first_frame.name
     if low.endswith((".safetensors", ".gguf")):
         if "fl2va" in low and fl2va_model:
             return fl2va_model
@@ -1106,6 +1268,14 @@ def rewrite_value(v):
 
 def walk(obj):
     if isinstance(obj, dict):
+        if obj.get("type") == "LoadImage":
+            for key in ("widgets_values", "widgets_values_named"):
+                values = obj.get(key)
+                if isinstance(values, list) and values:
+                    values[0] = first_frame.name
+                elif isinstance(values, dict) and "image" in values:
+                    values["image"] = first_frame.name
+            return
         for k, val in list(obj.items()):
             if k == "widgets_values" and isinstance(val, list):
                 obj[k] = [rewrite_value(x) for x in val]
@@ -1119,13 +1289,272 @@ def walk(obj):
 
 walk(data)
 
-tmp_wf = dst_wf.with_suffix(".json.tmp")
-tmp_wf.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-tmp_wf.replace(dst_wf)
+raw = json.dumps(data, ensure_ascii=False, indent=2).encode()
+deployment["starter_hash"] = hashlib.sha256(raw).hexdigest()
+legacy = raw.replace(b'"ColabTools_sample.png"', b'"first_frame.png"')
+if legacy != raw:
+    deployment["legacy_starter_hash"] = hashlib.sha256(legacy).hexdigest()
+deployment_path.write_text(json.dumps(deployment), encoding="utf-8")
+try:
+    with dst_wf.open("xb") as f:
+        f.write(raw)
+except FileExistsError:
+    pass
 PY
 
+if [ "$COMFY_RECIPE" = "h3" ]; then
+  cat > "$H3_EXTENSION/__init__.py" <<'PY'
+import asyncio
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from aiohttp import web
+import nodes
+from server import PromptServer
+
+NODE_CLASS_MAPPINGS = {}
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+WORKFLOWS = ROOT / "user" / "default" / "workflows"
+DEPLOYMENT = json.loads((HERE / "deployment.json").read_text(encoding="utf-8"))
+LOADERS = {"HyperFlowLoader", "HyperFlowINT8Loader", "UNETLoader", "UnetLoaderGGUF", "UnetLoaderGGUFAdvanced"}
+
+
+def matches_deployment(graph):
+    if not isinstance(graph, dict) or type(graph.get("version")) not in (int, float) or graph["version"] not in (0.4, 1):
+        return False
+    items, links = graph.get("nodes"), graph.get("links")
+    if not isinstance(items, list) or not isinstance(links, list) or not links:
+        return False
+    ids = set()
+    has_h3 = has_model = False
+    for node in items:
+        if not isinstance(node, dict) or type(node.get("id")) not in (str, int) or node["id"] in ids:
+            return False
+        ids.add(node["id"])
+        kind = node.get("type")
+        if not isinstance(kind, str) or not kind:
+            return False
+        if not isinstance(node.get("widgets_values", []), (list, dict)):
+            return False
+        for key in ("inputs", "outputs"):
+            slots = node.get(key, [])
+            if not isinstance(slots, list) or not all(isinstance(slot, dict) for slot in slots):
+                return False
+        if node.get("mode") in (2, 4):
+            continue
+        if kind.startswith("MiniMaxH3") and kind in nodes.NODE_CLASS_MAPPINGS:
+            has_h3 = True
+        if kind in LOADERS:
+            values = node.get("widgets_values")
+            if not isinstance(values, list) or not values or kind not in nodes.NODE_CLASS_MAPPINGS:
+                return False
+            model = values[0]
+            if not model or model not in DEPLOYMENT["models"]:
+                return False
+            if kind != "HyperFlowLoader" and kind.startswith("UnetLoaderGGUF") != model.lower().endswith(".gguf"):
+                return False
+            if DEPLOYMENT["variant"] == "original" and kind != "UNETLoader":
+                return False
+            weight = ROOT / "models" / "diffusion_models" / model
+            if not weight.is_file() or weight.stat().st_size == 0:
+                return False
+            has_model = True
+    for link in links:
+        if isinstance(link, list) and len(link) == 6:
+            source, source_slot, target, target_slot = link[1:5]
+        elif isinstance(link, dict):
+            source, source_slot = link.get("origin_id"), link.get("origin_slot")
+            target, target_slot = link.get("target_id"), link.get("target_slot")
+        else:
+            return False
+        if source not in ids or target not in ids:
+            return False
+        if any(type(slot) is not int or slot < 0 for slot in (source_slot, target_slot)):
+            return False
+    return has_model and has_h3
+
+
+def can_use_current_sample():
+    folder = ROOT / "input"
+    old, sample = folder / "first_frame.png", folder / "ColabTools_sample.png"
+    if folder.is_symlink() or old.is_symlink() or sample.is_symlink() or not sample.is_file():
+        return False
+    size = sample.stat().st_size
+    if not size or not old.exists():
+        return size > 0
+    return old.is_file() and old.stat().st_size == size and old.read_bytes() == sample.read_bytes()
+
+
+def latest_workflow():
+    candidates = []
+    for folder, dirs, files in os.walk(WORKFLOWS):
+        dirs[:] = [d for d in dirs if d != "examples" and not d.startswith(".")]
+        for name in files:
+            if not name.endswith(".json") or name.startswith(".") or ".part." in name:
+                continue
+            path = Path(folder) / name
+            rel = path.relative_to(WORKFLOWS).as_posix()
+            if "\\" in rel or not rel.isprintable() or path.is_symlink():
+                continue
+            if name.startswith("01_H3_") and name.endswith("_起步模板.json") and rel != DEPLOYMENT["starter"]:
+                continue
+            try:
+                if path.is_file():
+                    candidates.append((path.stat().st_mtime_ns, rel))
+            except OSError:
+                continue
+    starter = None
+    for _, rel in sorted(candidates, reverse=True):
+        try:
+            raw = (WORKFLOWS / rel).read_bytes()
+            if rel == DEPLOYMENT["starter"] and hashlib.sha256(raw).hexdigest() == DEPLOYMENT.get("legacy_starter_hash"):
+                upgraded = raw.replace(b'"first_frame.png"', b'"ColabTools_sample.png"')
+                if hashlib.sha256(upgraded).hexdigest() == DEPLOYMENT["starter_hash"] and can_use_current_sample():
+                    raw = upgraded
+            graph = json.loads(raw)
+            if not matches_deployment(graph):
+                continue
+            json.dumps(graph, allow_nan=False)
+            pristine = DEPLOYMENT.get("starter_hash")
+            is_starter = rel == DEPLOYMENT["starter"] and (not pristine or hashlib.sha256(raw).hexdigest() == pristine)
+            target = {
+                "kind": "starter" if is_starter else "saved",
+                "name": rel,
+                "id": hashlib.sha256(rel.encode() + b"\0" + raw).hexdigest(),
+                "variant": DEPLOYMENT["variant"],
+                "quant": DEPLOYMENT["quant"],
+            }
+            if not is_starter:
+                return target, graph
+            starter = target, graph
+        except (OSError, ValueError, TypeError, RecursionError):
+            continue
+    return starter
+
+
+def has_saved_image(node, verified):
+    values = node.get("widgets_values", node.get("widgets_values_named"))
+    if isinstance(values, dict):
+        values = [values.get("image")]
+    if not isinstance(values, list) or not values or not isinstance(values[0], str):
+        return False
+    name = values[0].removesuffix(" [input]")
+    if name.endswith((" [output]", " [temp]")):
+        return True
+    if name == "ColabTools_sample.png" or any(not p or p.startswith(".") for p in name.split("/")):
+        return False
+    if name == "first_frame.png" and (ROOT / ".colab-tools-legacy-frame").exists():
+        return False
+    image = ROOT / "input" / name
+    try:
+        if image.resolve() != image or not image.is_file() or not image.stat().st_size:
+            return False
+        return verified is None or verified.get(name) == hashlib.sha256(image.read_bytes()).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def saved_images_ready(target, graph):
+    record = ROOT / ".colab-tools-input-checks" / target["name"]
+    verified = None
+    try:
+        if record.resolve() != record:
+            return False
+        if record.exists():
+            check = json.loads(record.read_bytes())
+            verified = {}
+            if isinstance(check, dict) and check.get("id") == target["id"] and isinstance(check.get("images"), dict):
+                verified = check["images"]
+    except (OSError, RuntimeError, ValueError):
+        return False
+    images = (n for n in graph["nodes"] if n["type"] == "LoadImage" and n.get("mode") not in (2, 4))
+    return all(has_saved_image(n, verified) for n in images)
+
+
+async def workflow(request):
+    candidate = await asyncio.to_thread(latest_workflow)
+    expected = request.query.get("id")
+    if not candidate or (expected is not None and expected != candidate[0]["id"]):
+        return web.json_response({}, status=404)
+    target, graph = candidate
+    if expected is not None:
+        target["workflow"] = graph
+        if target["kind"] == "saved" and not await asyncio.to_thread(saved_images_ready, target, graph):
+            target["inputWarning"] = "未能确认原图。请在「加载图像」中重新选图并保存工作流，再点运行。"
+    return web.json_response(target, headers={"Cache-Control": "no-store"})
+
+
+if os.environ.get("COMFY_RECIPE") == "h3" and DEPLOYMENT and (HERE / "web" / "workflow.js").is_file():
+    WEB_DIRECTORY = "./web"
+    PromptServer.instance.routes.get("/colab-tools/h3-workflow")(workflow)
+PY
+  cat > "$H3_EXTENSION/web/workflow.js" <<'JS'
+import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
+
+let sequence = 0;
+function warn(detail) {
+    app.extensionManager.toast.add({severity: "warn", summary: "未打开 H3 工作流", detail, life: 9000});
+}
+
+async function openTarget(id, request) {
+    const manager = app.extensionManager;
+    const store = manager.workflow;
+    // ComfyUI calls setup before it restores saved tabs. Do not block setup.
+    for (let i = 0; i < 300 && (manager.spinner || store?.tabsRestored === false || !store?.activeWorkflow); i++) {
+        if (request !== sequence) return;
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const active = store?.activeWorkflow;
+    if (manager.spinner || store?.tabsRestored === false || !active) {
+        return warn("画布还在加载。请等画布就绪后，从 Colab Tools 重新打开。");
+    }
+    const autoQueue = () => manager.queueSettings?.mode && manager.queueSettings.mode !== "disabled";
+    const ready = () => request === sequence && active === store.activeWorkflow && !active.isModified && !autoQueue();
+    if (autoQueue()) return warn("请先在画布中关闭自动运行，再从 Colab Tools 打开工作流。");
+    if (!ready()) return warn("当前画布有未保存的修改。请先保存，再从 Colab Tools 打开工作流。");
+    try {
+        const response = await api.fetchApi("/colab-tools/h3-workflow?id=" + id, {cache: "no-store"});
+        if (!response.ok) throw new Error();
+        const target = await response.json();
+        if (target.id !== id || !target.workflow?.nodes?.length) throw new Error();
+        if (request !== sequence) return;
+        if (!ready()) return warn("当前画布有变化，已保留修改。请保存后再打开工作流。");
+        const opened = await app.loadGraphData(target.workflow, true, true, target.name.split("/").pop(), {
+            newWorkflow: true, isReady: ready
+        });
+        if (opened === false) throw new Error();
+        if (request === sequence && target.inputWarning) {
+            manager.toast.add({severity: "warn", summary: "请核对 H3 原图", detail: target.inputWarning, life: 15000});
+        }
+    } catch {
+        if (request === sequence) {
+            warn("工作流已变更或无法读取。请回到 Colab Tools 重试，或在画布左侧的“工作流”中打开。");
+        }
+    }
+}
+
+function followLink() {
+    const match = /^#colab-tools=([a-f0-9]{64})$/.exec(location.hash);
+    if (!match) return;
+    history.replaceState(history.state, "", location.pathname + location.search);
+    void openTarget(match[1], ++sequence);
+}
+
+app.registerExtension({
+    name: "ColabTools.H3Workflow",
+    setup() {
+        window.addEventListener("hashchange", followLink);
+        followLink();
+    }
+});
+JS
+fi
+
 # Restart background workflow backup + idle unload guard daemon
-stop_pidfile_matching /tmp/colab-tools-wf-sync.pid "colab-tools-wf-sync.py" "" never
 if [ "$DRIVE_AVAILABLE" = "1" ] || [ "${IDLE_AUTO_STOP_MINUTES:-0}" -gt 0 ] 2>/dev/null; then
   COMFY_DIR="$COMFY_DIR" COMFY_RECIPE="$COMFY_RECIPE" H3_VARIANT="$H3_VARIANT" SERVICE_PORT="$SERVICE_PORT" \
     RESTORE_CUSTOM_NODES_SNAPSHOT="$RESTORE_CUSTOM_NODES_SNAPSHOT" IDLE_AUTO_STOP_MINUTES="$IDLE_AUTO_STOP_MINUTES" \
@@ -1172,7 +1601,7 @@ if [ "$DRIVE_AVAILABLE" = "1" ] && [ -f "$COMFY_DIR/extra_model_paths.yaml" ]; t
   COMFY_ARGS+=(--extra-model-paths-config "$COMFY_DIR/extra_model_paths.yaml")
 fi
 
-nohup python3 "${COMFY_ARGS[@]}" > "$LOG_FILE" 2>&1 &
+COMFY_RECIPE="$COMFY_RECIPE" nohup python3 "${COMFY_ARGS[@]}" > "$LOG_FILE" 2>&1 &
 
 for _ in $(seq 1 60); do
   if curl -sf "http://127.0.0.1:${SERVICE_PORT}/queue" >/dev/null 2>&1; then

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -246,7 +247,12 @@ func makeDemoService(section app.MainSection, onboarding, idleHome bool) *app.Se
 
 func renderPNG(t *testing.T, view func(*ui.Context), width, height int, outPath string) {
 	t.Helper()
-	img := ui.Render(view, width, height, 2.0)
+	renderPNGAtScale(t, view, width, height, 2, outPath)
+}
+
+func renderPNGAtScale(t *testing.T, view func(*ui.Context), width, height int, scale float32, outPath string) {
+	t.Helper()
+	img := ui.Render(view, width, height, scale)
 	if img == nil {
 		t.Fatalf("ui.Render returned nil for %s", outPath)
 	}
@@ -264,11 +270,12 @@ func renderPNG(t *testing.T, view func(*ui.Context), width, height int, outPath 
 }
 
 func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
-	// 1. Offline Standby 3x2 Bento (single account, zero bottom table, zero duplicates)
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
 	cleanIdleSvc := makeDemoService(app.SectionHome, false, true)
 	cleanIdleUI := uiapp.NewMainUI(cleanIdleSvc)
 	cleanIdleUI.ForceTheme = "dark"
 	cleanIdleTester := ui.NewTester(cleanIdleUI.View, 1160, 760)
+	clickHome(t, cleanIdleTester, "运行详情")
 	for _, want := range []string{
 		"云端电源", "GPU", "显存", "CU 余额", "画布与产出", "当前任务", "挑卡与守候", "空闲关机",
 		"调整策略 ›", "点击开机", "账单 ›", "H3 Flash 极速版", "切换任务方案", "关", "10m", "15m", "40m",
@@ -337,6 +344,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if got := idleSvc.StateFor(accID); got.QueueCircuitBreakTill != nil {
 		t.Fatalf("expected cooldown cleared after click")
 	}
+	clickHome(t, idleTester, "运行详情")
 	if err := idleTester.Click("切换任务方案"); err != nil {
 		t.Fatalf("open task picker for H3 原版 failed: %v", err)
 	}
@@ -350,8 +358,8 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		t.Fatalf("click open overlay options failed: %v", err)
 	}
 	for _, want := range []string{
-		"显卡策略与守候",
-		"智能挑卡", "省点模式", "高级自定义", "成片自动存进 Google Drive",
+		"调整设置", "智能选卡", "省点模式", "自定义顺序", "将成片保存到 Google Drive",
+		"尝试 A100 高配 → G4", "高级设置 ▾",
 	} {
 		if !idleTester.HasText(want) {
 			t.Fatalf("missing %q in simplified options overlay: %q", want, idleTester.Texts())
@@ -378,9 +386,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if acc, _ := idleSvc.SelectedAccount(); acc.GPUStrategy != core.GPUStrategyEcoSaver {
 		t.Fatalf("expected EcoSaver GPU strategy, got %q", acc.GPUStrategy)
 	}
-	if err := idleTester.Click("高级自定义"); err != nil {
-		t.Fatalf("click 高级自定义 failed: %v", err)
-	}
+	clickHome(t, idleTester, "自定义顺序")
 	if acc, _ := idleSvc.SelectedAccount(); acc.GPUStrategy != core.GPUStrategyCustom {
 		t.Fatalf("expected Custom GPU strategy, got %q", acc.GPUStrategy)
 	}
@@ -390,28 +396,22 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if idleTester.HasText("清晨错峰定时预约") {
 		t.Fatalf("removed scheduled start toggle should not appear in custom GPU strategy: %q", idleTester.Texts())
 	}
-	if err := idleTester.Click("智能挑卡"); err != nil {
-		t.Fatalf("click 智能挑卡 failed: %v", err)
-	}
+	clickHome(t, idleTester, "智能选卡")
 	if acc, _ := idleSvc.SelectedAccount(); acc.GPUStrategy != core.GPUStrategyAutoSmart {
 		t.Fatalf("expected AutoSmart GPU strategy, got %q", acc.GPUStrategy)
 	}
-	if !idleTester.HasText("按抢到的显卡切换配置") {
-		t.Fatalf("missing universal GPU override section in options: %q", idleTester.Texts())
-	}
-	if err := idleTester.Click("按抢到的显卡自动切换部署方案"); err != nil {
-		t.Fatalf("click GPU override toggle failed: %v", err)
-	}
-	if err := idleTester.Click("+ 添加显卡指定规则"); err != nil {
-		t.Fatalf("click add GPU override rule failed: %v", err)
-	}
-	// Assign L4 to the newly added GGUF rule so auto_smart 31B unlocks 2-round L4 fallback
+	clickHome(t, idleTester, "高级设置 ▾")
+	idleTester.Scroll(580, 380, 0, 500)
+	clickHome(t, idleTester, "按分配到的显卡切换部署方案")
+	idleTester.Scroll(580, 380, 0, 500)
+	clickHome(t, idleTester, "+ 添加显卡指定规则")
+	idleTester.Scroll(580, 380, 0, 500)
+	clickHome(t, idleTester, "L4")
+	clickHome(t, idleTester, "G4")
 	accOv, _ := idleSvc.SelectedAccount()
-	if !accOv.EnableGPUOverrides || len(accOv.GPUOverrides) == 0 {
-		t.Fatalf("expected EnableGPUOverrides enabled with rule after click")
+	if !accOv.EnableGPUOverrides || len(accOv.GPUOverrides) != 1 || !slices.Equal(accOv.GPUOverrides[0].Accelerators, []core.AcceleratorOption{core.AccL4}) {
+		t.Fatalf("missing L4 override: %+v", accOv.GPUOverrides)
 	}
-	accOv.GPUOverrides[0].Accelerators = []core.AcceleratorOption{core.AccL4}
-	idleSvc.UpdateAccount(accOv)
 	if err := idleTester.Click("完成"); err != nil {
 		t.Fatalf("click 完成 failed: %v", err)
 	}
@@ -428,21 +428,23 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	shortSvc.Settings.Accounts[0] = shortAcc
 	shortRT := shortSvc.Runtime[shortAccID]
 	shortRT.LastErrorTitle = "大卡暂时无货"
+	shortRT.LastErrorAction = "retry"
 	shortRT.LastError = "A100/G4 当前暂无库存 (503)"
 	shortRT.LastAllocHadShortage = true
 	shortSvc.Runtime[shortAccID] = shortRT
 	shortUI := uiapp.NewMainUI(shortSvc)
 	shortUI.ForceTheme = "dark"
 	shortTester := ui.NewTester(shortUI.View, 1160, 760)
+	clickHome(t, shortTester, "运行详情")
 	if !shortTester.HasText("改用 L4 轻量版") || !shortTester.HasText("开启 8h 持续守候") {
 		t.Fatalf("missing 31B shortage fallback recovery actions: %q", shortTester.Texts())
 	}
 
-	// 2. Running Live 3x2 Bento Console + Multi-Account Table + Confirm-Stop Modal + 4-tab navigation
 	svc := makeDemoService(app.SectionHome, false, false)
 	mui := uiapp.NewMainUI(svc)
 	mui.ForceTheme = "dark"
 	tt := ui.NewTester(mui.View, 1160, 760)
+	clickHome(t, tt, "运行详情")
 
 	for _, want := range []string{
 		"2374.8", "Personal", "G4 → A100", "2轮保底 L4", "开 ComfyUI", "后台",
@@ -545,16 +547,32 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		t.Fatalf("click tab 主页 failed: %v", err)
 	}
 
-	// 3. Onboarding wizard renders cleanly as a 2-step flow (no Step 3 tour)
 	obSvc := makeDemoService(app.SectionHome, true, false)
 	obUI := uiapp.NewMainUI(obSvc)
 	obUI.ForceTheme = "dark"
 	obTester := ui.NewTester(obUI.View, 1160, 720)
-	if !obTester.HasText("欢迎使用 Colab Tools") || !obTester.HasText("一键安装 google-colab-cli") || !obTester.HasText("2. 绑定 Google 账号") {
+	if !obTester.HasText("欢迎使用 Colab Tools") || !obTester.HasText("安装 Google Colab 工具") || !obTester.HasText("绑定 Google 账号") {
 		t.Fatalf("missing onboarding elements: %q", obTester.Texts())
 	}
-	if obTester.HasText("3. 30 秒快速上手") {
-		t.Fatalf("removed Step 3 tour must not appear in 2-step onboarding: %q", obTester.Texts())
+	if obTester.HasText("打开 Google 授权页") || obTester.HasText("3. 30 秒快速上手") {
+		t.Fatalf("only the install step should be shown: %q", obTester.Texts())
+	}
+	obSvc.CLIInstalled = true
+	obTester.Frame()
+	for _, label := range []string{"第 1 步", "打开 Google 授权页", "导入本机账号"} {
+		if !obTester.HasText(label) {
+			t.Fatalf("missing %q immediately after installation: %q", label, obTester.Texts())
+		}
+	}
+	if obTester.HasText("完成绑定") || obTester.HasText("账号备注名") {
+		t.Fatalf("form should follow authorization: %q", obTester.Texts())
+	}
+	obUI.NewAccAuthURL = "https://example.invalid"
+	obTester.Frame()
+	for _, label := range []string{"第 2 步", "第 3 步", "完成绑定", "复制授权链接"} {
+		if !obTester.HasText(label) {
+			t.Fatalf("missing %q after opening authorization: %q", label, obTester.Texts())
+		}
 	}
 
 	// 4. Popover companion HUD renders cleanly (idle hides 0% cards; multi overview removes duplicate nav row and routes 启 via DeployNow)
@@ -577,8 +595,8 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if err := multiPopTester.Click("启"); err != nil {
 		t.Fatalf("click 启 on multi-account popover failed: %v", err)
 	}
-	if gotToast := multiPopSvc.ViewState().ToastMessage; gotToast == "" {
-		t.Fatalf("expected DeployNow parameter validation toast when clicking 启 with invalid custom HF repo")
+	if problem := multiPopSvc.ViewState().Problem; problem.AccountID != labAcc.ID || problem.Action != app.EditModel || !multiPopTester.HasText("自定义 H3 参数不完整") {
+		t.Fatalf("expected DeployNow parameter explanation for the invalid account in the tray, got %+v", problem)
 	}
 
 	idlePop := uiapp.NewPopoverUI(cleanIdleSvc)
@@ -643,6 +661,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	bareUI := uiapp.NewMainUI(bareSvc)
 	bareUI.ForceTheme = "dark"
 	bareTester := ui.NewTester(bareUI.View, 1160, 760)
+	clickHome(t, bareTester, "运行详情")
 	if bareTester.HasText("启动中") {
 		t.Fatalf("bare running machine must never show misleading 启动中: %q", bareTester.Texts())
 	}
@@ -674,9 +693,9 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	pqUI := uiapp.NewMainUI(pqSvc)
 	pqUI.ForceTheme = "dark"
 	pqTester := ui.NewTester(pqUI.View, 1160, 760)
-	if err := pqTester.Click("调整策略 ›"); err != nil {
-		t.Fatalf("click 调整策略与进阶选项 failed: %v", err)
-	}
+	clickHome(t, pqTester, "调整设置")
+	clickHome(t, pqTester, "高级设置 ▾")
+	pqTester.Scroll(580, 380, 0, 500)
 	if !pqTester.HasText("抢不到就持续守候（低频挂机，最长 8 小时）") {
 		t.Fatalf("missing persistent queue switch in options drawer: %q", pqTester.Texts())
 	}
@@ -695,8 +714,12 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if err := pqTester.Click("完成"); err != nil {
 		t.Fatalf("click 完成 failed: %v", err)
 	}
-	if !pqTester.HasText("守候 8h") {
-		t.Fatalf("expected 守候 8h badge on strategy card: %q", pqTester.Texts())
+	if !pqTester.HasText("守候 8 小时") {
+		t.Fatalf("expected 守候 8 小时 badge on strategy card: %q", pqTester.Texts())
+	}
+	clickHome(t, pqTester, "调整设置")
+	if !pqTester.HasText("抢不到就持续守候") {
+		t.Fatalf("enabled waiting hidden on reopen: %q", pqTester.Texts())
 	}
 
 	// Standard queue banner quick switch to persistent queue
@@ -715,10 +738,10 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	stdQUI := uiapp.NewMainUI(stdQSvc)
 	stdQUI.ForceTheme = "dark"
 	stdQTester := ui.NewTester(stdQUI.View, 1160, 760)
-	if !stdQTester.HasText("切持续守候") {
+	if !stdQTester.HasText("持续守候") {
 		t.Fatalf("missing quick 切持续守候 button on standard queue banner: %q", stdQTester.Texts())
 	}
-	if err := stdQTester.Click("切持续守候"); err != nil {
+	if err := stdQTester.Click("持续守候"); err != nil {
 		t.Fatalf("click 切持续守候 failed: %v", err)
 	}
 	if gotAcc, _ := stdQSvc.SelectedAccount(); !gotAcc.QueuePersistentMode {
@@ -746,7 +769,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	perQUI := uiapp.NewMainUI(perQSvc)
 	perQUI.ForceTheme = "dark"
 	perQTester := ui.NewTester(perQUI.View, 1160, 760)
-	if !perQTester.HasText("守候") || !perQTester.HasText("第 7 轮") || !perQTester.HasText("守候 第7轮") {
+	if !perQTester.HasText("守候") || !perQTester.HasText("第 7 轮") || !perQTester.HasText("取消等待") || !perQTester.HasText("最长 8 小时") {
 		t.Fatalf("missing persistent queue labels: %q", perQTester.Texts())
 	}
 	if perQTester.HasText("7/5") {
@@ -766,17 +789,20 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		t.Fatalf("expected 连接中… on MainUI when ComfyOpening=true: %q", openTester.Texts())
 	}
 
-	// 7. Top Power Hero Strip: clear offline/online power indicator + HH:MM:SS stopwatch + machine/RAM + available time + Google reclaim banner
 	offSvc := makeDemoService(app.SectionHome, false, true)
 	offAccID := offSvc.Settings.SelectedAccountID
 	offRT := offSvc.Runtime[offAccID]
-	offRT.LastUnexpectedStopMsg = "刚才的 L4 在 20:48 被 Google 服务端回收停机（非本软件关机），点右侧可立即重开"
+	offRT.LastUnexpectedStopMsg = "与 L4 失去连接，未能确认关机结果。"
 	offSvc.Runtime[offAccID] = offRT
 	offUI := uiapp.NewMainUI(offSvc)
 	offUI.ForceTheme = "dark"
 	offTester := ui.NewTester(offUI.View, 1160, 820)
-	if !offTester.HasText("已关机") || !offTester.HasText("点击开机") || !offTester.HasText("00:00:00") || !offTester.HasText("CU/h") || !offTester.HasText("337h") || !offTester.HasText("上次云端机器已被 Google 自动回收停机") {
-		t.Fatalf("missing offline power hero card or reclaim banner elements: %q", offTester.Texts())
+	if !offTester.HasText("上次连接意外中断") || !offTester.HasText("打开 Colab 网页") || offTester.HasText("自动回收") || offTester.HasText("启动 ComfyUI") {
+		t.Fatalf("unexpected stop must offer verification: %q", offTester.Texts())
+	}
+	clickHome(t, offTester, "运行详情")
+	if !offTester.HasText("上次连接意外中断") || !offTester.HasText("打开 Colab 网页") || offTester.HasText("自动回收") {
+		t.Fatalf("missing notice in details: %q", offTester.Texts())
 	}
 	if offTester.HasText("待机就绪") || offTester.HasText("已配齐") {
 		t.Fatalf("offline dashboard must not show misleading 待机就绪/已配齐 labels: %q", offTester.Texts())
@@ -786,6 +812,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	runHeroUI := uiapp.NewMainUI(runHeroSvc)
 	runHeroUI.ForceTheme = "dark"
 	runHeroTester := ui.NewTester(runHeroUI.View, 1160, 820)
+	clickHome(t, runHeroTester, "运行详情")
 	if !runHeroTester.HasText("已开机") || !runHeroTester.HasText("01:18:00") || !runHeroTester.HasText("剩 22h 42m") || !runHeroTester.HasText("已用 45.8 GB · 内存 18/84G") {
 		t.Fatalf("missing running power hero / VRAM card stopwatch/RAM/available-time elements: %q", runHeroTester.Texts())
 	}
@@ -797,7 +824,7 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	}
 
 	// 7. Action prompt modal overlay (PromptDriveAuth): title, message, open_url & primary resolve callbacks
-	promptSvc := makeDemoService(app.SectionHome, false, false)
+	promptSvc := workstationScene(t, "preparing")
 	var openedURL string
 	promptSvc.URLOpener = func(u string) {
 		openedURL = u
@@ -806,25 +833,24 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 		ID:             "drive-auth-test",
 		Kind:           core.PromptDriveAuth,
 		AccountID:      promptSvc.Settings.SelectedAccountID,
-		Title:          "需要你授权 Google Drive（已自动打开浏览器）",
-		Message:        "授权账号：主账号 AI Ultra（demo-ultra-user@example.com）\n请按以下 3 步完成授权，完成后模型、工作流与新成片将自动连接 Google Drive：\n第 1 步：切换到刚自动打开的浏览器页面（如未弹出请点下方蓝色按钮）。\n第 2 步：确认页面登录的是上方 Google 账号，点击「允许 / Allow」。\n第 3 步：网页提示授权成功后，切回这里点击「我已点完允许，继续」。",
+		Title:          "请在浏览器允许访问 Google Drive",
+		Message:        "账号：Personal（personal@example.com）\n授权页打开后 90 秒内未确认，将改用临时盘。关机前请下载成片。\n第 1 步：切到自动打开的浏览器。\n第 2 步：核对账号，点击「允许」。\n第 3 步：回到这里点击「我已允许」。",
 		URL:            "https://accounts.google.com/o/oauth2/auth?mock=1",
-		PrimaryLabel:   "我已点完允许，继续",
-		SecondaryLabel: "先不挂，纯云端跑",
-		CancelLabel:    "取消",
+		PrimaryLabel:   "我已允许",
+		SecondaryLabel: "改用临时盘",
 	})
 	promptUI := uiapp.NewMainUI(promptSvc)
 	promptUI.ForceTheme = "dark"
 	promptTester := ui.NewTester(promptUI.View, 980, 660)
 	for _, want := range []string{
-		"需要你授权 Google Drive（已自动打开浏览器）",
-		"第 1 步：切换到刚自动打开的浏览器页面（如未弹出请点下方蓝色按钮）。",
-		"第 2 步：确认页面登录的是上方 Google 账号，点击「允许 / Allow」。",
-		"第 3 步：网页提示授权成功后，切回这里点击「我已点完允许，继续」。",
+		"请在浏览器允许访问 Google Drive",
+		"90 秒内未确认，将改用临时盘",
+		"第 1 步：切到自动打开的浏览器。",
+		"第 2 步：核对账号，点击「允许」。",
+		"第 3 步：回到这里点击「我已允许」。",
 		"浏览器没弹出？点此重新打开授权页",
-		"我已点完允许，继续",
-		"先不挂，纯云端跑",
-		"取消",
+		"我已允许",
+		"改用临时盘",
 	} {
 		if !promptTester.HasText(want) {
 			t.Fatalf("missing action prompt modal text %q: %q", want, promptTester.Texts())
@@ -836,7 +862,10 @@ func TestMainConsoleInteractionsAndAllTabs(t *testing.T) {
 	if openedURL != "https://accounts.google.com/o/oauth2/auth?mock=1" || promptSvc.CurrentActionPrompt() == nil {
 		t.Fatalf("expected open_url callback without closing prompt, got url=%q prompt=%v", openedURL, promptSvc.CurrentActionPrompt())
 	}
-	if err := promptTester.Click("我已点完允许，继续"); err != nil {
+	if out := os.Getenv("COLABTOOLS_WORKSTATION_DIR"); out != "" {
+		renderPNG(t, promptUI.View, 980, 660, filepath.Join(out, "drive-permission.png"))
+	}
+	if err := promptTester.Click("我已允许"); err != nil {
 		t.Fatalf("click primary button failed: %v", err)
 	}
 	if promptSvc.CurrentActionPrompt() != nil {
@@ -851,43 +880,32 @@ func TestExportOfficialShowcasePreviews(t *testing.T) {
 		t.Skip("set COLABTOOLS_EXPORT_DIR to export official @2x screenshots")
 	}
 
-	// 1. Live running status console (dark Bento + full unified multi-account table)
-	runSvc := makeDemoService(app.SectionHome, false, false)
+	runSvc := workstationScene(t, "rendering")
 	runUI := uiapp.NewMainUI(runSvc)
 	runUI.PreviewMode = true
 	runUI.ForceTheme = "dark"
-	renderPNG(t, runUI.View, 1160, 940, filepath.Join(outDir, "preview-main-status.png"))
+	renderPNG(t, runUI.View, 1160, 760, filepath.Join(outDir, "preview-main-status.png"))
 
-	// 2. Clean standby 3x2 Bento dashboard (dark, standard 1160x760)
 	idleSvc := makeDemoService(app.SectionHome, false, true)
 	idleUI := uiapp.NewMainUI(idleSvc)
 	idleUI.PreviewMode = true
 	idleUI.ForceTheme = "dark"
 	renderPNG(t, idleUI.View, 1160, 760, filepath.Join(outDir, "preview-deploy-h3.png"))
 
-	// 3. Centered Overlay options inspector over 3x2 Bento (unclipped fallback + 8h persistent watch)
-	customSvc := makeDemoService(app.SectionHome, false, true)
-	cAcc := customSvc.Settings.Accounts[0]
-	cAcc.GPUStrategy = core.GPUStrategyCustom
-	cAcc.QueueTargets = []core.AcceleratorOption{core.AccG4, core.AccA100High}
-	cAcc.QueueFallbackEnabled = true
-	cAcc.QueueFallbackAfterRounds = 2
-	cAcc.QueueFallbackTarget = core.AccL4
-	cAcc.QueuePersistentMode = true
-	cAcc.QueuePersistentMaxHours = 8
-	customSvc.Settings.Accounts[0] = cAcc
-	customUI := uiapp.NewMainUI(customSvc)
-	customUI.PreviewMode = true
-	customUI.ForceTheme = "dark"
-	customUI.ShowHomeOptions = true
-	renderPNG(t, customUI.View, 1160, 940, filepath.Join(outDir, "preview-settings-queue.png"))
+	idleUI.ShowHomeOptions = true
+	renderPNG(t, idleUI.View, 1160, 760, filepath.Join(outDir, "preview-settings-queue.png"))
 
-	// 4. Onboarding wizard (2-step setup)
 	obSvc := makeDemoService(app.SectionHome, true, false)
 	obUI := uiapp.NewMainUI(obSvc)
 	obUI.PreviewMode = true
 	obUI.ForceTheme = "dark"
 	renderPNG(t, obUI.View, 1160, 720, filepath.Join(outDir, "preview-onboarding.png"))
+	obSvc.EnvReport.RecommendedMethod = doctor.MethodWSLRequired
+	renderPNG(t, obUI.View, 1160, 720, filepath.Join(outDir, "preview-windows-onboarding.png"))
+	obSvc.CLIInstalled = true
+	renderPNG(t, obUI.View, 980, 660, filepath.Join(outDir, "preview-account.png"))
+	obUI.NewAccAuthURL = "https://example.invalid"
+	renderPNG(t, obUI.View, 980, 660, filepath.Join(outDir, "preview-account-code.png"))
 
 	// 5. Popover single-account HUD
 	singleSvc := makeDemoService(app.SectionHome, false, false)
@@ -1067,6 +1085,7 @@ func TestV0323RunningMachinesCardAndWebStopGuideModal(t *testing.T) {
 	m.ForceTheme = "dark"
 
 	tester := ui.NewTester(m.View, 1160, 880)
+	clickHome(t, tester, "运行详情")
 	for _, want := range []string{
 		"运行中的云端机器 (2)",
 		"总扣点 13.87 CU/h",
@@ -1138,14 +1157,14 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
 	tPending := ui.NewTester(m.View, 1160, 820)
-	if !tPending.HasText("读取中…") || !tPending.HasText("正在读取点数…") {
+	if !tPending.HasText("余额读取中…") || tPending.HasText("余额 0.0 CU") {
 		t.Fatalf("expected loading state before first usage fetch, got %q", tPending.Texts())
 	}
 	if tPending.HasText("0.00 CU/h · 未扣点") {
 		t.Fatalf("must NOT show 未扣点 before first usage fetch: %q", tPending.Texts())
 	}
-	if !tPending.HasText("A100 高配 → A100 标准 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("成片存 Drive") {
-		t.Fatalf("expected prelaunch GPU strategy, CU/h rate & Drive destination on 4x2 home, got %q", tPending.Texts())
+	if !tPending.HasText("A100 → L4") || !tPending.HasText("CU/h") || !tPending.HasText("计划保存到 Google Drive") {
+		t.Fatalf("expected prelaunch GPU strategy, CU/h rate & Drive destination on home, got %q", tPending.Texts())
 	}
 
 	// 2. OAuth binding panel must NOT force choosing among 6 subscription tier buttons
@@ -1157,7 +1176,7 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 			t.Fatalf("OAuth binder should remove forced tier button %q, got %q", unwanted, tAcc.Texts())
 		}
 	}
-	if !tAcc.HasText("无需手选订阅档位") || !tAcc.HasText("可用显卡：A100 / L4 / T4") {
+	if !tAcc.HasText("自动识别点数和可用显卡") || !tAcc.HasText("可用显卡：A100 / L4 / T4") {
 		t.Fatalf("expected auto-detect copy and eligible GPUs in accounts page, got %q", tAcc.Texts())
 	}
 
@@ -1187,6 +1206,12 @@ func TestV0325PendingBalancePrelaunchOverviewNoForcedTierAndSessionOutputActions
 	svc.Runtime[acc.ID] = rt
 
 	tRun := ui.NewTester(m.View, 1160, 820)
+	for _, want := range []string{"临时盘有 1 条成片", "临时盘 · first_clip.mp4", "预览最新成片", "全部下载"} {
+		if !tRun.HasText(want) {
+			t.Fatalf("missing %q in workstation: %q", want, tRun.Texts())
+		}
+	}
+	clickHome(t, tRun, "运行详情")
 	for _, want := range []string{"临时盘·1条(关机清)", "临时盘 · first_clip.mp4", "预览", "下载"} {
 		if !tRun.HasText(want) {
 			t.Fatalf("missing %q on running video output card: %q", want, tRun.Texts())
@@ -1221,11 +1246,8 @@ func TestLLMModelConfigSelectorUI(t *testing.T) {
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
 
-	// Clicking Card 3 "参数 ›" opens the dedicated task config modal (not GPU strategy modal)
 	tHome := ui.NewTester(m.View, 1160, 960)
-	if err := tHome.Click("参数 ›"); err != nil {
-		t.Fatalf("click Card 3 参数 › failed: %v", err)
-	}
+	clickHome(t, tHome, "模型参数")
 	if !m.ShowTaskConfig || m.ShowHomeOptions {
 		t.Fatalf("expected ShowTaskConfig=true and ShowHomeOptions=false, got task=%v homeOpt=%v", m.ShowTaskConfig, m.ShowHomeOptions)
 	}
@@ -1235,7 +1257,7 @@ func TestLLMModelConfigSelectorUI(t *testing.T) {
 			t.Fatalf("expected LLM model selector text %q in task config overlay, got %q", want, tt.Texts())
 		}
 	}
-	for _, unwanted := range []string{"显卡怎么挑", "按抢到的显卡切换配置", "成片自动存进 Google Drive"} {
+	for _, unwanted := range []string{"自定义顺序", "按分配到的显卡切换部署方案", "将成片保存到 Google Drive"} {
 		if tt.HasText(unwanted) {
 			t.Fatalf("task config overlay must not mix GPU strategy text %q, got %q", unwanted, tt.Texts())
 		}
@@ -1250,6 +1272,7 @@ func TestLLMModelConfigSelectorUI(t *testing.T) {
 }
 
 func TestCustomH3TaskConfigAndGPUStrategyOverlaysAreSeparated(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
 	svc := makeDemoService(app.SectionHome, false, true)
 	defer svc.Shutdown()
 	acc, _ := svc.SelectedAccount()
@@ -1262,28 +1285,22 @@ func TestCustomH3TaskConfigAndGPUStrategyOverlaysAreSeparated(t *testing.T) {
 	m.PreviewMode = true
 	m.ForceTheme = "dark"
 
-	// 1. Card 3 "参数 ›" opens pure Custom H3 config modal
 	tt := ui.NewTester(m.View, 1160, 860)
-	if err := tt.Click("参数 ›"); err != nil {
-		t.Fatalf("click 参数 › for Custom H3 failed: %v", err)
-	}
+	clickHome(t, tt, "模型参数")
 	if !tt.HasText("自定义 H3 参数") || !tt.HasText("自定义 H3 模型来源") {
 		t.Fatalf("expected Custom H3 task config modal, got %q", tt.Texts())
 	}
-	if tt.HasText("显卡怎么挑") || tt.HasText("按抢到的显卡切换配置") {
+	if tt.HasText("自定义顺序") || tt.HasText("按分配到的显卡切换部署方案") {
 		t.Fatalf("Custom H3 task config modal must not contain GPU strategy controls: %q", tt.Texts())
 	}
 	if dir := os.Getenv("EXPORT_UI_CHECK_DIR"); dir != "" {
 		renderPNG(t, m.View, 1160, 760, filepath.Join(dir, "03-custom-h3-task-config.png"))
 	}
 
-	// 2. Card 6 "调整策略与进阶选项" opens pure GPU Strategy modal without task-specific inputs
-	m.ShowTaskConfig = false
+	clickHome(t, tt, "完成")
 	tt2 := ui.NewTester(m.View, 1160, 860)
-	if err := tt2.Click("调整策略 ›"); err != nil {
-		t.Fatalf("click 调整策略与进阶选项 failed: %v", err)
-	}
-	if !tt2.HasText("显卡策略与守候") || !tt2.HasText("显卡怎么挑") {
+	clickHome(t, tt2, "调整设置")
+	if !tt2.HasText("自定义顺序") || !tt2.HasText("省点模式") {
 		t.Fatalf("expected GPU strategy modal, got %q", tt2.Texts())
 	}
 	if tt2.HasText("自定义 H3 模型来源") {
@@ -1295,27 +1312,31 @@ func TestCustomH3TaskConfigAndGPUStrategyOverlaysAreSeparated(t *testing.T) {
 }
 
 func TestGPUOverrideRulesEditorUI(t *testing.T) {
+	t.Setenv("COLAB_TOOLS_CONFIG_DIR", t.TempDir())
 	svc := makeDemoService(app.SectionHome, false, true)
 	defer svc.Shutdown()
 	m := uiapp.NewMainUI(svc)
-	m.PreviewMode = true
 	m.ForceTheme = "dark"
-	m.ShowHomeOptions = true
-
-	tt := ui.NewTester(m.View, 1160, 1200)
-	if !tt.HasText("按抢到的显卡切换配置") {
-		t.Fatalf("expected GPU override section in options drawer, got %q", tt.Texts())
-	}
-	if err := tt.Click("按抢到的显卡自动切换部署方案"); err != nil {
-		t.Fatalf("enable GPU override toggle failed: %v", err)
-	}
-	tt2 := ui.NewTester(m.View, 1160, 1200)
-	if err := tt2.Click("+ 添加显卡指定规则"); err != nil {
-		t.Fatalf("click add GPU override rule failed: %v", err)
-	}
+	tt := ui.NewTester(m.View, 980, 660)
+	clickHome(t, tt, "调整设置")
+	clickHome(t, tt, "高级设置 ▾")
+	tt.Scroll(490, 330, 0, 500)
+	clickHome(t, tt, "按分配到的显卡切换部署方案")
+	tt.Scroll(490, 330, 0, 500)
+	clickHome(t, tt, "+ 添加显卡指定规则")
 	got, _ := svc.SelectedAccount()
 	if !got.EnableGPUOverrides || len(got.GPUOverrides) != 1 {
 		t.Fatalf("expected EnableGPUOverrides=true and 1 rule, got enabled=%v rules=%+v", got.EnableGPUOverrides, got.GPUOverrides)
+	}
+	tt.Scroll(490, 330, 0, -500)
+	clickHome(t, tt, "收起高级设置 ▴")
+	if tt.HasText("规则 #1") {
+		t.Fatalf("rule still visible after collapse: %q", tt.Texts())
+	}
+	clickHome(t, tt, "完成")
+	clickHome(t, tt, "调整设置")
+	if !tt.HasText("规则 #1") {
+		t.Fatalf("enabled rule hidden on reopen: %q", tt.Texts())
 	}
 }
 
@@ -1437,15 +1458,45 @@ func TestUpdateBannerAndSettingsUpdateCardUI(t *testing.T) {
 	}
 }
 
+func TestStatusBannerActions(t *testing.T) {
+	svc := makeDemoService(app.SectionHome, false, true)
+	defer svc.Shutdown()
+	acc, _ := svc.SelectedAccount()
+	m := uiapp.NewMainUI(svc)
+	m.ForceTheme = "dark"
+	for _, action := range []string{"refresh", "", "open_colab_web"} {
+		rt := core.NewAccountRuntimeState()
+		rt.LastErrorAction, rt.LastErrorRaw = action, "colab sessions technical detail"
+		rt.LastErrorTitle, rt.LastError = "账号状态暂未更新", "已保留上次状态。刷新不会开机或关机。"
+		if action == "open_colab_web" {
+			rt.Phase.Kind = core.PhaseRunning
+		}
+		svc.Runtime[acc.ID] = rt
+		tt := ui.NewTester(m.View, 980, 660)
+		if !tt.HasText(rt.LastErrorTitle) || tt.HasText("重试开机") || strings.Contains(strings.Join(tt.Texts(), " "), "technical detail") {
+			t.Errorf("misleading actions for %q: %v", action, tt.Texts())
+		}
+		if action == "refresh" {
+			if !tt.HasText("刷新状态") || tt.HasText("点击开机") || tt.HasText("已关机") {
+				t.Error("missing refresh action")
+			}
+			if dir := os.Getenv("COLABTOOLS_TASKPICKER_PREVIEW_DIR"); dir != "" {
+				renderPNG(t, m.View, 980, 660, filepath.Join(dir, "refresh.png"))
+			}
+		}
+	}
+}
+
 func TestTaskPickerPopoverRenderAndSelection(t *testing.T) {
 	svc := makeDemoService(app.SectionHome, false, false)
 	defer svc.Shutdown()
 
 	m := uiapp.NewMainUI(svc)
 	m.ForceTheme = "dark"
-	m.ShowTaskPicker = true
 	tt := ui.NewTester(m.View, 1160, 760)
-	for _, want := range []string{"视频创作（ComfyUI）", "大模型与编程代理", "其他", "H3 Flash 极速版", "H3 原版 (31B)", "轻量 GGUF", "自定义 H3", "通用 ComfyUI", "大模型代理", "纯开机"} {
+	clickHome(t, tt, "运行详情")
+	clickHome(t, tt, "切换任务方案")
+	for _, want := range []string{"视频创作（ComfyUI）", "大模型与编程代理", "其他", "H3 Flash 极速版", "H3 原版 (31B)", "轻量 GGUF", "自定义 H3", "通用 ComfyUI", "Qwen4 35B 无审查", "大模型代理", "纯开机"} {
 		if !tt.HasText(want) {
 			t.Fatalf("missing %q in open task picker popover: %q", want, tt.Texts())
 		}
@@ -1461,5 +1512,28 @@ func TestTaskPickerPopoverRenderAndSelection(t *testing.T) {
 	// Verify popover also renders cleanly at minimum window size 980x660
 	if img := ui.Render(m.View, 980, 660, 1); img == nil {
 		t.Fatal("expected non-nil render with task picker open at 980x660")
+	}
+
+	// One-click Qwen4 35B Uncensored selection on idle account auto-configures preset & CC Switch sync
+	idleSvc := makeDemoService(app.SectionHome, false, true)
+	defer idleSvc.Shutdown()
+	idleUI := uiapp.NewMainUI(idleSvc)
+	idleUI.ForceTheme = "dark"
+	tIdle := ui.NewTester(idleUI.View, 1160, 760)
+	clickHome(t, tIdle, "更换方案 ▾")
+	if err := tIdle.Click("Qwen4 35B 无审查"); err != nil {
+		t.Fatalf("click Qwen4 35B 无审查 in task picker failed: %v", err)
+	}
+	updatedAcc, _ := idleSvc.SelectedAccount()
+	if updatedAcc.DeployRecipe != core.RecipeLLMProxy || updatedAcc.LLMPreset != core.LLMPresetQwen4Uncensored || !updatedAcc.AutoSyncCCSwitch {
+		t.Fatalf("expected one-click Qwen4 Uncensored + AutoSyncCCSwitch=true, got recipe=%s preset=%s cc=%v",
+			updatedAcc.DeployRecipe, updatedAcc.LLMPreset, updatedAcc.AutoSyncCCSwitch)
+	}
+	home := ui.NewTester(idleUI.View, 980, 660)
+	if !home.HasText("开机并部署") || !home.HasText("自动同步到 CC Switch") {
+		t.Fatalf("missing deployment controls: %v", home.Texts())
+	}
+	if dir := os.Getenv("COLABTOOLS_TASKPICKER_PREVIEW_DIR"); dir != "" {
+		renderPNG(t, idleUI.View, 980, 660, filepath.Join(dir, "qwen4.png"))
 	}
 }

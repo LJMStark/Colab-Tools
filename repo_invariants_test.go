@@ -48,7 +48,8 @@ func TestVersionAndIdentitySync(t *testing.T) {
 		t.Fatalf("CHANGELOG.md missing heading for version %q", cfg.Version)
 	}
 
-	requiredSuffixes := []string{
+	downloadBase := "https://github.com/LJMStark/Colab-Tools/releases/download/v" + cfg.Version + "/"
+	requiredAssets := []string{
 		"Colab-Tools-v" + cfg.Version + "-macOS-arm64.zip",
 		"Colab-Tools-v" + cfg.Version + "-macOS-x86_64.zip",
 		"Colab-Tools-v" + cfg.Version + "-Windows-x86_64.zip",
@@ -58,10 +59,15 @@ func TestVersionAndIdentitySync(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", readme, err)
 		}
-		text := string(body)
-		for _, want := range requiredSuffixes {
-			if !strings.Contains(text, want) {
-				t.Errorf("%s missing release asset reference %q", readme, want)
+		// A filename in an HTML comment cannot update a user's download.
+		text := regexp.MustCompile(`(?s)<!--.*?-->`).ReplaceAllString(string(body), "")
+		if !strings.Contains(text, "| v"+cfg.Version+" ") {
+			t.Errorf("%s download table must show v%s", readme, cfg.Version)
+		}
+		for _, asset := range requiredAssets {
+			url := downloadBase + asset
+			if !strings.Contains(text, "]("+url+")") {
+				t.Errorf("%s missing download link to %s", readme, url)
 			}
 		}
 	}
@@ -272,7 +278,7 @@ func TestShellScriptsParitySyntaxLFAndContracts(t *testing.T) {
 	llm := string(llmTemplate)
 	for _, want := range []string{
 		"--host 127.0.0.1",
-		`--api-key "$API_KEY"`,
+		`--api-key-file "$LOCAL_KEY_FILE"`,
 		`write_status "大模型已就绪" "在线" "${ALIAS}" "1.0" "unset"`,
 	} {
 		if !strings.Contains(llm, want) {

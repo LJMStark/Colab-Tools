@@ -14,36 +14,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// MARK: - Reusable Power-User Subpanel: Smart Strategy Protection & Custom GPU Priority
-// Embedded inside the Home options drawer.
-
-func (m *MainUI) renderSmartStrategyDetails(c *ui.Context, pal Palette, acc core.AccountProfile) {
-	isH3Orig := !acc.EnableLLMModule && acc.DeployRecipe == core.RecipeH3Video && acc.H3Variant == core.H3VariantOriginal
-	fbOn, fbRounds, fbTarget := core.EffectiveFallback(acc)
-
-	var note string
-	var noteCol ui.Color = pal.TextMuted
-	switch {
-	case acc.EnableGPUOverrides && len(acc.GPUOverrides) > 0:
-		note = fmt.Sprintf("已开启按显卡切换配置（%d 条规则），开机后将按实测显卡规格自动加载对应方案，未指定显卡沿用默认配置。", len(acc.GPUOverrides))
-		noteCol = pal.Amber
-	case isH3Orig && !fbOn:
-		note = "显存保护已开启：H3 原版 (31B) 仅抢高显存大卡，不会自动降级到 L4；如需 L4 保底自动切轻量版，可在下方「按抢到的显卡切换配置」添加规则。"
-	case isH3Orig && fbOn:
-		note = fmt.Sprintf("已允许跨模型保底：前 %d 轮主攻大卡，第 %d 轮起自动加入 %s 保底并按对应显卡规则部署。", fbRounds, fbRounds+1, fbTarget.ShortChipLabel())
-		noteCol = pal.Amber
-	case fbOn:
-		note = fmt.Sprintf("已启用安全保底：前 %d 轮主攻大卡，第 %d 轮起自动加入 %s 保底。", fbRounds, fbRounds+1, fbTarget.ShortChipLabel())
-	default:
-		note = "当前方案已按显存需求自动匹配稳妥顺位，不会误开不兼容显卡。"
-	}
-
-	ui.Row(c).FillWidth().Padding(8, 12).Radius(9).Background(pal.SubtleBg).AlignItems(ui.Center).Gap(8).Children(func() {
-		DrawPrecisionLED(c, pal.Amber, 10)
-		ui.Text(c, note).FontSize(12).TextColor(noteCol).Grow(1)
-	})
-}
-
 func (m *MainUI) renderCustomGPUStrategyDetails(c *ui.Context, pal Palette, acc core.AccountProfile) {
 	queueables := acc.EffectiveQueueableAccelerators()
 	targets := core.SanitizedQueueTargetsWithAllowed(acc.QueueTargets, queueables)
@@ -250,9 +220,9 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 	det := m.Svc.ViewState().ClientDetection
 	ids := integrations.IdentifiersForAccount(acc.ID)
 
-	SectionCard(c, pal, "编程工具接入（开机后自动安全同步，不改你原本的官方订阅）", "", func() {
+	SectionCard(c, pal, "编程工具接入", "", func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "勾选你平时用的工具，大模型开机后自动写入待机渠道（写前 0600 备份、不存明文密钥）。").FontSize(12).TextColor(pal.TextMuted).Grow(1)
+			ui.Text(c, "模型就绪后自动同步。首次同步保留当前渠道。").FontSize(12).TextColor(pal.TextMuted).Grow(1)
 			ActionBtn(c, pal, "重新检测", nil, "refresh", false, false, func() {
 				m.Svc.RefreshClientDetection()
 				m.Svc.ShowToast("已完成本机编程工具探测")
@@ -260,7 +230,7 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 		})
 
 		m.renderClientSyncRow(c, pal, acc, rt, "CC Switch",
-			"写入独立待机渠道，不影响你当前激活的官方订阅", false,
+			"自动填入地址、密钥和模型。启用后 Claude Code 会切到此渠道。", false,
 			det.CCSwitchInstalled, rt.CCSwitchSynced, acc.AutoSyncCCSwitch,
 			func(cp *core.AccountProfile, v bool) { cp.AutoSyncCCSwitch = v },
 		)
@@ -268,12 +238,15 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 		if acc.AutoSyncCCSwitch {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 				ui.Text(c, "渠道名称").FontSize(12.5).TextColor(pal.TextMuted)
-				ui.TextInput(c, &m.CCSwitchNameDraft).Width(260).Placeholder("Colab Qwen3.8-27B")
+				ui.TextInput(c, &m.CCSwitchNameDraft).Width(260).Placeholder("Qwen4 35B 无审查 (Colab)")
 				SmallActionButton(c, pal, "保存", nil, false, func() {
 					if name := strings.TrimSpace(m.CCSwitchNameDraft); name != "" {
 						m.updateAccount(acc, func(cp *core.AccountProfile) { cp.CCSwitchName = name })
 						m.Svc.ShowToast("已保存渠道名称")
 					}
+				})
+				SmallActionButton(c, pal, "启用 CC Switch", &pal.Sky, rt.PublicURL == "" || !rt.ServerHealthy || rt.DeployRunning, func() {
+					go m.Svc.ActivateCCSwitchNow(acc.ID)
 				})
 			})
 		}
@@ -312,7 +285,7 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 			})
 		})
 
-		online := rt.PublicURL != ""
+		online := rt.PublicURL != "" && rt.LLMKeyURL == rt.PublicURL
 		displayURL := rt.PublicURL
 		if displayURL == "" {
 			displayURL = "https://<your-colab-endpoint>.trycloudflare.com"
@@ -339,7 +312,7 @@ func (m *MainUI) renderIntegrationsPanel(c *ui.Context, pal Palette, acc core.Ac
 			SmallActionButton(c, pal, "复制含真实密钥", &pal.Amber, !online, func() {
 				key, _ := m.Svc.Vault.LoadLLMAPIKey(acc.ID)
 				if key == "" {
-					m.Svc.ShowToast("当前账号尚未拉取到真实 API Key")
+					m.Svc.ShowProblem("暂时无法复制密钥", "请等模型就绪，再尝试复制。")
 					return
 				}
 				raw := integrations.ExportEnvSnippet(m.SelectedCopyProto, rt.PublicURL, rt.ModelAlias, key, ids.EnvKey, true)
@@ -473,25 +446,21 @@ func (m *MainUI) renderEmbeddedOAuthBinder(c *ui.Context, pal Palette, onSuccess
 	m.formMu.Unlock()
 
 	ui.Column(c).FillWidth().Gap(12).Children(func() {
-		ui.Column(c).FillWidth().Padding(10, 12).Radius(10).
-			Background(pal.RecessedBg).
-			Border(1, pal.RecessedBorder).
-			Gap(5).Children(func() {
-			ui.Text(c, "Google 官方账号授权（3 步完成，绑定后自动识别点数与可用显卡）").FontSize(12.5).FontWeight(600).TextColor(pal.TextPrimary)
-			ui.Text(c, "第 1 步：点击下方「打开浏览器完成 Google 官方授权」，将自动拉起浏览器登录页。").FontSize(12).TextColor(pal.TextMuted)
-			ui.Text(c, "第 2 步：选择要绑定的 Google Colab 账号并点击「允许」，复制网页最终给出的授权码。").FontSize(12).TextColor(pal.TextMuted)
-			ui.Text(c, "第 3 步：把授权码粘贴到下方输入框，点击「完成绑定」即可，无需手选订阅档位。").FontSize(12).TextColor(pal.TextMuted)
-		})
-
-		labeledRow(c, pal, "账号备注名", 90, 13, 12, func() {
-			ui.TextInput(c, &m.NewAccName).Placeholder("例如：主号 / AI Pro（可留空自动用邮箱前缀）").Grow(1)
-		})
-
+		authorize := "打开 Google 授权页"
+		if authURL == "" {
+			ui.Text(c, "第 1 步  在浏览器中登录 Google。绑定后自动识别点数和可用显卡。").FontSize(13.5).TextColor(pal.TextMuted)
+		} else {
+			authorize = "重新授权"
+			ui.Text(c, "第 2 步  核对浏览器中的账号，点「允许」，复制网页给出的授权码。").FontSize(13.5).TextColor(pal.TextPrimary)
+		}
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			PillButton(c, pal, "打开浏览器完成 Google 官方授权", true, working || !cliReady, func() {
+			PillButton(c, pal, authorize, authURL == "", working || !cliReady, func() {
 				m.runOAuthTask(func() (func(), error) {
 					u, err := m.Svc.BeginOAuthFlow()
-					return func() { m.NewAccAuthURL = u }, err
+					return func() {
+						m.NewAccAuthURL = u
+						m.NewAccAuthCode = ""
+					}, err
 				}, func(err error) {
 					if err == nil {
 						m.Svc.ShowToast("已打开浏览器，授权后请复制授权码粘贴到下方")
@@ -502,13 +471,20 @@ func (m *MainUI) renderEmbeddedOAuthBinder(c *ui.Context, pal Palette, onSuccess
 			})
 			if authURL != "" {
 				SmallActionButton(c, pal, "复制授权链接", nil, false, func() {
-					m.Svc.CopyToClipboard(authURL, "Google OAuth2 链接")
+					m.Svc.CopyToClipboard(authURL, "Google 授权链接")
 				})
 			}
 		})
 
+		if errText != "" {
+			ui.Text(c, errText).FontSize(12).TextColor(pal.Coral)
+		}
+		if authURL == "" {
+			return
+		}
+		ui.Text(c, "第 3 步  粘贴授权码，点「完成绑定」。").FontSize(13.5).TextColor(pal.TextPrimary)
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.TextInput(c, &m.NewAccAuthCode).Placeholder("粘贴第 2 步复制的 Google 授权码").Grow(1)
+			ui.TextInput(c, &m.NewAccAuthCode).Placeholder("粘贴 Google 授权码").Grow(1)
 			PillButton(c, pal, "完成绑定", true, working || strings.TrimSpace(m.NewAccAuthCode) == "", func() {
 				name, code := m.NewAccName, m.NewAccAuthCode
 				m.runOAuthTask(func() (func(), error) {
@@ -528,10 +504,9 @@ func (m *MainUI) renderEmbeddedOAuthBinder(c *ui.Context, pal Palette, onSuccess
 				})
 			})
 		})
-
-		if errText != "" {
-			ui.Text(c, "⚠ "+errText).FontSize(12).TextColor(pal.Coral)
-		}
+		labeledRow(c, pal, "账号备注名", 90, 13, 12, func() {
+			ui.TextInput(c, &m.NewAccName).Placeholder("可选，留空使用邮箱前缀").Grow(1)
+		})
 	})
 }
 
@@ -554,7 +529,7 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 			if ui.Switch(c, &openAtLogin).Clicked() {
 				if mygo.App.IsReady() {
 					if err := mygo.App.SetOpenAtLogin(openAtLogin); err != nil {
-						m.Svc.ShowToast("设置开机自启失败：" + err.Error())
+						m.Svc.ShowProblemWithDetail("未能设置开机自启", "请检查系统的登录项设置，再尝试修改。", err.Error())
 					} else {
 						m.Svc.ShowToast("已更新开机自启设置")
 					}
@@ -670,6 +645,17 @@ func (m *MainUI) renderSettingsPage(c *ui.Context, pal Palette) {
 				labeledRow(c, pal, "Drive 模型目录", 96, 12.5, 10, func() {
 					ui.TextInput(c, &m.DriveModelsDraft).Placeholder("/content/drive/MyDrive/ColabTools/models（留空使用默认）").Grow(1)
 				})
+
+				if acc.DeployRecipe.IsVideoComfy() && !acc.EnableLLMModule && acc.UseGoogleDrive {
+					settingSwitchRow(c, pal,
+						"把工作流用到的原图备份到 Google Drive",
+						"下次部署生效。只备份已保存工作流中「加载图像」选用的图片，换机时从 ColabTools/inputs 恢复。",
+						12.5, 500, 11.5, 10, true, acc.BackupWorkflowInputs,
+						func(v bool) {
+							m.updateAccount(acc, func(cp *core.AccountProfile) { cp.BackupWorkflowInputs = v })
+						},
+					)
+				}
 
 				settingSwitchRow(c, pal,
 					"换机自动恢复自定义节点快照",

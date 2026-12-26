@@ -18,7 +18,9 @@ type PopoverUI struct {
 	OnOpenOnboarding func()
 	OnRequestStop    func(accountID string)
 	OnRequestStopAll func()
+	OnProblemAction  func(app.Problem)
 	OnQuit           func()
+	feedback         feedbackView
 }
 
 func NewPopoverUI(svc *app.Service) *PopoverUI {
@@ -40,7 +42,8 @@ func (p *PopoverUI) requestStop(accountID string) {
 }
 
 func (p *PopoverUI) View(c *ui.Context) {
-	pal := resolveThemePalette(c, p.ForceTheme, p.Svc.ViewState().ThemePreference)
+	vs := p.Svc.ViewState()
+	pal := resolveThemePalette(c, p.ForceTheme, vs.ThemePreference)
 
 	ApplyWindowBackdrop(c, ui.Column(c).Fill(), pal).Children(func() {
 		p.renderHeader(c, pal)
@@ -79,6 +82,14 @@ func (p *PopoverUI) View(c *ui.Context) {
 		ui.Box(c).FillWidth().Height(1).Background(pal.RowDivider)
 		p.renderFooter(c, pal)
 	})
+	if vs.ProblemCount > 0 && p.Svc.CurrentActionPrompt() == nil {
+		p.feedback.render(c, pal, p.Svc, vs, true, func(problem app.Problem) {
+			if p.OnProblemAction != nil {
+				p.OnProblemAction(problem)
+			}
+			p.openMain(app.SectionHome)
+		})
+	}
 }
 
 func (p *PopoverUI) renderHeader(c *ui.Context, pal Palette) {
@@ -94,7 +105,10 @@ func (p *PopoverUI) renderHeader(c *ui.Context, pal Palette) {
 			dotCol = pal.Emerald
 			sessRecipe, sessVariant, sessKind, sessLLM := rt.EffectiveSessionState(acc)
 			if sessLLM {
-				pill = fmt.Sprintf("%s · %dK", rt.ShortGPUName(), rt.ContextLimit/1024)
+				pill = rt.ShortGPUName() + " · 大模型"
+				if rt.ContextLimit > 0 {
+					pill = fmt.Sprintf("%s · %dK", rt.ShortGPUName(), rt.ContextLimit/1024)
+				}
 			} else if sessRecipe == core.RecipeH3Video {
 				shortV := "H3 Flash"
 				switch sessVariant {
@@ -206,6 +220,11 @@ func (p *PopoverUI) renderMultiOverview(c *ui.Context, pal Palette, accounts []c
 					SmallActionButton(c, pal, "取消", &pal.Coral, false, func() {
 						p.Svc.CancelQueue(acc.ID)
 					})
+				} else if needsStatusCheck(rt) {
+					SmallActionButton(c, pal, "查看", &pal.Amber, false, func() {
+						p.Svc.SelectAccount(acc.ID)
+						p.openMain(app.SectionHome)
+					})
 				} else {
 					SmallActionButton(c, pal, "启", nil, !cliReady, func() {
 						p.Svc.DeployNow(acc.ID)
@@ -247,6 +266,8 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 			SmallActionButton(c, pal, "取消排队", &pal.Coral, false, func() {
 				p.Svc.CancelQueue(acc.ID)
 			})
+		} else if needsStatusCheck(rt) {
+			SmallActionButton(c, pal, "查看状态", &pal.Amber, false, func() { p.openMain(app.SectionHome) })
 		} else {
 			PrimaryBtn(c, pal, "一键开机", "play", false, !p.Svc.ViewState().CLIInstalled, func() {
 				p.Svc.DeployNow(acc.ID)
@@ -310,7 +331,9 @@ func (p *PopoverUI) renderSingleDetail(c *ui.Context, pal Palette, acc core.Acco
 	} else {
 		rateSummary := "已关机 · 0.00 CU/h"
 		rateColor := pal.TextMuted
-		if rt.LastUsageFetchAt == nil && rt.CURatePerHour == 0 {
+		if needsStatusCheck(rt) {
+			rateSummary, rateColor = "暂时无法确认计费状态", pal.Amber
+		} else if rt.LastUsageFetchAt == nil && rt.CURatePerHour == 0 {
 			rateSummary = "正在读取点数与状态…"
 		} else if rt.CURatePerHour > 0 {
 			rateSummary = fmt.Sprintf("有其他会话计费 · %.2f CU/h", rt.CURatePerHour)

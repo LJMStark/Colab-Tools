@@ -502,6 +502,7 @@ func BuildDeployEnv(acc AccountProfile) (map[string]string, error) {
 		"DRIVE_OUTPUT_DIR":              acc.DriveOutputDir,
 		"DRIVE_WHEELS_DIR":              "/content/drive/MyDrive/ColabTools/wheels",
 		"CACHE_BASE_TO_DRIVE":           bool01(acc.UseGoogleDrive),
+		"BACKUP_WORKFLOW_INPUTS":        bool01(acc.BackupWorkflowInputs && acc.DeployRecipe.IsVideoComfy() && !acc.EnableLLMModule),
 		"RESTORE_CUSTOM_NODES_SNAPSHOT": bool01(acc.RestoreCustomNodesSnapshot),
 		"IDLE_AUTO_STOP_MINUTES":        fmt.Sprintf("%d", cloudIdleStop),
 	}
@@ -525,22 +526,34 @@ func BuildDeployEnv(acc AccountProfile) (map[string]string, error) {
 }
 
 const (
-	LLMPresetDefault14B = "qwen2.5-14b"
-	LLMPresetCoder14B   = "qwen2.5-coder-14b"
-	LLMPresetCoder32B   = "qwen2.5-coder-32b"
-	LLMPresetQwen3_32B  = "qwen3-32b"
-	LLMPresetCustom     = "custom"
+	LLMPresetQwen4Uncensored = "qwen4-35b-uncensored"
+	LLMPresetDefault14B      = "qwen2.5-14b"
+	LLMPresetCoder14B        = "qwen2.5-coder-14b"
+	LLMPresetCoder32B        = "qwen2.5-coder-32b"
+	LLMPresetQwen3_32B       = "qwen3-32b"
+	LLMPresetCustom          = "custom"
 )
 
 type LLMPresetSpec struct {
-	ID         string
-	Label      string
-	Subtitle   string
-	HFRepo     string
-	ModelAlias string
+	ID            string
+	Label         string
+	Subtitle      string
+	HFRepo        string
+	ModelAlias    string
+	SamplingArgs  string
+	UseRepairLoRA bool
 }
 
 var AllLLMPresets = []LLMPresetSpec{
+	{
+		ID:            LLMPresetQwen4Uncensored,
+		Label:         "Qwen4 35B 无审查",
+		Subtitle:      "按显存自动选模型精度和上下文",
+		HFRepo:        "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+		ModelAlias:    "qwen4-35b-uncensored",
+		SamplingArgs:  "--temp 0.7 --top-p 0.9 --top-k 20 --min-p 0 --repeat-penalty 1 --reasoning-effort high",
+		UseRepairLoRA: true,
+	},
 	{
 		ID:         LLMPresetCoder14B,
 		Label:      "Qwen2.5-Coder 14B",
@@ -564,7 +577,7 @@ var AllLLMPresets = []LLMPresetSpec{
 	},
 	{
 		ID:         LLMPresetDefault14B,
-		Label:      "Qwen2.5 14B (默认)",
+		Label:      "Qwen2.5 14B",
 		Subtitle:   "通用对话 14B · 省显存",
 		HFRepo:     "bartowski/Qwen2.5-14B-Instruct-GGUF",
 		ModelAlias: "qwen2.5-14b",
@@ -625,7 +638,11 @@ func BuildLLMDeployEnv(acc AccountProfile) map[string]string {
 		"WORKLOAD_KIND":    string(WorkloadLLM),
 		"USE_GOOGLE_DRIVE": bool01(acc.UseGoogleDrive),
 	}
-	repo, alias, file, ctx := EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
+	presetID := strings.TrimSpace(acc.LLMPreset)
+	if presetID == "" && strings.TrimSpace(acc.LLMHFRepo) == "" {
+		presetID = LLMPresetDefault14B
+	}
+	repo, alias, file, ctx := EffectiveLLMConfig(presetID, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
 	if repo != "" {
 		env["HF_REPO"] = repo
 	}
@@ -637,6 +654,14 @@ func BuildLLMDeployEnv(acc AccountProfile) map[string]string {
 	}
 	if ctx > 0 {
 		env["FORCE_CTX"] = fmt.Sprintf("%d:q8_0 %d:q4_0", ctx, ctx)
+	}
+	if spec, ok := LookupLLMPreset(presetID); ok {
+		if spec.SamplingArgs != "" {
+			env["SAMPLING_ARGS"] = spec.SamplingArgs
+		}
+		if spec.UseRepairLoRA {
+			env["AUTO_REPAIR_LORA"] = "1"
+		}
 	}
 	return env
 }
@@ -1027,22 +1052,50 @@ func EffectiveGPUPlanSummary(acc AccountProfile) string {
 	return fmt.Sprintf("%s（%s）", acc.GPUStrategy.DisplayName(), QueueTargetsSummary(targets))
 }
 
+type HardwareConflict struct {
+	Title, Message string
+	Resolution     HardwareResolution
+}
+
+type HardwareResolution int
+
+const (
+	CheckQuota HardwareResolution = iota
+	ChooseTargetGPU
+	ChooseCompatiblePlan
+)
+
+func (h *HardwareConflict) Error() string { return h.Title + "。" + h.Message }
+
 // CheckTaskHardwareCompatibility blocks starting a billable GPU when the user's selected task/custom targets
 // have no valid intersection with the account's eligible hardware pool.
-func CheckTaskHardwareCompatibility(acc AccountProfile) error {
+func CheckTaskHardwareCompatibility(acc AccountProfile) *HardwareConflict {
 	allowed := acc.EffectiveQueueableAccelerators()
 	if len(allowed) == 0 {
-		return fmt.Errorf("当前账号暂无可用加速卡配额，请先在菜单栏刷新账号状态或在 Colab 网页核对订阅")
+		return &HardwareConflict{
+			Title: "当前账号暂无可用显卡", Resolution: CheckQuota,
+			Message: "本次未开机，不扣点。请刷新账号状态，或到 Colab 网页核对可用额度。",
+		}
 	}
 	if acc.GPUStrategy == GPUStrategyCustom {
 		if !slices.ContainsFunc(acc.expandedQueueTargets(), func(o AcceleratorOption) bool { return slices.Contains(allowed, o) }) {
-			return fmt.Errorf("你自定义的显卡顺位与当前账号可用显卡（%s）没有交集，请先到「调整策略与进阶选项」重新勾选", acc.EligibleCardsSummary())
+			return &HardwareConflict{
+				Title: "这个账号无法申请所选显卡", Resolution: ChooseTargetGPU,
+				Message: fmt.Sprintf("本次未开机，不扣点。\n请在「调整设置」的「自定义顺序」里选择可用显卡（%s）。", acc.EligibleCardsSummary()),
+			}
 		}
 		return nil
 	}
 	if isH3VideoRecipe(acc) && acc.H3Variant == H3VariantOriginal && !acc.AllowCrossModelFallback {
 		if !slices.ContainsFunc(allowed, func(o AcceleratorOption) bool { return IsProfileCompatibleWithAccelerator(acc, o) }) {
-			return fmt.Errorf("H3 原版 (31B) 需要 A100/G4/H100 级别大显存，当前账号可用显卡（%s）无法直接运行；请改选「H3 Flash 极速版」「轻量 GGUF」或在策略里开启按显卡切换配置", acc.EligibleCardsSummary())
+			suggestion := "建议选 H3 Flash 或轻量 GGUF。"
+			if slices.Contains(allowed, AccT4) && !slices.Contains(allowed, AccL4) && !slices.Contains(allowed, AccA100Std) {
+				suggestion = "建议选「轻量 GGUF」。"
+			}
+			return &HardwareConflict{
+				Title: "当前显卡无法运行 H3 原版 (31B)", Resolution: ChooseCompatiblePlan,
+				Message: fmt.Sprintf("本次未开机，不扣点。\n可用 %s。%s", acc.EligibleCardsSummary(), suggestion),
+			}
 		}
 	}
 	return nil
@@ -1182,6 +1235,7 @@ type AccountProfile struct {
 	H3CustomHFFiles            string       `json:"h3CustomHFFiles,omitempty"`
 	H3DriveOnly                bool         `json:"h3DriveOnly,omitempty"`
 	UseGoogleDrive             bool         `json:"useGoogleDrive"`
+	BackupWorkflowInputs       bool         `json:"backupWorkflowInputs,omitempty"`
 	DriveModelsDir             string       `json:"driveModelsDir,omitempty"`
 	DriveOutputDir             string       `json:"driveOutputDir,omitempty"`
 	RestoreCustomNodesSnapshot bool         `json:"restoreCustomNodesSnapshot,omitempty"`
@@ -1248,6 +1302,7 @@ func NewDefaultAccountProfile(name, email string, tier SubscriptionTier, authMod
 		H3Variant:                  H3VariantFlash,
 		H3GGUFQuant:                "Q4_K_M",
 		UseGoogleDrive:             true,
+		BackupWorkflowInputs:       false,
 		DriveModelsDir:             "",
 		DriveOutputDir:             "/content/drive/MyDrive/ColabTools/outputs",
 		RestoreCustomNodesSnapshot: false,
@@ -1392,6 +1447,9 @@ func (a *AccountProfile) Sanitize() {
 		}
 	}
 	sanitizeH3Fields(&a.H3Variant, &a.H3GGUFQuant)
+	if !a.UseGoogleDrive {
+		a.BackupWorkflowInputs = false
+	}
 	if a.DriveModelsDir != "" {
 		a.DriveModelsDir = SanitizeDriveSubpath(a.DriveModelsDir, "")
 	}
@@ -1585,6 +1643,7 @@ func normalizeLegacySettingsJSON(raw []byte) ([]byte, bool, error) {
 					m["useGoogleDrive"] = true
 				}
 			}
+			m["backupWorkflowInputs"], _ = m["backupWorkflowInputs"].(bool)
 			if _, exists := m["queuePersistentMaxHours"]; !exists {
 				m["queuePersistentMaxHours"] = QueuePersistentDefaultHours
 			}
@@ -1746,6 +1805,8 @@ type UserActionPrompt struct {
 	CancelLabel         string
 	TargetRecipe        DeployRecipe
 	TargetH3Variant     H3Variant
+	TargetLLMPreset     string
+	TargetAutoCCSwitch  bool
 	HasDownloadableTemp bool
 }
 
@@ -1830,6 +1891,7 @@ type AccountRuntimeState struct {
 	KVQuant             string
 	PublicURL           string
 	LLMURLBoundEndpoint string
+	LLMKeyURL           string // Runtime-only binding. A new tunnel must fetch its own key.
 	DisplayUIURL        string
 	ServerHealthy       bool
 
@@ -1855,6 +1917,8 @@ type AccountRuntimeState struct {
 	RenderedVideoCount             int
 	SessionNewVideoCount           int
 	SessionOutputs                 []SessionVideoOutput
+	H3Workflow                     H3WorkflowTarget
+	VideoResult                    *VideoResult
 	DownloadingOutput              bool
 	SessionIsVideoComfy            bool
 	SessionLocked                  bool
@@ -1912,7 +1976,7 @@ type AccountRuntimeState struct {
 	PendingProvisionNote  string
 	LastError             string
 	LastErrorTitle        string
-	LastErrorAction       string // "", "retry", "stop_existing", "reauth", "clear_cooldown", "reconcile"
+	LastErrorAction       string // "retry" alone offers another provisioning attempt.
 	LastErrorRaw          string
 
 	// In-memory runtime ledger for current active session & last allocation
@@ -1935,9 +1999,6 @@ type AccountRuntimeState struct {
 func NewAccountRuntimeState() AccountRuntimeState {
 	return AccountRuntimeState{
 		Phase:        InstancePhase{Kind: PhaseOffline},
-		ModelAlias:   "qwen3.8-27b-uncensored",
-		ContextLimit: 262144,
-		KVQuant:      "q4_0",
 		LastTaskID:   -1,
 		LastActiveAt: time.Now(),
 	}
@@ -1991,6 +2052,13 @@ func (rt AccountRuntimeState) EffectiveSessionIdleTimeout(acc AccountProfile) in
 func (rt AccountRuntimeState) EffectiveSessionTaskLabel(acc AccountProfile) string {
 	recipe, variant, _, isLLM := rt.EffectiveSessionState(acc)
 	if isLLM || recipe == RecipeLLMProxy {
+		eff := SessionEffectiveProfile(acc, rt)
+		if spec, ok := LookupLLMPreset(eff.LLMPreset); ok {
+			return spec.Label
+		}
+		if _, alias, _, _ := EffectiveLLMConfig(eff.LLMPreset, eff.LLMHFRepo, eff.LLMModelAlias, eff.LLMModelFile, eff.LLMContextSize); alias != "" {
+			return alias
+		}
 		return RecipeLLMProxy.DisplayName()
 	}
 	if recipe == RecipeH3Video {
@@ -2014,6 +2082,9 @@ func (rt AccountRuntimeState) HasPendingModeSwitch(acc AccountProfile) bool {
 	if rt.SessionRecipe == RecipeH3Video && rt.SessionH3Variant != target.H3Variant {
 		return true
 	}
+	if (rt.SessionRecipe == RecipeLLMProxy || rt.SessionEnableLLM) && rt.SessionLLMPreset != target.LLMPreset {
+		return true
+	}
 	return false
 }
 
@@ -2033,6 +2104,26 @@ func (rt AccountRuntimeState) IsTempOutputActive(acc AccountProfile) bool {
 		return true
 	}
 	return rt.DriveMountedKnown && !rt.DriveActuallyMounted
+}
+
+// TemporaryVideoCount returns -1 if there may be temporary clips but the count is unknown.
+func (rt AccountRuntimeState) TemporaryVideoCount(acc AccountProfile) int {
+	if rt.TempOutputScanKnown || rt.TempOutputVideos != 0 {
+		return rt.TempOutputVideos
+	}
+	if !rt.IsTempOutputActive(acc) {
+		return 0
+	}
+	n := max(rt.SessionNewVideoCount, len(rt.SessionOutputs))
+	for _, out := range rt.SessionOutputs {
+		if out.SavedToDrive {
+			n--
+		}
+	}
+	if n > 0 && rt.EffectiveOutputDir != "/content/output" && rt.EffectiveOutputDir != "/content/ComfyUI/output" {
+		return -1
+	}
+	return n
 }
 
 func (rt AccountRuntimeState) RemainingTempGuardGraceSeconds(now time.Time) int {

@@ -25,7 +25,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const AppVersion = "0.3.36"
+const AppVersion = "0.3.37"
 
 var errSSHTunnelStarting = errors.New("本机加密通道正在建立中，请稍候")
 
@@ -75,6 +75,8 @@ type ViewStateSnapshot struct {
 	CLIInstallLogs         []string
 	CLIInstallError        string
 	ToastMessage           string
+	Problem                Problem
+	ProblemCount           int
 	EnvReport              doctor.Report
 	ClientDetection        integrations.DetectionSnapshot
 }
@@ -90,7 +92,8 @@ type queueHandle struct {
 }
 
 type Service struct {
-	mu sync.RWMutex
+	mu         sync.RWMutex
+	modelKeyMu sync.Mutex
 
 	Settings        core.AppSettings
 	Runtime         map[string]core.AccountRuntimeState
@@ -112,6 +115,8 @@ type Service struct {
 
 	ToastMessage string
 	toastTimer   *time.Timer
+	problems     []Problem
+	problemSeq   uint64
 
 	AvailableUpdate        *updater.ReleaseInfo
 	UpdateChecking         bool
@@ -305,11 +310,11 @@ func NewService(skipBootstrap bool) *Service {
 			}
 			var pendingTitle, pendingNote string
 			if s.pendingCorrupt {
-				pendingTitle = "开机防重记录异常，需先核对云端状态"
-				pendingNote = "上次开机防重记录文件损坏，为防止重复开卡请先点「立即核对状态」确认云端状态。"
+				pendingTitle = "请先确认云端是否已开机"
+				pendingNote = "上次开机记录读取异常。为防重复开机扣费，请先点「确认状态」。"
 			} else if pending, ok := s.pendingProvisions[acc.ID]; ok {
-				pendingTitle = "上次开机申请结果待核实"
-				pendingNote = fmt.Sprintf("检测到上次退出前有未确认结果的 %s 开机申请，正在只读核实是否已开机…", nonEmptyOrDefault(pending.TargetDisplay, "云端显卡"))
+				pendingTitle = "正在确认上次是否已开机"
+				pendingNote = fmt.Sprintf("上次退出前有 %s 申请未确认结果，正在检查云端状态…", nonEmptyOrDefault(pending.TargetDisplay, "云端显卡"))
 			}
 			if pendingNote != "" {
 				rt.PendingProvisionCheck = true
@@ -386,8 +391,8 @@ func (s *Service) findAccountIndexLocked(id string) int {
 }
 
 func (s *Service) ensureRuntimeLocked(accountID string) core.AccountRuntimeState {
-	rt := s.Runtime[accountID]
-	if rt.ContextLimit == 0 {
+	rt, ok := s.Runtime[accountID]
+	if !ok {
 		return core.NewAccountRuntimeState()
 	}
 	return rt
@@ -423,7 +428,7 @@ func (s *Service) commitSnapshotHistory(acc core.AccountProfile, closedRec, next
 		s.recordHistory(*closedRec)
 		if notifyExternalStop && (closedRec.ShutdownReason == core.ShutdownExternalOrLost || closedRec.ShutdownReason == core.ShutdownCapReached) {
 			hwLbl := nonEmptyOrDefault(closedRec.Hardware, "云端机器")
-			s.SendNotification("云端机器已被 Google 回收停机", fmt.Sprintf("%s 的 %s 已停止运行（非本软件关机），可在「记录」查看详情", acc.DisplayName, hwLbl), true)
+			s.SendNotification("云端会话已断开", fmt.Sprintf("云端列表里已找不到 %s 的 %s。请打开 Colab 检查是否仍在计费。", acc.DisplayName, hwLbl), true)
 		}
 	}
 	if nextInFlight != nil {
@@ -483,7 +488,7 @@ func (s *Service) saveSettingsSnapshotE() error {
 
 func (s *Service) saveSettings() {
 	if err := s.saveSettingsSnapshotE(); err != nil {
-		s.ShowToast("保存配置文件失败：" + err.Error())
+		s.ShowProblemWithDetail("设置未保存到本机", "重新打开应用后，这次修改可能会丢失。请检查可用空间和文件权限后重试。", err.Error())
 	}
 }
 
@@ -581,6 +586,7 @@ func (s *Service) Shutdown() {
 		s.cliInstallCancel()
 	}
 	s.serviceClosed = true
+	s.clearToastLocked()
 	stageCancel := s.cancelStagingLocked(false)
 	ids := make([]string, 0, len(s.sshTunnels))
 	for id := range s.sshTunnels {
@@ -614,24 +620,6 @@ func (s *Service) Shutdown() {
 	}
 	s.mu.Unlock()
 	removeDirIfSet(lateStageDir)
-}
-
-func (s *Service) ShowToast(msg string) {
-	s.mu.Lock()
-	s.ToastMessage = msg
-	if s.toastTimer != nil {
-		s.toastTimer.Stop()
-	}
-	s.toastTimer = time.AfterFunc(3500*time.Millisecond, func() {
-		s.mu.Lock()
-		if s.ToastMessage == msg {
-			s.ToastMessage = ""
-		}
-		s.mu.Unlock()
-		s.notifyUI()
-	})
-	s.mu.Unlock()
-	s.notifyUI()
 }
 
 func (s *Service) CopyToClipboard(text, label string) {
@@ -773,6 +761,18 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		t := *s.LastUpdateCheckAt
 		lastCheckCopy = &t
 	}
+	var problem Problem
+	if len(s.problems) > 0 {
+		problem = s.problems[0]
+		if problem.AccountID != "" {
+			idx := s.findAccountIndexLocked(problem.AccountID)
+			if idx < 0 {
+				problem.Action = ""
+			} else if len(s.Settings.Accounts) > 1 {
+				problem.Message = "账号「" + s.Settings.Accounts[idx].DisplayName + "」\n" + problem.Message
+			}
+		}
+	}
 	return ViewStateSnapshot{
 		SelectedSection:        s.SelectedSection,
 		ShowingOnboarding:      s.ShowingOnboarding,
@@ -802,6 +802,8 @@ func (s *Service) ViewState() ViewStateSnapshot {
 		CLIInstallLogs:         slices.Clone(s.CLIInstallLogs),
 		CLIInstallError:        s.CLIInstallError,
 		ToastMessage:           s.ToastMessage,
+		Problem:                problem,
+		ProblemCount:           len(s.problems),
 		EnvReport:              s.EnvReport,
 		ClientDetection:        s.ClientDetection,
 	}
@@ -839,6 +841,7 @@ func (s *Service) StateFor(accountID string) core.AccountRuntimeState {
 	if rt, ok := s.Runtime[accountID]; ok {
 		rt.Sessions = slices.Clone(rt.Sessions)
 		rt.SessionOutputs = slices.Clone(rt.SessionOutputs)
+		rt.VideoResult = rt.VideoResult.Clone()
 		rt.GPUUtilHistory = slices.Clone(rt.GPUUtilHistory)
 		rt.VRAMHistory = slices.Clone(rt.VRAMHistory)
 		return rt
@@ -939,7 +942,7 @@ func (s *Service) RemoveAccount(accountID string) {
 	pendingCheck := rtCheck.PendingProvisionCheck || hasPendingDisk
 	s.mu.RUnlock()
 	if pendingCheck || inFlightQueue {
-		s.ShowToast("该账号仍有在途或待核实的开机申请，请先核实云端是否已开机后再移除，以免丢失凭据无法关机")
+		s.ShowProblem("暂时无法移除账号", "还有开机申请待核实。请先在 Colab 网页确认算力实例是否运行，关机后再移除账号。")
 		return
 	}
 	s.CancelQueue(accountID)

@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,45 @@ func (b *tunnelStderrBuffer) String() string {
 
 // Integrations, SSH Tunnel, Terminal & Browser Actions
 
+func (s *Service) modelKeyForConnection(acc core.AccountProfile, rt core.AccountRuntimeState) (string, error) {
+	s.modelKeyMu.Lock()
+	defer s.modelKeyMu.Unlock()
+	live := s.StateFor(acc.ID)
+	if live.PublicURL != rt.PublicURL || live.ActiveEndpoint != rt.ActiveEndpoint {
+		return "", errors.New("模型连接已更换")
+	}
+	rt = live
+	if rt.PublicURL == "" || !rt.Phase.IsRunning() || rt.ActiveEndpoint == "" || rt.LLMURLBoundEndpoint != rt.ActiveEndpoint || rt.DeployRunning || !rt.ServerHealthy {
+		return "", errors.New("模型尚未就绪")
+	}
+	if rt.LLMKeyURL == rt.PublicURL {
+		if key, err := s.Vault.LoadLLMAPIKey(acc.ID); err == nil && key != "" {
+			return key, nil
+		}
+	}
+	ctx, cancel := s.serviceContext()
+	defer cancel()
+	key := s.Engine.FetchRemoteAPIKeySafely(ctx, core.SessionEffectiveProfile(acc, rt))
+	if key == "" {
+		return "", errors.New("未能读取本次连接的密钥")
+	}
+	if cur := s.StateFor(acc.ID); cur.ActiveEndpoint != rt.ActiveEndpoint || cur.PublicURL != rt.PublicURL {
+		return "", errors.New("模型连接已更换")
+	}
+	if err := s.Vault.SaveLLMAPIKey(acc.ID, key); err != nil {
+		return "", err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.Runtime[acc.ID]
+	if cur.ActiveEndpoint != rt.ActiveEndpoint || cur.PublicURL != rt.PublicURL {
+		return "", errors.New("模型连接已更换")
+	}
+	cur.LLMKeyURL = rt.PublicURL
+	s.Runtime[acc.ID] = cur
+	return key, nil
+}
+
 func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
@@ -65,21 +105,26 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 	rt := s.StateFor(accountID)
 	if rt.PublicURL == "" {
 		if !silent {
-			s.ShowToast("实例尚未提供在线公网地址，暂无法同步")
+			s.ShowProblem("暂时无法同步编程工具", "模型地址还没准备好，请等模型就绪后再同步。")
 		}
 		return
 	}
-	apiKey, keyErr := s.Vault.LoadLLMAPIKey(accountID)
+	apiKey, keyErr := s.modelKeyForConnection(acc, rt)
+	if keyErr != nil {
+		if !silent {
+			s.ShowProblem("暂时无法同步编程工具", "尚未取得当前模型的密钥，请稍后再同步。")
+		}
+		return
+	}
 	ids := integrations.IdentifiersForAccount(accountID)
 	var synced []string
 	var errs []string
+	var details []string
 	var ccSynced, ocSynced, cxSynced bool
 
 	if acc.AutoSyncCCSwitch {
-		if keyErr != nil || strings.TrimSpace(apiKey) == "" {
-			errs = append(errs, "CC Switch: 未能从凭据库读取 API 密钥")
-		} else if _, err := integrations.SyncCCSwitch(acc.CCSwitchProviderID, acc.CCSwitchName, rt.PublicURL, apiKey, rt.ModelAlias, rt.ContextLimit, rt.ShortGPUName(), acc.DisplayName, "", ""); err != nil {
-			errs = append(errs, "CC Switch: "+err.Error())
+		if _, err := integrations.SyncCCSwitch(acc.CCSwitchProviderID, acc.CCSwitchName, rt.PublicURL, apiKey, rt.ModelAlias, rt.ContextLimit, rt.ShortGPUName(), acc.DisplayName, "", ""); err != nil {
+			errs = append(errs, ccSwitchErrorMessage(err))
 		} else {
 			ccSynced = true
 			synced = append(synced, "CC Switch")
@@ -87,7 +132,8 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 	}
 	if acc.AutoSyncOpenCode {
 		if _, err := integrations.SyncOpenCode(rt.PublicURL, rt.ModelAlias, ids.OpenCodeProviderKey, ids.EnvKey, fmt.Sprintf("Colab (%s)", acc.DisplayName), "", ""); err != nil {
-			errs = append(errs, "OpenCode: "+err.Error())
+			errs = append(errs, "请检查 OpenCode 配置文件的格式和写入权限后重试。")
+			details = append(details, "OpenCode: "+err.Error())
 		} else {
 			ocSynced = true
 			synced = append(synced, "OpenCode")
@@ -95,31 +141,85 @@ func (s *Service) SyncAllEnabledClients(accountID string, silent bool) {
 	}
 	if acc.AutoSyncCodex {
 		if _, err := integrations.SyncCodexCLI(rt.PublicURL, rt.ModelAlias, ids.CodexTableKey, ids.EnvKey, fmt.Sprintf("Colab (%s)", acc.DisplayName), "", ""); err != nil {
-			errs = append(errs, "Codex: "+err.Error())
+			errs = append(errs, "请检查 Codex 配置文件的格式和写入权限后重试。")
+			details = append(details, "Codex: "+err.Error())
 		} else {
 			cxSynced = true
 			synced = append(synced, "Codex CLI")
 		}
 	}
-	if ccSynced || ocSynced || cxSynced {
-		s.mu.Lock()
-		c := s.Runtime[accountID]
-		c.CCSwitchSynced = c.CCSwitchSynced || ccSynced
-		c.OpenCodeSynced = c.OpenCodeSynced || ocSynced
-		c.CodexSynced = c.CodexSynced || cxSynced
+	s.mu.Lock()
+	if c := s.Runtime[accountID]; c.PublicURL == rt.PublicURL && c.ActiveEndpoint == rt.ActiveEndpoint {
+		c.CCSwitchSynced, c.OpenCodeSynced, c.CodexSynced = ccSynced, ocSynced, cxSynced
 		s.Runtime[accountID] = c
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 	s.notifyUI()
 	if !silent {
 		if len(errs) > 0 {
-			s.ShowToast("同步部分异常：" + strings.Join(errs, "；"))
+			s.ShowProblemWithDetail("编程工具未能全部同步", strings.Join(errs, "\n"), strings.Join(details, "\n"))
 		} else if len(synced) > 0 {
 			s.ShowToast("已安全同步至：" + strings.Join(synced, " / "))
 		} else {
-			s.ShowToast("请先在「接入工具」中开启至少一个同步目标")
+			s.ShowProblem("还没有选择同步目标", "请先在模型参数中选择至少一个编程工具。")
 		}
 	}
+}
+
+func ccSwitchErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, integrations.ErrDatabaseNotFound):
+		return "请先打开一次 CC Switch，再点「启用 CC Switch」。"
+	case errors.Is(err, integrations.ErrCCSwitchProxy):
+		return integrations.ErrCCSwitchProxy.Error()
+	case errors.Is(err, integrations.ErrMalformedConfig):
+		return "无法读取配置。请检查 CC Switch 和 Claude Code 的设置后重试。"
+	default:
+		return "CC Switch 同步失败。请检查渠道和文件权限后重试。"
+	}
+}
+
+// ActivateCCSwitchNow writes all proxy parameters into CC Switch, sets this account's provider as active,
+// and updates ~/.claude/settings.json so Claude Code / CC Switch works immediately without extra clicks.
+func (s *Service) ActivateCCSwitchNow(accountID string) {
+	acc, ok := s.accountByID(accountID)
+	if !ok {
+		return
+	}
+	if !acc.AutoSyncCCSwitch {
+		acc.AutoSyncCCSwitch = true
+		s.UpdateAccount(acc)
+	}
+	rt := s.StateFor(accountID)
+	if rt.PublicURL == "" {
+		s.ShowProblem("还不能启用 CC Switch", "请等模型就绪后再试。")
+		return
+	}
+	apiKey, keyErr := s.modelKeyForConnection(acc, rt)
+	if keyErr != nil || strings.TrimSpace(apiKey) == "" {
+		s.ShowProblem("还不能启用 CC Switch", "暂未读取到云端 API 密钥，请等模型启动完成后再试。")
+		return
+	}
+	msg, err := integrations.ActivateCCSwitch(
+		acc.CCSwitchProviderID, acc.CCSwitchName, rt.PublicURL, apiKey,
+		rt.ModelAlias, rt.ContextLimit, rt.ShortGPUName(), acc.DisplayName,
+		"", "", "",
+	)
+	if err != nil {
+		s.ShowProblem("未能启用 CC Switch", ccSwitchErrorMessage(err))
+		return
+	}
+	s.mu.Lock()
+	c := s.Runtime[accountID]
+	if c.PublicURL != rt.PublicURL || c.ActiveEndpoint != rt.ActiveEndpoint {
+		s.mu.Unlock()
+		return
+	}
+	c.CCSwitchSynced = true
+	s.Runtime[accountID] = c
+	s.mu.Unlock()
+	s.notifyUI()
+	s.ShowToast(msg)
 }
 
 func (s *Service) LaunchClaudeTerminal(accountID string) {
@@ -127,19 +227,19 @@ func (s *Service) LaunchClaudeTerminal(accountID string) {
 		return
 	}
 	rt := s.StateFor(accountID)
-	if rt.PublicURL == "" {
-		s.ShowToast("模型服务尚未在线")
+	if rt.PublicURL == "" || rt.LLMKeyURL != rt.PublicURL {
+		s.ShowProblem("模型服务尚未在线", "请等模型就绪后再打开 Claude Code。")
 		return
 	}
 	apiKey, err := s.Vault.LoadLLMAPIKey(accountID)
 	if err != nil || strings.TrimSpace(apiKey) == "" {
-		s.ShowToast("未能从系统凭据库读取 API 密钥，请先确认大模型服务已完成部署后再试")
+		s.ShowProblem("未能读取模型密钥", "请先确认模型已部署完成，再打开 Claude Code。")
 		return
 	}
 	ids := integrations.IdentifiersForAccount(accountID)
 	go func() {
 		if err := openClaudeTerminal(rt.PublicURL, rt.ModelAlias, apiKey, ids.EnvKey); err != nil {
-			s.ShowToast("没能打开 Claude 终端。这次操作不影响云端计费。请确认已在本机安装 Claude Code，再重试。")
+			s.ShowProblem("没能打开 Claude 终端", "这次操作不影响云端计费。请确认已在本机安装 Claude Code，再重试。")
 		} else {
 			s.ShowToast("已在独立终端安全拉起 Claude Code")
 		}
@@ -192,14 +292,18 @@ func isSSH429Hint(errText string) bool {
 
 func (s *Service) tryBeginRuntimeOp(
 	accountID string,
-	check func(core.AccountRuntimeState) string,
+	check func(core.AccountRuntimeState) (title, message string),
 	set func(*core.AccountRuntimeState, bool),
 ) (core.AccountRuntimeState, func(), bool) {
 	s.mu.Lock()
 	rt := s.Runtime[accountID]
-	if msg := check(rt); msg != "" {
+	if title, msg := check(rt); msg != "" {
 		s.mu.Unlock()
-		s.ShowToast(msg)
+		if title != "" {
+			s.ShowProblem(title, msg)
+		} else {
+			s.ShowToast(msg)
+		}
 		return core.AccountRuntimeState{}, nil, false
 	}
 	set(&rt, true)
@@ -224,11 +328,11 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		s.ShowToast("云端机器尚未开机，请先点击开机")
+		s.ShowProblem("暂时无法打开终端", "请先回到主页开机，等算力实例运行后再试。")
 		return
 	}
 	if rt.IsFreeRuntimeRestricted(acc) {
-		s.ShowToast("免费版不支持 SSH 终端，请点「Colab 网页」进入云端后台")
+		s.ShowProblem("免费版不支持云端终端", "请点「Colab 网页」进入云端后台。")
 		return
 	}
 
@@ -247,7 +351,7 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 			true,
 		)
 		if err != nil {
-			s.ShowToast(err.Error())
+			s.ShowProblem("未能打开云端终端", err.Error())
 			return
 		}
 	}
@@ -270,7 +374,7 @@ func (s *Service) OpenCloudTerminal(accountID string) {
 		if !reused && adcPath != "" {
 			vault.ShredAndRemove(adcPath)
 		}
-		s.ShowToast("打开云端终端失败。这次操作不影响云端计费。请检查本机终端环境，再点「云端终端」重试。")
+		s.ShowProblem("打开云端终端失败", "这次操作不影响云端计费。请检查本机终端环境，再点「云端终端」重试。")
 		return
 	}
 	if reused {
@@ -571,18 +675,42 @@ func (s *Service) ReconnectSSHTunnelSilently(accountID, expectedEndpoint string,
 
 // OpenComfyUI 一键通过本机加密 SSH 隧道直达 ComfyUI（严禁暴露无密码公网 cloudflared 链接）。
 func (s *Service) OpenComfyUI(accountID string) {
+	s.openCanvas(accountID, "", "")
+}
+
+func (s *Service) OpenH3Workflow(accountID, endpoint, id string) {
+	if endpoint == "" || id == "" {
+		s.ShowProblem("工作流尚未就绪", "请先刷新状态，再打开工作流。")
+		return
+	}
+	s.openCanvas(accountID, endpoint, id)
+}
+
+func (s *Service) openCanvas(accountID, endpoint, workflowID string) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
 	}
 
+	targetCurrent := func(st core.AccountRuntimeState) bool {
+		if endpoint == "" {
+			return true
+		}
+		return st.Phase.IsRunning() && st.ActiveEndpoint == endpoint && st.ServerHealthy &&
+			!st.DeployRunning && !st.DeployPreLaunch && !st.DeployFailed &&
+			(workflowID == "" || st.H3Workflow.ID == workflowID && st.H3Workflow.Valid())
+	}
+	const workflowChanged = "工作流或算力实例已变更，请在主页重新选择。"
 	rt, finishOpen, started := s.tryBeginRuntimeOp(
 		accountID,
-		func(st core.AccountRuntimeState) string {
-			if st.ComfyOpening {
-				return "正在为你连接 ComfyUI，请稍等几秒…"
+		func(st core.AccountRuntimeState) (string, string) {
+			if !targetCurrent(st) {
+				return "未打开工作流", workflowChanged
 			}
-			return ""
+			if st.ComfyOpening {
+				return "", "正在为你连接 ComfyUI，请稍等几秒…"
+			}
+			return "", ""
 		},
 		func(st *core.AccountRuntimeState, v bool) { st.ComfyOpening = v },
 	)
@@ -606,7 +734,7 @@ func (s *Service) OpenComfyUI(accountID string) {
 		return
 	}
 	if rt.DeployFailed {
-		s.ShowToast("上次云端部署中断，请点「查看日志」排查或点「重新部署」")
+		s.ShowProblem("上次云端部署中断", "算力实例仍在运行。请点「查看日志」排查或点「重新部署」。")
 		return
 	}
 	if !rt.ServerHealthy {
@@ -629,22 +757,32 @@ func (s *Service) OpenComfyUI(accountID string) {
 			PrimaryAction: "open_colab",
 			CancelLabel:   "关闭",
 		})
-		s.ShowToast("免费版不支持本机加密通道，请前往 Colab 网页操作")
 		return
 	}
 
+	openLocal := func(port int) {
+		addr := fmt.Sprintf("http://127.0.0.1:%d", port)
+		if current := s.StateFor(accountID); !sameSession(rt, current) || !targetCurrent(current) {
+			s.ShowProblem("未打开工作流", workflowChanged)
+			return
+		}
+		if workflowID != "" {
+			addr += "#colab-tools=" + workflowID
+		}
+		s.openURL(addr)
+	}
 	if rt.SSHTunnelActive && rt.ActiveSSHTunnelPort != nil {
 		existingPort := *rt.ActiveSSHTunnelPort
 		if probeLocalComfyHTTP(existingPort) {
-			s.openURL(fmt.Sprintf("http://127.0.0.1:%d", existingPort))
+			openLocal(existingPort)
 			return
 		}
 		s.StopSSHTunnel(accountID)
 	}
 
-	port, lastErrText, err := s.establishLocalSSHTunnelOpts(accountID, "", 0, 2, waitTimeout, retryPause, true, false)
+	port, lastErrText, err := s.establishLocalSSHTunnelOpts(accountID, endpoint, 0, 2, waitTimeout, retryPause, true, false)
 	if err == nil {
-		s.openURL(fmt.Sprintf("http://127.0.0.1:%d", port))
+		openLocal(port)
 		return
 	}
 	if errors.Is(err, errSSHTunnelStarting) {
@@ -673,7 +811,6 @@ func (s *Service) OpenComfyUI(accountID string) {
 		SecondaryLabel: "重新部署 ComfyUI",
 		CancelLabel:    "关闭",
 	})
-	s.ShowToast("本机加密通道暂未连通，已弹出处理选项")
 }
 
 func (s *Service) OpenWorkloadWebUI(accountID string) {
@@ -700,7 +837,7 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 		return
 	}
 	if !rt.Phase.IsRunning() {
-		s.ShowToast("请先开机后再打开 WebUI")
+		s.ShowProblem("暂时无法打开工作界面", "请先回到主页开机，等算力实例运行后再试。")
 		return
 	}
 	sessionRecipe, _, _, sessionEnableLLM := rt.EffectiveSessionState(acc)
@@ -709,21 +846,21 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 		return
 	}
 	if sessionEnableLLM {
-		s.ShowToast("大模型代理模式请直接使用「同步工具」或「Claude 终端」")
+		s.ShowProblem("大模型代理没有独立的工作界面", "请直接使用「同步工具」或「Claude 终端」。")
 		return
 	}
 	if rt.IsFreeRuntimeRestricted(acc) {
-		s.ShowToast("免费版不支持本机加密通道，请前往 Colab 网页操作")
+		s.ShowProblem("免费版不支持本机加密通道", "请前往 Colab 网页操作。")
 		return
 	}
 
 	_, finishOpen, started := s.tryBeginRuntimeOp(
 		accountID,
-		func(st core.AccountRuntimeState) string {
+		func(st core.AccountRuntimeState) (string, string) {
 			if st.ComfyOpening {
-				return "正在为你建立本机加密通道，请稍等几秒…"
+				return "", "正在为你建立本机加密通道，请稍等几秒…"
 			}
-			return ""
+			return "", ""
 		},
 		func(st *core.AccountRuntimeState, v bool) { st.ComfyOpening = v },
 	)
@@ -749,11 +886,11 @@ func (s *Service) OpenWorkloadWebUI(accountID string) {
 			return
 		}
 		if isSSH429Hint(errText) {
-			s.ShowToast("检测到旧 SSH 连接占坑，已清理旧连接，请稍等十几秒后再点一次「打开 WebUI」")
+			s.ShowProblem("工作界面尚未连接", "旧连接已清理。请稍等十几秒，再点一次「打开工作界面」。")
 		} else if errText != "" {
-			s.ShowToast("WebUI 本机通道暂未连通：" + errText)
+			s.ShowProblemWithDetail("工作界面尚未连接", "本机通道暂未连通，请检查云端服务是否已启动。", errText)
 		} else {
-			s.ShowToast("WebUI 本机通道暂未连通，请确认云端服务已在对应端口启动")
+			s.ShowProblem("工作界面尚未连接", "本机通道暂未连通，请确认云端服务已在对应端口启动。")
 		}
 	}()
 }
@@ -841,7 +978,7 @@ func publishUniqueTempFile(tmpPath, destDir, safeName string) (string, error) {
 	return "", errors.New("下载目录同名文件过多，请先清理后再试")
 }
 
-func (s *Service) resolveLocalDownloadDir() (string, error) {
+func (s *Service) localDownloadDir() (string, error) {
 	dir := s.downloadBaseDir
 	if strings.TrimSpace(dir) == "" {
 		downloads, err := localDownloadsDir()
@@ -849,6 +986,14 @@ func (s *Service) resolveLocalDownloadDir() (string, error) {
 			return "", err
 		}
 		dir = filepath.Join(downloads, "ColabTools")
+	}
+	return dir, nil
+}
+
+func (s *Service) resolveLocalDownloadDir() (string, error) {
+	dir, err := s.localDownloadDir()
+	if err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
@@ -876,7 +1021,7 @@ func (s *Service) PreviewLatestSessionVideo(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		s.ShowToast("机器未运行，请前往网盘或本机下载目录查看成片")
+		s.ShowProblem("算力实例已停止", "请前往网盘或本机下载目录查看成片。")
 		return
 	}
 	if len(rt.SessionOutputs) == 0 {
@@ -885,7 +1030,7 @@ func (s *Service) PreviewLatestSessionVideo(accountID string) {
 	}
 	port, err := s.ensureLocalComfyPort(accountID, acc, rt)
 	if err != nil {
-		s.ShowToast("本机加密通道暂未连通，请先点「开 ComfyUI」再试")
+		s.ShowProblem("暂时无法预览成片", "本机加密通道暂未连通。请先打开画布再试。")
 		return
 	}
 	s.openURL(buildComfyViewURL(port, rt.SessionOutputs[0]))
@@ -893,26 +1038,62 @@ func (s *Service) PreviewLatestSessionVideo(accountID string) {
 
 // DownloadLatestSessionVideo downloads the newest video produced in the current session to ~/Downloads/ColabTools/.
 func (s *Service) DownloadLatestSessionVideo(accountID string) {
-	rt := s.StateFor(accountID)
-	if len(rt.SessionOutputs) == 0 {
-		s.ShowToast("本次开机还没有可下载的新视频")
-		return
-	}
-	s.downloadSessionOutputs(accountID, []core.SessionVideoOutput{rt.SessionOutputs[0]}, false)
+	s.downloadSessionOutputs(accountID, false)
 }
 
-// DownloadAllTempVideos saves listed files, falling back to session history when the list is unavailable.
 func (s *Service) DownloadAllTempVideos(accountID string) {
+	s.downloadSessionOutputs(accountID, true)
+}
+
+func (s *Service) downloadSessionOutputs(accountID string, allTemporary bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
 	}
-	rt := s.StateFor(accountID)
-	if !rt.Phase.IsRunning() {
-		s.ShowToast("云端机器已停机，无法从临时盘下载")
+	expected := s.StateFor(accountID)
+	if !allTemporary && len(expected.SessionOutputs) == 0 {
+		s.ShowToast("本次开机还没有可下载的新视频")
+		return
+	}
+	rt, finishDownload, started := s.tryBeginRuntimeOp(
+		accountID,
+		func(st core.AccountRuntimeState) (string, string) {
+			if !sameSession(st, expected) {
+				return "未开始下载", "算力实例已更换，请重新选择要下载的成片。"
+			}
+			if !st.Phase.IsRunning() {
+				return "无法下载临时成片", "算力实例已停止或正在关机。请在记录中查看是否有保存到 Drive 或本机的成片。"
+			}
+			if st.DownloadingOutput {
+				return "", "正在下载成片到本机，请稍候…"
+			}
+			return "", ""
+		},
+		func(st *core.AccountRuntimeState, v bool) {
+			if sameSession(*st, expected) {
+				st.DownloadingOutput = v
+			}
+		},
+	)
+	if !started {
+		return
+	}
+	defer finishDownload()
+	if !allTemporary {
+		s.saveVideoFiles(acc, rt, expected.SessionOutputs[:1], false)
 		return
 	}
 	targets, listErr := s.Engine.ListRemoteTempVideos(context.Background(), acc)
+	if !s.updateVideoResult(acc, rt, func(v *core.VideoResult) {
+		v.Partial = v.Partial || listErr != nil
+		if listErr == nil || len(targets) > 0 {
+			v.TempCount = len(targets)
+			v.Outputs = mergeVideoOutputs(v.Outputs, targets, "")
+			v.ObservedCount = max(v.ObservedCount, len(v.Outputs))
+		}
+	}) {
+		return
+	}
 	if len(targets) == 0 {
 		if listErr == nil {
 			s.ShowToast("临时盘未发现成片")
@@ -923,16 +1104,13 @@ func (s *Service) DownloadAllTempVideos(accountID string) {
 				targets = append(targets, out)
 			}
 		}
-		if len(targets) == 0 && len(rt.SessionOutputs) > 0 {
-			targets = []core.SessionVideoOutput{rt.SessionOutputs[0]}
-		}
 	}
 	if len(targets) == 0 {
-		s.ShowToast("暂时无法确认临时盘有哪些成片，正在打开 ComfyUI，请在关机前手动核对并保存")
+		s.ShowProblem("无法确认临时盘有哪些成片", "正在打开 ComfyUI。请在关机前手动核对并保存成片。")
 		go s.OpenComfyUI(accountID)
 		return
 	}
-	s.downloadSessionOutputs(accountID, targets, listErr != nil)
+	s.saveVideoFiles(acc, rt, targets, listErr != nil)
 }
 
 func publishOrRemoveTempFile(tmpPath, destDir, safeName string) (string, error) {
@@ -951,7 +1129,7 @@ func downloadOutputViaHTTP(client *http.Client, port int, item core.SessionVideo
 	}
 	defer func() { _ = resp.Body.Close() }()
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || strings.Contains(ct, "text/html") {
+	if resp.StatusCode != http.StatusOK || strings.Contains(ct, "text/html") || strings.Contains(ct, "application/json") {
 		return "", fmt.Errorf("云端返回异常状态 (%d)", resp.StatusCode)
 	}
 	tmpF, err := os.CreateTemp(destDir, ".colab-dl-*.part")
@@ -998,40 +1176,19 @@ func (s *Service) downloadOutputViaCLI(acc core.AccountProfile, rt core.AccountR
 		_ = os.Remove(tmpPath)
 		return "", err
 	}
-	st, err := os.Stat(tmpPath)
-	if err != nil || st.Size() <= 0 {
+	st, err := os.Lstat(tmpPath)
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
 		_ = os.Remove(tmpPath)
 		return "", errors.New("下载文件为空")
 	}
 	return publishOrRemoveTempFile(tmpPath, destDir, safeName)
 }
 
-func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionVideoOutput, incompleteInventory bool) {
-	acc, ok := s.accountByID(accountID)
-	if !ok || len(items) == 0 {
-		return
-	}
-	rt, finishDownload, started := s.tryBeginRuntimeOp(
-		accountID,
-		func(st core.AccountRuntimeState) string {
-			if !st.Phase.IsRunning() {
-				return "云端机器已停机，无法从临时盘下载"
-			}
-			if st.DownloadingOutput {
-				return "正在下载成片到本机，请稍候…"
-			}
-			return ""
-		},
-		func(st *core.AccountRuntimeState, v bool) { st.DownloadingOutput = v },
-	)
-	if !started {
-		return
-	}
-	defer finishDownload()
-
+func (s *Service) saveVideoFiles(acc core.AccountProfile, rt core.AccountRuntimeState, items []core.SessionVideoOutput, incompleteInventory bool) {
+	accountID := acc.ID
 	destDir, err := s.resolveLocalDownloadDir()
 	if err != nil {
-		s.ShowToast("准备本机下载目录失败：" + err.Error())
+		s.ShowProblemWithDetail("无法写入下载目录", "成片还没有保存到本机。请检查下载目录的可用空间和权限，关机前重新下载。", err.Error())
 		return
 	}
 
@@ -1042,6 +1199,9 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 	var lastErr error
 
 	for _, item := range items {
+		if !sameSession(rt, s.StateFor(accountID)) {
+			return
+		}
 		safeName := sanitizeLocalOutputFilename(item.Filename)
 		if safeName == "" {
 			failedNames = append(failedNames, "无法识别文件名的成片")
@@ -1062,6 +1222,9 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 
 		// 2. Reliable fallback via official `colab download` into an exclusive 0600 temp file
 		if publishedPath == "" {
+			if !sameSession(rt, s.StateFor(accountID)) {
+				return
+			}
 			if pub, err := s.downloadOutputViaCLI(acc, rt, item, isExplicitRoot, destDir, safeName); err == nil {
 				publishedPath = pub
 			} else {
@@ -1070,32 +1233,40 @@ func (s *Service) downloadSessionOutputs(accountID string, items []core.SessionV
 		}
 
 		if publishedPath != "" {
+			if !s.updateVideoResult(acc, rt, func(v *core.VideoResult) {
+				name := filepath.Base(publishedPath)
+				if !slices.Contains(v.Downloads, name) {
+					v.Downloads = append(v.Downloads, name)
+				}
+			}) {
+				return
+			}
 			savedPaths = append(savedPaths, publishedPath)
 		} else {
 			failedNames = append(failedNames, safeName)
 		}
 	}
 
-	inventoryWarning := ""
+	retry := "请重试下载。"
 	if incompleteInventory {
-		inventoryWarning = "；暂无法确认临时盘其余成片，请在关机前重试"
+		retry = "暂无法确认临时盘其余成片，" + retry
 	}
 	if len(savedPaths) == 0 {
-		errMsg := "下载失败"
+		errMsg := ""
 		if lastErr != nil {
 			errMsg = lastErr.Error()
 		}
-		s.ShowToast("下载成片失败：" + errMsg + inventoryWarning)
+		s.ShowProblemWithDetail("成片未能下载", "暂勿关机。请先检查网络和下载目录。\n"+retry, errMsg)
 		return
 	}
 	if len(failedNames) > 0 {
-		s.ShowToast(fmt.Sprintf("仅成功保存 %d/%d 条，以下未保存：%s（暂勿关机）", len(savedPaths), len(items), strings.Join(failedNames, "、")) + inventoryWarning)
+		s.ShowProblem("部分成片未保存", fmt.Sprintf("已保存 %d/%d 条，暂勿关机。\n%s\n未保存的文件\n%s", len(savedPaths), len(items), retry, strings.Join(failedNames, "\n")))
 	} else if incompleteInventory {
-		s.ShowToast(fmt.Sprintf("已保存 %d 条", len(savedPaths)) + inventoryWarning)
+		s.ShowProblem("成片清单不完整，暂勿关机", fmt.Sprintf("已保存 %d 条。\n%s", len(savedPaths), retry))
 	} else if len(savedPaths) == 1 {
 		s.ShowToast("已下回本机：" + filepath.Base(savedPaths[0]))
 	} else {
-		s.ShowToast(fmt.Sprintf("已全部下回本机（%d/%d 条，位于 ~/Downloads/ColabTools）", len(savedPaths), len(items)))
+		s.ShowToast(fmt.Sprintf("已将清单中的 %d 份文件下载到本机", len(savedPaths)))
 	}
 	if s.revealFileFn != nil {
 		s.revealFileFn(savedPaths[0])
@@ -1135,6 +1306,10 @@ func (s *Service) OpenDriveOutputs(accountID ...string) {
 			}
 		}
 	}
+	s.openDriveSearch(queryTerm, authEmail)
+}
+
+func (s *Service) openDriveSearch(queryTerm, authEmail string) {
 	target := "https://drive.google.com/drive/search?q=" + url.QueryEscape(queryTerm)
 	if authEmail != "" {
 		target += "&authuser=" + url.QueryEscape(authEmail)

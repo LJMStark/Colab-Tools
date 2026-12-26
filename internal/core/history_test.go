@@ -467,3 +467,65 @@ func TestHistoryStoreCorruptReadOnlyPreventsOverwriteAndSchemaVersion(t *testing
 		t.Fatalf("expected exactly 1 record for deterministic ID, got %d", fixedHits)
 	}
 }
+
+func TestVideoResultSnapshotsAreIsolatedAndAccountScoped(t *testing.T) {
+	store := core.LoadHistoryStore(filepath.Join(t.TempDir(), "history.json"))
+	now := time.Now().UTC()
+	rec := core.HistoryRecord{
+		ID: "session-a", Kind: core.HistoryKindSession, AccountID: "a", Endpoint: "ep",
+		StartedAt: now.Add(-time.Minute),
+		VideoResult: &core.VideoResult{
+			Outputs:   []core.SessionVideoOutput{{Filename: "original.mp4", SavedToDrive: true}},
+			Downloads: []string{"original-2.mp4"}, ObservedCount: 3, TempCount: -1, Partial: true,
+		},
+	}
+	if err := store.UpsertInFlight(rec); err != nil {
+		t.Fatal(err)
+	}
+	rec.VideoResult.Outputs[0].Filename = "mutated.mp4"
+	rec.VideoResult.Downloads[0] = "mutated.mp4"
+	first := store.InFlightByAccount()["a"]
+	first.VideoResult.Downloads[0] = "external.mp4"
+	current := store.InFlightByAccount()["a"]
+	if current.VideoResult.Outputs[0].Filename != "original.mp4" || current.VideoResult.Downloads[0] != "original-2.mp4" {
+		t.Fatalf("in-flight aliased caller data: %+v", current.VideoResult)
+	}
+	current.EndedAt = &now
+	current.VideoResult.StopVerified = true
+	if err := store.AddRecord(current); err != nil {
+		t.Fatal(err)
+	}
+	current.VideoResult.Outputs[0].SavedToDrive = false
+	query, _ := store.Query(core.HistoryFilter{}, now)
+	query[0].VideoResult.Downloads[0] = "replaced.mp4"
+	got, ok := store.LatestVideoResult("a")
+	if !ok || !got.VideoResult.Outputs[0].SavedToDrive || got.VideoResult.Downloads[0] != "original-2.mp4" || !got.VideoResult.StopVerified || got.InFlight {
+		t.Fatalf("closed video result lost or mutable: %+v", got.VideoResult)
+	}
+	got.VideoResult.StopVerified = false
+	got, _ = store.LatestVideoResult("a")
+	if !got.VideoResult.StopVerified {
+		t.Fatal("latest query exposed the stored result")
+	}
+	for _, accountID := range []string{"b", ""} {
+		if _, ok := store.LatestVideoResult(accountID); ok {
+			t.Errorf("account %q saw another account's result", accountID)
+		}
+	}
+	newer := core.HistoryRecord{ID: "session-new", Kind: core.HistoryKindSession, AccountID: "a", Endpoint: "ep", StartedAt: now}
+	if err := store.UpsertInFlight(newer); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddRecord(current); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.LatestVideoResult("a"); ok {
+		t.Fatal("late close of an older session exposed it while a new session was running")
+	}
+	if err := store.AddRecord(newer); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.LatestVideoResult("a"); ok {
+		t.Fatal("a session without evidence borrowed an older result")
+	}
+}

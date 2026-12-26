@@ -118,7 +118,11 @@ func (s *Service) InstallColabCLIAutomatically() {
 		}
 		s.mu.Unlock()
 
-		s.ShowToast(res.Message)
+		if res.Succeeded || ctx.Err() != nil {
+			s.ShowToast(res.Message)
+		} else {
+			s.ShowProblemWithDetail("安装未完成", "本次未开机，不扣点。请检查网络后点「重新安装」。", res.Message)
+		}
 		if res.Succeeded && emptyAcc {
 			_ = s.TryImportSystemDefaultAccount()
 		}
@@ -305,7 +309,7 @@ func (s *Service) CompleteOAuthFlow(displayName string, tier core.SubscriptionTi
 	ticket := s.pendingOAuth
 	s.mu.RUnlock()
 	if ticket == nil {
-		return fmt.Errorf("请先点击「打开 Google 授权登录」获取授权码")
+		return fmt.Errorf("请先点击「打开 Google 授权页」获取授权码")
 	}
 	credJSON, err := s.Engine.CompleteOfficialOAuthFlow(context.Background(), ticket, authCode)
 	if err != nil {
@@ -369,22 +373,45 @@ func (s *Service) RefreshAllAccounts(force, silent bool) {
 	accounts := s.cloneAccountsLocked()
 	s.mu.Unlock()
 
+	updated := 0
 	for i, acc := range accounts {
 		if i > 0 {
 			time.Sleep(1500 * time.Millisecond)
 		}
-		s.RefreshAccount(acc.ID, force, silent)
+		if s.refreshAccountWithMode(acc.ID, false, silent) {
+			updated++
+		}
 	}
-	if !silent {
+	if !silent && updated == len(accounts) && updated > 0 {
 		s.ShowToast("已刷新全部账号状态")
+	} else if !silent && updated > 0 {
+		s.ShowToast(fmt.Sprintf("已更新 %d/%d 个账号，其他账号保留上次状态。", updated, len(accounts)))
 	}
 }
 
-func (s *Service) RefreshAccount(accountID string, _, _ bool) {
-	_ = s.refreshAccount(accountID, false)
+func (s *Service) RefreshAccount(accountID string, _, silent bool) {
+	_ = s.refreshAccountWithMode(accountID, false, silent)
 }
 
 func (s *Service) refreshAccount(accountID string, settleBusy bool) bool {
+	return s.refreshAccountWithMode(accountID, settleBusy, false)
+}
+
+func isRefreshAuthError(raw string) bool {
+	low := strings.ToLower(raw)
+	for _, kw := range []string{
+		"to authorize colab-cli", "could not read the oauth token", "no valid default credentials",
+		"invalid_grant", "reauthenticate", "unauthorized", "authentication failed",
+		"token has been expired", "401 ", "账号授权异常",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) refreshAccountWithMode(accountID string, settleBusy, silent bool) bool {
 	s.mu.Lock()
 	if s.refreshing[accountID] {
 		s.mu.Unlock()
@@ -420,10 +447,32 @@ func (s *Service) refreshAccount(accountID string, settleBusy bool) bool {
 	inFlight := s.inFlightForAccount(accountID)
 
 	s.mu.Lock()
+	if cur, exists := s.Runtime[accountID]; !exists || !sameSession(cur, rtInit) {
+		s.mu.Unlock()
+		return false
+	}
 	if err != nil {
 		rt := s.ensureRuntimeLocked(accountID)
 		rt.UsageFetching = false
-		rt.LastError = err.Error()
+		errRaw := strings.TrimSpace(err.Error())
+		isAuth := isRefreshAuthError(errRaw)
+		// A poll must not replace the action or diagnostics for a pending operation.
+		show := !silent || isAuth || rt.LastUsageFetchAt == nil
+		if show && !rt.PendingProvisionCheck && (rt.LastError == "" || rt.LastErrorAction == "refresh") {
+			rt.LastErrorRaw = errRaw
+			if isAuth {
+				rt.LastErrorTitle = "Google 登录已过期"
+				rt.LastError = "已有实例可能仍在计费。请重新授权后查看。"
+				rt.LastErrorAction = "reauth"
+			} else {
+				rt.LastErrorTitle = "账号状态暂未更新"
+				rt.LastError = "暂时查不到云端状态。刷新不会开机或关机。"
+				if rt.LastUsageFetchAt != nil {
+					rt.LastError = "已保留上次状态。刷新不会开机或关机。"
+				}
+				rt.LastErrorAction = "refresh"
+			}
+		}
 		s.Runtime[accountID] = rt
 		s.mu.Unlock()
 		return false

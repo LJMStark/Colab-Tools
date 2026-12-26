@@ -180,6 +180,7 @@ func main() {
 	}
 	svc.OnTrayUpdate = updateTray
 	popUI.OnOpenMain = func(sec app.MainSection) { hideFlyout(); openMainWindow(sec, false) }
+	popUI.OnProblemAction = mainUI.ResolveProblem
 	popUI.OnOpenOnboarding = func() { hideFlyout(); openOnboarding() }
 	popUI.OnRequestStop = func(accountID string) {
 		hideFlyout()

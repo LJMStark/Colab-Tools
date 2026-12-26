@@ -66,7 +66,7 @@ set -eu
 
 			svc.OpenCloudTerminal(acc.ID)
 			if tc.outcome == "refused" {
-				if !strings.Contains(svc.ViewState().ToastMessage, "打开云端终端失败") {
+				if !strings.Contains(svc.ViewState().Problem.Title, "打开云端终端失败") {
 					t.Fatal("Terminal launch failure was not reported")
 				}
 			} else {

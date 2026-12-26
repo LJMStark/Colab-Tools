@@ -899,6 +899,28 @@ done
 	}
 }
 
+func TestSessionsWithColabUpgradeNotice(t *testing.T) {
+	const notice = `[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+[colab] You can run 'colab update --install' to upgrade in place.
+[colab] Run 'uv tool install -U google-colab-cli' to update.
+[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json
+`
+	const live = "[colab-tools] ep-live | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+	for _, output := range []string{notice + live, live + notice} {
+		if items, err := colab.ParseSessionsStrict(output); err != nil || len(items) != 1 || items[0].Endpoint != "ep-live" {
+			t.Fatalf("lost active session during upgrade notice: %v, %v", items, err)
+		}
+	}
+	if items, err := colab.ParseSessionsStrict(notice + "[colab] No active sessions found on server."); err != nil || len(items) != 0 {
+		t.Fatalf("empty sessions with notice: %v, %v", items, err)
+	}
+	for _, bad := range []string{notice, "[colab] Run diagnostics", "[colab] Notice: incomplete response"} {
+		if _, err := colab.ParseSessionsStrict(bad); err == nil {
+			t.Fatalf("missing session result treated as offline: %q", bad)
+		}
+	}
+}
+
 func TestParseSessionsStrictFlushValidationAndTelemetryDriveState(t *testing.T) {
 	// 1. ParseSessionsStrict accepts empty / known empty hints / valid lines, rejects unknown garbage
 	if items, err := colab.ParseSessionsStrict(""); err != nil || len(items) != 0 {
@@ -909,6 +931,15 @@ func TestParseSessionsStrictFlushValidationAndTelemetryDriveState(t *testing.T) 
 	}
 	if items, err := colab.ParseSessionsStrict("[colab-tools] ep-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU\n"); err != nil || len(items) != 1 || items[0].Hardware != "A100" {
 		t.Fatalf("valid session line failed: items=%+v err=%v", items, err)
+	}
+	// Regression for CLI 0.8.x update notification banner polluting `colab sessions` stdout
+	withUpdateBanner := "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[colab] Run 'uv tool upgrade google-colab-cli' to update.\n0 active sessions\n"
+	if items, err := colab.ParseSessionsStrict(withUpdateBanner); err != nil || len(items) != 0 {
+		t.Fatalf("CLI update banner must be ignored cleanly, got items=%+v err=%v", items, err)
+	}
+	withUpdateAndLive := "[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\n[colab-tools] ep-live | Hardware: L4 | Shape: Standard | Variant: GPU\n"
+	if items, err := colab.ParseSessionsStrict(withUpdateAndLive); err != nil || len(items) != 1 || items[0].Endpoint != "ep-live" {
+		t.Fatalf("CLI update banner + live session failed: items=%+v err=%v", items, err)
 	}
 	for _, bad := range []string{
 		"<html><body>502 Bad Gateway</body></html>",

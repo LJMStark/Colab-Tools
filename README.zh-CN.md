@@ -4,7 +4,7 @@
 
 # Colab Tools
 
-**Colab Tools 是一款免费开源（MIT）的 Google Colab 桌面应用，支持 Windows 11 x64（WSL 2 和 Ubuntu 24.04）及 macOS 14+（Apple 芯片与 Intel）。** 应用基于 Google 官方 `google-colab-cli`（0.8.x），可一键部署 MiniMax H3 和 H3 Flash 的 ComfyUI 工作流，按顺位为可用显卡排队并自动回退，把成片备份至 Google Drive，并在空闲时自动关机以节省 Compute Units。大模型代理模式可将 Colab 上运行的模型接入本地编程工具。
+**把 Google Colab 变成你的 AI 工作站。** 在 Mac 或 Windows 上启动 ComfyUI，继续已保存的工作流，查看成片并核对关机结果。也可把 Colab 上的大模型接入本地编程工具。应用免费开源，算力由 Google 按你的账号计量。
 
 作者制作短片《剑落青岚》时，生成 18 段 H3 视频约用 **17 个计算单元（CU）**。同次手动运行中，显卡空转过夜又消耗约 **54 CU**。实际用量因显卡型号、工作流和运行时长而异。参见 [Compute Units 实测记录](docs/compute-units-benchmark.md)。
 
@@ -19,54 +19,40 @@
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
 
 <br />
-
-<table>
-  <tr>
-    <td align="center" colspan="2">
-      <img src="docs/images/preview-main-status.png" alt="Colab Tools 大屏状态页（H3 实时渲染与多账号总览）" width="840" /><br />
-      <sub><b>大屏控制台</b> · 一眼看清剩余点数、显存、GPU 负载、正在渲染几条/排队几条、已存几条成片，点一下直开 ComfyUI</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-deploy-h3.png" alt="极简主页一屏免配置开机台" width="420" /><br />
-      <sub><b>打开主页点 1 下就能跑</b> · 默认已配齐 H3 Flash 极速版 + 智能挑卡（没货自动换下张）+ Drive 存片 + 跑完 10 分钟关机</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-settings-queue.png" alt="按需展开的自定义显卡顺位与持续守候" width="420" /><br />
-      <sub><b>老手也能按需展开微调</b> · 平时折叠不打扰，需要时一键切省点模式或自定义多卡顺位、保底与 8 小时低频守候</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-onboarding.png" alt="开箱体检与一键装官方 CLI" width="420" /><br />
-      <sub><b>开箱体检一键装好环境</b> · 第一次打开自动检查电脑环境，缺官方 CLI 点一下就能装</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-dashboard.png" alt="顶部菜单栏与系统托盘伴侣" width="320" /><br />
-      <sub><b>关掉大窗就安静缩回托盘</b> · 随时瞟一眼进度和每小时扣多少点，点一下开 ComfyUI 或立刻停卡止损</sub>
-    </td>
-  </tr>
-</table>
+<img src="docs/images/preview-deploy-h3.png" alt="选择视频创作，查看本次启动计划" width="840" />
 
 </div>
 
+## 第一次生成视频
+
+1. 安装应用，按提示连接 Google 账号。算力由 Google 提供，分配付费显卡后会开始消耗计算单元（CU）。
+2. 在主页选择 **视频创作**，保留默认的 H3 Flash，点击 **启动 ComfyUI**。需要换显卡、模型或保存位置时再修改方案。
+3. 浏览器要求访问 Google Drive 时，核对账号，点击 **允许**，回到应用点击 **我已允许**。如果改用临时盘，请在关机前下载成片。持续守候时，授权页打开后 90 秒内未确认会跳过 Drive。
+4. H3 部署完成且队列为空时，应用会尝试打开匹配的工作流。第一次用时，在起步模板里替换首帧、填写提示词，再点 **运行**。如果只打开了画布，回主页看是否有 **打开起步模板**，或导入自己的工作流。打开画布不会提交生成任务。
+5. 在主页查看队列和成片。默认确认空闲 10 分钟后，应用会请求关机并复查结果。请保持电脑唤醒、应用运行。若未能确认关机，打开 Colab 的「管理会话」检查是否仍在计费。
+
+![运行中的 ComfyUI 队列与保存位置](docs/images/preview-main-status.png)
+
+## 下次继续创作
+
+在 ComfyUI 里保存工作流。连接 Drive 后，应用会把工作流备份到 `ColabTools/workflows`，下次部署时读回。主页的 **继续上次工作流** 会在新标签中打开最近保存、与当前 H3 模型匹配的文件。未保存的编辑无法恢复。部分插件可能需要重新安装。
+
+如果还想带回首帧，在启用 Drive 的视频账号下，进入 **设置 → 展开高级参数**，打开 **把工作流用到的原图备份到 Google Drive**。默认关闭，下次部署生效。仅处理已保存工作流中启用的顶层「加载图像」引用的 PNG、JPEG 和 WebP。同名文件内容不同，先改名再上传，重新选图并保存工作流。
+
+成片默认保存在 Drive 的 `ColabTools/outputs`。中途重连 Drive 不会转移已有文件。请先点 **全部下载** 取回临时成片，再重新部署以更改后续保存位置。关机后，在主页点 **查看成片**，或从 **记录** 查看每次任务中找到的文件和关机结果。如果提示清单不完整，请核对原目录。
+
+<details>
+<summary>显卡、模型和连接设置</summary>
+
+开机前点 **调整设置**，选择目标显卡、空闲关机时间和成片位置。**自定义顺序** 可以指定显卡的尝试顺序。需要持续守候或按显卡切换部署方案时，展开 **高级设置**。申请高内存 A100 并不保证得到 80 GB 显存。分配后在主页查看实际显存。
+
+视频方案包括 H3 Flash、H3 原版、轻量 GGUF、自定义 H3 和通用 ComfyUI。H3 共用约 21.5 GB 的基础权重。连接 Drive 后，应用会把需要的 H3 权重复制到算力实例的本地盘，其他模型可放在 `ColabTools/models`。应用通过官方 `google-colab-cli` 建立本机加密通道，默认端口为 `8188`，占用时会尝试其他可用端口。
+
+![选卡、空闲关机和 Drive 设置](docs/images/preview-settings-queue.png)
+
+</details>
+
 Colab Tools（`colab.tools`，开源仓库 `LJMStark/Colab-Tools`）由 LJMStark 独立维护，与 Google 无隶属关系。Google 运营 Google Colab 笔记本服务并维护官方命令行工具。CoLab Software（`colabsoftware.com`）提供 CAD 工程设计评审软件，Colab tools（`colabtools.com`）提供建筑管理软件。
-
----
-
-## 为什么需要它？（说人话版）
-
-在 Google Colab 上运行视频模型时，ComfyUI 之外还有几项工作要做：选显卡、部署环境、保存成片，以及跑完后释放算力实例。
-
-1. **已分配的付费显卡在空闲时仍可能扣点**
-   - **Colab Tools 怎么帮**。应用根据部署进度、ComfyUI 队列及可用的 GPU 和 CPU 负载信号判断空闲。默认确认空闲满 10 分钟后发起关机，并重新查询 Colab 会话列表，核实受管算力实例是否已停止。
-2. **每次换新机器都要重新装环境、写脚本、传网盘，太折腾**
-   - **Colab Tools 怎么帮**：启动脚本直接内置在软件里，开机自动送上去装。主页「当前任务」卡片通过分组菜单随选 **H3 Flash 极速版**、**H3 原版 (31B)**、**轻量 GGUF**、**大模型代理** 以及进阶的 **自定义 H3 / 通用 ComfyUI / 纯开机**；所有 H3 版本共用同一份 **21.5 GB 通用底座**，换版本不用重下；还支持「按抢到的显卡切换配置」（细分 **A100 高配 80GB** 与 **A100 标准 40GB**，按实测显存自动分流）。
-3. **直接拿软链接挂 Google Drive 读几十 GB 大模型，慢到卡死还动不动掉盘**
-   - **Colab Tools 怎么帮**：聪明分工——有 Google Drive 时，开机先把 H3 底座与主权重按需顺序拷到云端本地高速盘（并消除 HF 下载双倍占盘），你放进 `ColabTools/models/` 里的其他模型通过 `extra_model_paths.yaml` 零拷贝直挂立即可见；工作流开机从 `ColabTools/workflows/` 拷入本地高速盘，运行期加锁单向增量备份回 Drive 并在关机前冲刷落盘，同时预装官方 **ComfyUI-Manager v4** 与画布内服务端补模插件，**每生成完一条视频立刻自动写进 Drive 的 `outputs` 文件夹**。不想绑 Drive 也能直接纯云端试跑。
-4. **需要从本地浏览器打开云端 ComfyUI**
-   - **Colab Tools 怎么帮**。装好 ComfyUI 后，应用使用官方 `colab ssh --proxy-mode` 建立本机加密通道，并从浏览器打开 ComfyUI。默认使用 `127.0.0.1:8188`，端口被占用时会自动换一个可用的本机端口。Windows 和 macOS 桌面应用使用 Go 编写，界面由 GPU 渲染。
 
 ## Google Colab 关机与显卡管理方式对比
 
@@ -81,11 +67,12 @@ Colab Tools（`colab.tools`，开源仓库 `LJMStark/Colab-Tools`）由 LJMStark
 
 ---
 
-## 除了视频模型，大模型代理照样一键搞定
+## 连接本地编程工具
 
-如果你平时也会把 Colab 的 GPU 拿来跑开源大模型、代理给本机编程工具用，在主页「当前任务」卡片里点一下 **「大模型代理」** 就行：
-- **免手动传脚本开箱即用**：内置常用模型预设（**Qwen2.5-Coder 14B / 32B**、**Qwen3 32B** 或自定义 Hugging Face 仓库）与通用 `llama.cpp` 启动脚本，生成强随机 API Key 鉴权保护（如你自己在 Google Drive 放了自定义脚本，仍优先执行你的脚本）；
-- 自动探测并安全同步到 **[CC Switch](https://github.com/farion1231/cc-switch)**、**OpenCode**（`opencode.json`）与 **Codex CLI**（`config.toml`），改前自动备份、不改你原本激活的官方订阅，也不往配置文件里写明文密钥；
+在主页选择 **大模型代理**，然后选择模型。
+- **Qwen4 一键部署**。选择「Qwen4 35B 无审查」，点击「开机并部署」。内置脚本按显存选择 [AtomicChat v6](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) 的两个分片，加载 Repair LoRA 并自动调整上下文。首次下载约 24–60 GB。收到测试回复后，应用自动将地址、密钥、模型和上下文同步到 [CC Switch](https://github.com/farion1231/cc-switch)。
+- **切换 Claude Code**。首次同步会保留当前渠道。点「启用 CC Switch」后，新开的 Claude Code 会使用这个模型。若已开启 CC Switch 代理，请在其中选择同步好的渠道。应用写入前会备份配置，CC Switch 渠道和启用后的 Claude Code 设置中会保存明文密钥。
+- 其他预设包括 **Qwen2.5-Coder 14B / 32B**、**Qwen3 32B** 和自定义 GGUF 仓库。这些方案仍优先使用 Google Drive 上的自定义启动脚本。**OpenCode** 和 **Codex CLI** 通过环境变量引用密钥。
 - 一键拉起 **Claude Code**，还自带 **OpenAI (`/v1`) + Anthropic** 双协议安全复制模板，Cherry Studio、Cline、Roo Code、Cursor 都能直接贴。
 
 ---
@@ -101,17 +88,11 @@ Colab Tools（`colab.tools`，开源仓库 `LJMStark/Colab-Tools`）由 LJMStark
 
 Windows 用户打开「设置 → 系统 → 系统信息」查看系统类型。Mac 用户打开苹果菜单中的「关于本机」查看芯片。
 
-| 电脑类型 | v0.3.35 安装包 |
+| 电脑类型 | v0.3.37 安装包 |
 | --- | --- |
-| Windows 11，基于 x64 的处理器 | [下载 Windows x64 版 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-Windows-x86_64.zip) |
-| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-arm64.zip) |
-| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-x86_64.zip) |
-
-<!-- 源码构建产物文件名用于版本同步检查。Release 发布后更新上方下载链接。
-Colab-Tools-v0.3.36-Windows-x86_64.zip
-Colab-Tools-v0.3.36-macOS-arm64.zip
-Colab-Tools-v0.3.36-macOS-x86_64.zip
--->
+| Windows 11，基于 x64 的处理器 | [下载 Windows x64 版 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-Windows-x86_64.zip) |
+| 「芯片」显示 Apple M1、M2 等 M 系列型号 | [下载 Apple 芯片版 ZIP（arm64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-macOS-arm64.zip) |
+| 「处理器」显示 Intel | [下载 Intel 版 ZIP（x86_64）](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-macOS-x86_64.zip) |
 
 **Windows 安装**
 
@@ -131,7 +112,7 @@ Colab-Tools-v0.3.36-macOS-x86_64.zip
 **Mac 安装**
 
 1. 解压下载的 ZIP，把 **`Colab Tools.app`** 拖进「应用程序」后打开（后续新版本会在后台静默下载验签，就绪后点击右上角「重启以安装更新」即可无痛升级，不会关停运行中的云端机器）。
-2. 跟着 2 步开箱引导（环境体检 + 绑定账号）进入「**主页**」，默认已经选好 **H3 Flash 极速版 + 智能挑卡 + Drive 存片 + 跑完自动关机**，直接点左上角 **云端电源发光圆钮（点击开机）** 就行。
+2. 完成安装并绑定 Google 账号。新版主页点 **启动 ComfyUI**，旧版用左上角的电源按钮。
 
 > **系统弹窗提示**：开源工具使用自签发布。首次打开如遇提示，请右键应用点「打开」（或在终端执行 `xattr -cr "/Applications/Colab Tools.app"`）。
 

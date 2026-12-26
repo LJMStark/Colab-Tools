@@ -26,7 +26,15 @@ Bind your Google account in Colab Tools, choose H3 Flash on Home, and start the 
 
 ## Can I choose H3 Original, lightweight GGUF, or my own H3 weights?
 
-Colab Tools offers H3 Original, H3 Flash, lightweight GGUF, and custom H3 deployment options. Choose a workflow that fits the VRAM of an eligible GPU and the weights you plan to use. A GPU model name alone can be insufficient because Colab can assign different VRAM configurations for A100. [Deployment and GPU selection details](../README.md#why-use-colab-tools-in-plain-words).
+Colab Tools offers H3 Original, H3 Flash, lightweight GGUF, and custom H3 deployment options. Choose a workflow that fits the VRAM of an eligible GPU and the weights you plan to use. Colab can assign different VRAM configurations for A100. [Deployment and GPU selection details](../README.md#resume-a-saved-workflow).
+
+## What if I select H3 Original and my account only offers T4 and v5e-1?
+
+Colab Tools stops before requesting a runtime, so this attempt uses no compute units. The message stays open until you respond. Choose **更换方案** (Change plan), then **轻量 GGUF** for the T4. Review the plan and choose **启动 ComfyUI** when you are ready to start.
+
+## Can I reuse a workflow and its input images?
+
+Save the workflow in ComfyUI with Drive connected. On the next deployment, Home offers a shortcut when the app finds a compatible H3 file. To include images in future backups, turn on the optional input backup in advanced settings before deploying. If the canvas asks you to verify an image, select the correct file and save again before running. [Workflow and input backup](../README.md#resume-a-saved-workflow).
 
 ## Can I queue an A100 or H100 and fall back to a different GPU?
 

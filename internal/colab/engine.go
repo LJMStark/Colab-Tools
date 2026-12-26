@@ -59,6 +59,7 @@ type RemoteTelemetry struct {
 	StatusPayload      *core.WorkloadStatusPayload
 	StatusAgeSeconds   *int
 	ComfyQueue         *core.ComfyQueueSummary
+	H3Workflow         *core.H3WorkflowTarget
 	DetectedWebPort    *int
 	DeployAlive        bool
 	RenderedVideoCount int
@@ -69,7 +70,7 @@ type RemoteTelemetry struct {
 	TempOutputVideos   *int
 }
 
-var ErrSessionParseFailed = errors.New("colab sessions 输出格式异常，已保留上次状态防止误判离线")
+var ErrSessionParseFailed = errors.New("云端实例列表返回异常，已保留上次状态")
 
 type ProvisionRoundResult struct {
 	Outcome           core.ProvisionOutcome
@@ -410,6 +411,18 @@ func isExplicitEmptySessionsLine(lower string) bool {
 		containsAny(lower, "no active sessions", "no sessions", ": 0 active", "(0 active")
 }
 
+func isColabCLIBannerNoticeLine(lower string) bool {
+	if !strings.HasPrefix(lower, "[colab] ") || strings.Contains(lower, "|") {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(lower, "[colab] "))
+	return strings.HasPrefix(rest, "pruned ") ||
+		strings.HasPrefix(rest, "a new version of colab cli is available:") ||
+		rest == "you can run 'colab update --install' to upgrade in place." ||
+		(strings.HasPrefix(rest, "run '") && strings.HasSuffix(rest, "' to update.")) ||
+		strings.HasPrefix(rest, `to silence this check, set "enable_update_check": false in `)
+}
+
 func isSessionHeaderOrDecorLine(lower string) bool {
 	if lower == "" || strings.Trim(lower, "-=_ ") == "" {
 		return true
@@ -419,13 +432,14 @@ func isSessionHeaderOrDecorLine(lower string) bool {
 			return true
 		}
 	}
-	return strings.HasPrefix(lower, "[colab] pruned ") && !strings.Contains(lower, "|")
+	return false
 }
 
 // ParseSessionsStrict parses `colab sessions` output and returns ErrSessionParseFailed if any
 // unrecognized/malformed non-header line appears (preventing partial/truncated output from being treated as offline).
 func ParseSessionsStrict(stdout string) ([]core.ColabSessionItem, error) {
 	var items []core.ColabSessionItem
+	var hasNotice, explicitEmpty bool
 	unrecognized := 0
 	firstUnrecognized := ""
 	markBad := func(line string) {
@@ -441,7 +455,15 @@ func ParseSessionsStrict(stdout string) ([]core.ColabSessionItem, error) {
 			continue
 		}
 		lower := strings.ToLower(line)
-		if isExplicitEmptySessionsLine(lower) || isSessionHeaderOrDecorLine(lower) {
+		if isColabCLIBannerNoticeLine(lower) {
+			hasNotice = true
+			continue
+		}
+		if isExplicitEmptySessionsLine(lower) {
+			explicitEmpty = true
+			continue
+		}
+		if isSessionHeaderOrDecorLine(lower) {
 			continue
 		}
 		if !strings.HasPrefix(line, "[") || !strings.Contains(line, "| Hardware:") {
@@ -493,6 +515,9 @@ func ParseSessionsStrict(stdout string) ([]core.ColabSessionItem, error) {
 			firstUnrecognized = firstUnrecognized[:120] + "…"
 		}
 		return nil, fmt.Errorf("%w（%s）", ErrSessionParseFailed, firstUnrecognized)
+	}
+	if hasNotice && len(items) == 0 && !explicitEmpty {
+		return nil, ErrSessionParseFailed
 	}
 	return items, nil
 }
@@ -567,9 +592,11 @@ func SanitizeCLIErrorOutput(raw string) string {
 		if trimmed == "" {
 			continue
 		}
-		if containsAny(strings.ToLower(trimmed), "authorization", "bearer ", "request headers:", "response headers:", "x-goog-", "cookie", "colab-runtime-proxy-token") ||
+		lowerTrim := strings.ToLower(trimmed)
+		if containsAny(lowerTrim, "authorization", "bearer ", "request headers:", "response headers:", "x-goog-", "cookie", "colab-runtime-proxy-token") ||
 			containsAny(trimmed, " - DEBUG - ", " - INFO - ") ||
-			strings.HasPrefix(trimmed, ")]}'") {
+			strings.HasPrefix(trimmed, ")]}'") ||
+			isColabCLIBannerNoticeLine(lowerTrim) {
 			continue
 		}
 		if trimmed = sensitiveQueryRegex.ReplaceAllString(trimmed, ""); trimmed != "" {
@@ -788,6 +815,10 @@ def is_file_saved_in_drive(fn, sub):
         return False
 session_outputs, session_total_new, seen_out_keys = [], 0, set()
 if comfy_port:
+    if %q == "h3_video":
+        target = http_get(f"http://127.0.0.1:{comfy_port}/api/colab-tools/h3-workflow", max_bytes=8192)
+        if target:
+            print("H3_WORKFLOW=" + target.replace("\n", " ").replace("\r", " "))
     hist_raw = http_get(f"http://127.0.0.1:{comfy_port}/history?max_items=50", timeout=2.5, max_bytes=524288)
     if hist_raw:
         try:
@@ -851,7 +882,7 @@ else:
     cmd = sh("ps -eo args | grep '[l]lama-server' | head -1 || true")
     m, c, kv, al = re.search(r'-m\s+(\S+)', cmd), re.search(r'-c\s+(\d+)', cmd), re.search(r'-ctk\s+(\S+)', cmd), re.search(r'--alias\s+(\S+)', cmd)
     print("META=" + json.dumps({"model": pathlib.Path(m.group(1)).name if m else "", "ctx": int(c.group(1)) if c else 262144, "kv": kv.group(1) if kv else "q4_0", "alias": al.group(1) if al else ""}))
-`, profile.RemoteServicePort, profile.DriveOutputDir)
+`, profile.RemoteServicePort, profile.DriveOutputDir, profile.DeployRecipe)
 
 	r := e.RunColab(ctx, profile, []string{"exec", "-s", profile.SessionName}, py, 30*time.Second)
 	if r.ExitCode != 0 {
@@ -949,6 +980,17 @@ else:
 					t.DetectedWebPort = &p
 				}
 			}
+		case "H3_WORKFLOW":
+			var target struct {
+				core.H3WorkflowTarget
+				Variant core.H3Variant `json:"variant"`
+				Quant   string         `json:"quant"`
+			}
+			if json.Unmarshal([]byte(val), &target) == nil && target.Valid() &&
+				target.Variant == profile.H3Variant &&
+				(target.Variant != core.H3VariantFlashGGUF || target.Quant == profile.H3GGUFQuant) {
+				t.H3Workflow = &target.H3WorkflowTarget
+			}
 		case "COMFY_QUEUE":
 			if cq, ok := core.ParseComfyQueueJSON(val); ok {
 				t.ComfyQueue = cq
@@ -974,6 +1016,9 @@ else:
 				}
 			}
 		}
+	}
+	if t.ComfyQueue == nil || profile.DeployRecipe != core.RecipeH3Video {
+		t.H3Workflow = nil
 	}
 	return t
 }
@@ -1151,7 +1196,12 @@ func (e *Engine) FetchRemoteAPIKeySafely(ctx context.Context, profile core.Accou
 	if err != nil {
 		return ""
 	}
-	for _, remotePath := range []string{"/tmp/colab-tools-api-key.txt", "/content/drive/MyDrive/colab-llm/api_key.txt"} {
+	paths := []string{"/tmp/colab-tools-api-key.txt"}
+	// Only legacy scripts require a Drive fallback. A different run may own that key.
+	if profile.UseGoogleDrive && profile.LLMPreset != core.LLMPresetQwen4Uncensored {
+		paths = append(paths, "/content/drive/MyDrive/colab-llm/api_key.txt")
+	}
+	for _, remotePath := range paths {
 		r := e.RunColab(ctx, profile, []string{"download", "-s", profile.SessionName, remotePath, dest}, "", 25*time.Second)
 		if r.ExitCode != 0 {
 			continue

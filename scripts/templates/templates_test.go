@@ -2,6 +2,8 @@ package templates
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -309,5 +311,135 @@ mod.save_custom_nodes_snapshot()`, scriptPath)
 	}
 	if len(ggufNodes) != 1 || ggufNodes[0] != "UserCustomNode" {
 		t.Fatalf("expected only UserCustomNode in flash_gguf snapshot, got %v", ggufNodes)
+	}
+}
+
+func TestLLMProxyQwen4MultiShardAndVRAMBudgetResolver(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	startMarker := "MODEL_PLAN=\"$(python3 - \"$HF_REPO\" \"$VRAM_MB\" \"$VALID_FORCE_FILE\" \"$AUTO_REPAIR_LORA\" \"$MODEL_DIR\" \"$DRIVE_MODELS\" \"$DRIVE_AVAILABLE\" <<'PY'\n"
+	pyBlock := extractBetween(t, LLMProxyScript, startMarker, "\nPY\n")
+	pyCode := strings.TrimPrefix(pyBlock, startMarker)
+
+	gib := float64(1024 * 1024 * 1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		doc := map[string]any{
+			"siblings": []map[string]any{
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00001-of-00002.gguf", "size": int64(11.84 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS-00002-of-00002.gguf", "size": int64(10.73 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00001-of-00002.gguf", "size": int64(18.22 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-IQ3_S-00002-of-00002.gguf", "size": int64(10.73 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf", "size": int64(26.35 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00002-of-00002.gguf", "size": int64(14.31 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00001-of-00002.gguf", "size": 32381690144},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-AD-Q6_K-00002-of-00002.gguf", "size": 21760487616},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf", "size": int64(35.61 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-Q8_0-00002-of-00002.gguf", "size": int64(20.27 * gib)},
+				{"rfilename": "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", "size": int64(4006208)},
+				{"rfilename": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": int64(0.84 * gib)},
+				{"rfilename": "recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf", "size": int64(35.93 * gib)},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(doc)
+	}))
+	defer srv.Close()
+
+	patchedPy := strings.Replace(pyCode, `https://huggingface.co`, srv.URL, 1)
+	tmp := t.TempDir()
+	scriptPath := filepath.Join(tmp, "resolve.py")
+	if err := os.WriteFile(scriptPath, []byte(patchedPy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	type planOut struct {
+		Primary string   `json:"primary"`
+		Shards  []string `json:"shards"`
+		LoRA    string   `json:"lora"`
+		Qwen4   string   `json:"qwen4"`
+	}
+	runPlan := func(vramMB string) planOut {
+		t.Helper()
+		cmd := exec.Command("python3", scriptPath, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", vramMB, "", "1", tmp, tmp, "0")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("resolver failed for vram=%s: %v\n%s", vramMB, err, string(out))
+		}
+		var p planOut
+		if err := json.Unmarshal(out, &p); err != nil {
+			t.Fatalf("parse plan JSON %q: %v", string(out), err)
+		}
+		return p
+	}
+
+	// T4 15GB -> picks AD-IQ2_XS (11.84 GiB shard 1) + both shards + Repair LoRA
+	pT4 := runPlan("15360")
+	if !strings.Contains(pT4.Primary, "AD-IQ2_XS-00001-of-00002.gguf") || len(pT4.Shards) != 2 || pT4.LoRA != "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf" || pT4.Qwen4 != "1" {
+		t.Fatalf("T4 plan mismatch: %+v", pT4)
+	}
+	// L4 22.5GB -> picks AD-IQ3_S (18.22 GiB shard 1)
+	pL4 := runPlan("23034")
+	if !strings.Contains(pL4.Primary, "AD-IQ3_S-00001-of-00002.gguf") || len(pL4.Shards) != 2 {
+		t.Fatalf("L4 plan mismatch: %+v", pL4)
+	}
+	// A100 40GB -> picks AD-Q6_K with room for cache.
+	pA100Std := runPlan("40960")
+	if !strings.Contains(pA100Std.Primary, "AD-Q6_K-00001-of-00002.gguf") || len(pA100Std.Shards) != 2 {
+		t.Fatalf("A100 40GB plan mismatch: %+v", pA100Std)
+	}
+	// A100/H100 80GB -> picks Q8_0 (35.61 GiB shard 1)
+	p80G := runPlan("81920")
+	if !strings.Contains(p80G.Primary, "Q8_0-00001-of-00002.gguf") || len(p80G.Shards) != 2 {
+		t.Fatalf("80GB plan mismatch: %+v", p80G)
+	}
+	for _, forced := range []string{"", "missing.gguf"} {
+		cmd := exec.Command("python3", scriptPath, "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", "8192", forced, "1", tmp, tmp, "0")
+		if err := cmd.Run(); err == nil {
+			t.Fatal("unexpected success with insufficient VRAM or missing file")
+		}
+	}
+}
+
+func TestQwen4RequiresAuthenticatedTextBeforePublishingURL(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
+	marker := "if ! python3 - \"$PUBLIC_URL\" \"$LOCAL_KEY_FILE\" \"$ALIAS\" <<'PY'\n"
+	code := strings.TrimPrefix(extractBetween(t, LLMProxyScript, marker, "\nPY\n"), marker)
+	if strings.Index(LLMProxyScript, marker) >= strings.Index(LLMProxyScript, `echo "$PUBLIC_URL" > /tmp/public_url.txt`) {
+		t.Fatal("tunnel published before the smoke test")
+	}
+	key := filepath.Join(t.TempDir(), "test.key")
+	if err := os.WriteFile(key, []byte("test-only\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		response string
+		want     bool
+	}{
+		{`{"type":"message","content":[{"type":"text","text":"OK"}]}`, true},
+		{`{"status":"ok"}`, false},
+		{`{"type":"message","content":[{"type":"thinking","thinking":"..."}]}`, false},
+		{`{"type":"error","error":{"message":"unknown model"}}`, false},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Model    string
+				Messages []any
+			}
+			if r.Method != "POST" || r.URL.Path != "/v1/messages" || r.Header.Get("Authorization") != "Bearer test-only" ||
+				r.Header.Get("anthropic-version") == "" || json.NewDecoder(r.Body).Decode(&body) != nil || body.Model != "qwen4-35b-uncensored" || len(body.Messages) == 0 {
+				t.Error("incorrect Anthropic request")
+				w.WriteHeader(401)
+				return
+			}
+			_, _ = w.Write([]byte(tc.response))
+		}))
+		cmd := exec.Command("python3", "-c", code, srv.URL, key, "qwen4-35b-uncensored")
+		out, err := cmd.CombinedOutput()
+		srv.Close()
+		if (err == nil) != tc.want || strings.Contains(string(out), "test-only") {
+			t.Fatalf("unexpected probe result %v: %s", err, out)
+		}
 	}
 }

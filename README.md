@@ -4,7 +4,7 @@
 
 # Colab Tools
 
-**Colab Tools is a free, MIT-licensed Google Colab desktop app for Windows 11 x64 (WSL 2 with Ubuntu 24.04) and macOS 14+ (Apple silicon and Intel).** Built on the official `google-colab-cli` (0.8.x), it runs MiniMax H3 and H3 Flash workflows in ComfyUI with one-click setup, queues eligible GPUs with automatic fallback, backs up outputs to Google Drive, and shuts down idle runtimes to save Compute Units. LLM proxy mode connects models running on Colab to local coding tools.
+**Use Google Colab as an AI workstation on your Mac or Windows PC.** Start ComfyUI, resume a saved workflow, find your clips, and check that the GPU stopped. You can also connect a model running on Colab to your local coding tools. Colab Tools is free and open source. Google meters compute on your account.
 
 In the author's *Swordfall over Qinglan* production run, rendering 18 H3 clips used about **17 Compute Units (CU)**. Leaving the GPU idle overnight used about **54 additional CU**. Actual consumption varies by GPU model, workflow, and runtime duration. See the [Compute Units case study](docs/compute-units-benchmark.md).
 
@@ -19,54 +19,40 @@ In the author's *Swordfall over Qinglan* production run, rendering 18 H3 clips u
 [![License](https://img.shields.io/badge/License-MIT-10b981)](LICENSE)
 
 <br />
-
-<table>
-  <tr>
-    <td align="center" colspan="2">
-      <img src="docs/images/preview-main-status.png" alt="Colab Tools Desktop Console Status (H3 Live Queue)" width="840" /><br />
-      <sub><b>Desktop Console</b> · Live Compute Units, VRAM, GPU load, ComfyUI running/pending queue, saved clip count & one-click ComfyUI launch</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-deploy-h3.png" alt="Zero-Config Beginner Home Launchpad" width="420" /><br />
-      <sub><b>One-Click Zero-Config Home</b> · Pre-configured with <b>H3 Flash</b>, smart GPU auto-fallback, Drive backup & 10m post-queue auto-shutdown</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-settings-queue.png" alt="Optional Custom GPU Priority & Persistent Queue" width="420" /><br />
-      <sub><b>Optional Power-User Controls</b> · Quietly collapsed by default; expand anytime for eco mode, custom GPU order, fallback & 8h persistent watch</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-onboarding.png" alt="First-Launch Environment Doctor" width="420" /><br />
-      <sub><b>Guided Setup</b> · Checks and installs official <code>google-colab-cli</code> in one click</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/images/preview-dashboard.png" alt="Quiet System-Tray Companion HUD" width="320" /><br />
-      <sub><b>Quiet System-Tray Companion</b> · Close the big window and keep live cost, ComfyUI launch & instant stop one click away</sub>
-    </td>
-  </tr>
-</table>
+<img src="docs/images/preview-deploy-h3.png" alt="Video mode and startup settings on Home" width="840" />
 
 </div>
 
+## Generate your first clip
+
+1. Install the app and connect your Google account. Google meters Compute Units (CU) once it allocates a paid GPU.
+2. Choose **视频创作** on Home. Keep H3 Flash selected and click **启动 ComfyUI**. Change the GPU, model, or output location only when needed.
+3. When Google Drive asks for permission, check the account and click **Allow**. Return to Colab Tools and click **我已允许**. If you use temporary storage, download clips before shutdown. In persistent waiting mode, the app skips Drive if you do not confirm within 90 seconds of the authorization page opening.
+4. When a new H3 deployment is ready and its queue is empty, the app tries to open a matching workflow. For your first clip, replace the first frame in the starter template, enter a prompt and click **Run**. If you see only the canvas, check Home for **打开起步模板** or import your own workflow. Opening the canvas submits no jobs.
+5. Check the queue and outputs on Home. By default, after 10 minutes of confirmed idle time, the app requests shutdown and checks the session list. Keep the computer awake and the app running. If shutdown is unconfirmed, check **Manage sessions** in Colab for a GPU that might still be consuming CU.
+
+![ComfyUI queue and output location](docs/images/preview-main-status.png)
+
+## Resume a saved workflow
+
+Save your workflow in ComfyUI. With Drive connected, Colab Tools backs up workflows to `ColabTools/workflows` and copies them back at startup. On Home, **继续上次工作流** opens the most recent saved workflow matching the current H3 model in a new tab. Save your edits before leaving it. Some third-party dependencies may need reinstalling.
+
+To bring back reference images, enable Drive in video mode. Go to **设置 → 展开高级参数** and turn on **把工作流用到的原图备份到 Google Drive**. This option defaults to off and takes effect on the next deployment. It covers PNG, JPEG and WebP files referenced by active top-level Load Image nodes in saved workflows. If two different images share a name, rename the new one, upload it again, select it and save the workflow.
+
+The default Drive output folder is `ColabTools/outputs`. Reconnecting Drive does not move previous clips. Click **全部下载** to download temporary files before redeploying to change the output location. After shutdown, open **查看成片** on Home or check **记录** for each session’s file locations and shutdown status. Check the original folder if the file list is incomplete.
+
+<details>
+<summary>GPU, model and connection settings</summary>
+
+Before starting, open **调整设置** to choose GPU priority, idle time and storage. Use **自定义顺序** to set an explicit order. Open **高级设置** for persistent retries and per-GPU deployment rules. A high-memory A100 request does not guarantee 80 GB of VRAM. Home shows the actual VRAM after allocation.
+
+Video options include H3 Flash, H3 Original, lightweight GGUF, custom H3, and general ComfyUI. H3 models share about 21.5 GB of base weights. With Drive connected, the app copies the required H3 weights to the runtime disk. You can place additional models in `ColabTools/models`. Colab Tools uses the official `google-colab-cli` to open an encrypted local tunnel on port `8188` or another available port.
+
+![GPU preferences](docs/images/preview-settings-queue.png)
+
+</details>
+
 LJMStark maintains Colab Tools (`colab.tools`, `LJMStark/Colab-Tools`) as an open-source project independent of Google. Google operates the Google Colab notebook service and maintains the CLI. CoLab Software (`colabsoftware.com`) offers CAD design review, and Colab tools (`colabtools.com`) offers construction management software.
-
----
-
-## Why Use Colab Tools? (In Plain Words)
-
-When running video models on Google Colab, most of the work outside ComfyUI is getting a suitable GPU, setting up the runtime, saving clips, and releasing the GPU when the batch finishes.
-
-1. **An allocated GPU can keep spending Compute Units while idle**
-   - **How Colab Tools helps**. It uses deployment status, the ComfyUI queue, and available GPU and CPU load signals to detect idle time. After 10 minutes of confirmed idleness by default, it requests shutdown and rechecks the Colab session list to verify that the managed runtime has stopped.
-2. **Re-installing ComfyUI and uploading bash scripts on every fresh VM gets old fast**
-   - **How Colab Tools helps**: Deployment scripts are built straight into the app and sent to the cloud VM automatically. Pick **H3 Original (31B)**, **H3 Flash (13.7B fast)**, **Lightweight GGUF**, **Custom H3**, **General ComfyUI**, **LLM Proxy**, or **Bare Boot** from the Home task dropdown — all H3 variants share the same 21.5 GB base weights (text encoder + audio/video VAE). You can also bind per-GPU override rules (including separate **A100 High-RAM 80GB** vs **A100 Standard 40GB** matching by actual VRAM).
-3. **Symlinking 20GB+ weights straight from Google Drive FUSE causes stalls and disconnects**
-   - **How Colab Tools helps**: When Google Drive is enabled, Colab Tools sequentially copies active H3 base weights onto the VM's fast local NVMe SSD (`rsync -ahW`) with zero double-copy HF downloads, mounts your custom `ColabTools/models/` subfolders zero-copy via `extra_model_paths.yaml`, seeds workflows on boot and backs up changes incrementally to `ColabTools/workflows/` (`flock`-guarded, plus pre-shutdown flush), pre-installs **ComfyUI-Manager v4** + **Workflow Models Downloader** for in-canvas missing model/node downloads, and **writes every finished video clip straight to Drive `outputs/`**. You can also turn Drive off for quick cloud-only trials.
-4. **ComfyUI needs a browser connection to the remote runtime**
-   - **How Colab Tools helps**. Once ComfyUI starts, Colab Tools opens it in your browser through a **local encrypted SSH tunnel** using official `colab ssh --proxy-mode`. The tunnel listens on `127.0.0.1`, uses port `8188` by default, and picks another available local port if needed. The Windows and macOS desktop app is built in Go with a GPU-rendered interface.
 
 ## Compare Google Colab Shutdown and GPU Management Options
 
@@ -83,9 +69,10 @@ See the [Google Colab GPU management comparison](docs/comparisons.md) for the of
 
 ## Also Works Great for Self-Hosted LLM Proxies
 
-Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大模型代理 (LLM Proxy)** right inside the Home task card:
-- **Zero manual script upload**: Ships with built-in model presets (**Qwen2.5-Coder 14B / 32B**, **Qwen3 32B**, or any custom Hugging Face GGUF repo) and an embedded `llama.cpp` proxy starter (protects the HTTPS tunnel with a random Bearer API key); if you place a custom startup script on Google Drive, your Drive script still takes precedence;
-- Auto-detects and safely writes standby configs with backups for **[CC Switch](https://github.com/farion1231/cc-switch)**, **OpenCode** (`opencode.json`), and **Codex CLI** (`config.toml`) without touching your active official subscription or storing plaintext keys;
+Choose **大模型代理** on Home, then select a model.
+- **Deploy Qwen4**. Select **Qwen4 35B 无审查** and click **开机并部署**. The built-in script selects both [AtomicChat v6](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) shards for the available VRAM, loads the Repair LoRA and adjusts the context window. The initial download takes about 24–60 GB. After a successful test reply, Colab Tools syncs the URL, key, model and context to [CC Switch](https://github.com/farion1231/cc-switch).
+- **Switch Claude Code**. Initial sync keeps your current provider. Click **启用 CC Switch** to use Qwen4 in new Claude Code sessions. In CC Switch proxy mode, select the synced provider in CC Switch. Colab Tools backs up settings before changes. CC Switch and the activated Claude Code settings store the key in plaintext.
+- The **Qwen2.5-Coder 14B / 32B**, **Qwen3 32B** and custom GGUF options still prefer your Google Drive startup script when present. **OpenCode** and **Codex CLI** reference keys via environment variables.
 - One-click terminal launcher for **Claude Code**, plus safe-by-default **OpenAI (`/v1`) & Anthropic** copy templates for Cherry Studio, Cline, Roo Code, and Cursor.
 
 ---
@@ -101,17 +88,11 @@ Need a cloud GPU to power your local AI coding tools? Switch the recipe to **大
 
 On Windows, check **Settings → System → About → System type**. On a Mac, open **Apple menu → About This Mac**.
 
-| What you see | v0.3.35 download |
+| What you see | v0.3.37 download |
 | --- | --- |
-| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-Windows-x86_64.zip) |
-| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-arm64.zip) |
-| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.35/Colab-Tools-v0.3.35-macOS-x86_64.zip) |
-
-<!-- Source-build assets expected by the version sync check. Update download links after the Release is published.
-Colab-Tools-v0.3.36-Windows-x86_64.zip
-Colab-Tools-v0.3.36-macOS-arm64.zip
-Colab-Tools-v0.3.36-macOS-x86_64.zip
--->
+| Windows 11 on an x64-based processor | [Windows x64 ZIP](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-Windows-x86_64.zip) |
+| **Chip** shows Apple M1, M2 or another M-series chip | [Apple silicon ZIP (arm64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-macOS-arm64.zip) |
+| **Processor** shows Intel | [Intel ZIP (x86_64)](https://github.com/LJMStark/Colab-Tools/releases/download/v0.3.37/Colab-Tools-v0.3.37-macOS-x86_64.zip) |
 
 **Windows installation**
 
@@ -131,7 +112,7 @@ Colab-Tools-v0.3.36-macOS-x86_64.zip
 **Mac installation**
 
 1. Unzip the download, drag **`Colab Tools.app`** to **Applications** and open it (future updates download and verify silently in the background; click **Restart to update** in the top-right corner when ready without stopping running cloud GPUs).
-2. Finish the 2-step setup wizard (environment check + Google account binding), then on the **Home** tab simply click the top-left **Cloud Power orb** (pre-configured out of the box with **H3 Flash**, smart GPU auto-fallback, Drive backup, and auto-shutdown).
+2. Finish setup and connect your Google account. Click **启动 ComfyUI** on Home. Earlier releases use the power button in the upper left.
 
 > **Signature note:** Community builds are self-signed. On first launch, right-click → **Open** (or run `xattr -cr "/Applications/Colab Tools.app"`).
 

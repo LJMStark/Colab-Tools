@@ -901,6 +901,10 @@ func TestA100SplitTargetsAndLegacyMigration(t *testing.T) {
 }
 
 func TestLLMPresetsAndBuildLLMDeployEnv(t *testing.T) {
+	pq4, ok := core.LookupLLMPreset(core.LLMPresetQwen4Uncensored)
+	if !ok || pq4.HFRepo != "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF" || pq4.ModelAlias != "qwen4-35b-uncensored" || !pq4.UseRepairLoRA || pq4.SamplingArgs == "" {
+		t.Fatalf("expected Qwen4 uncensored preset configured with repair LoRA & sampling args, got %+v ok=%v", pq4, ok)
+	}
 	p14, ok := core.LookupLLMPreset(core.LLMPresetCoder14B)
 	if !ok || p14.HFRepo == "" || p14.ModelAlias == "" {
 		t.Fatalf("expected coder 14B preset defined, got %+v ok=%v", p14, ok)
@@ -908,6 +912,20 @@ func TestLLMPresetsAndBuildLLMDeployEnv(t *testing.T) {
 	p32, ok := core.LookupLLMPreset(core.LLMPresetCoder32B)
 	if !ok || p32.HFRepo == "" || p32.ModelAlias == "" {
 		t.Fatalf("expected coder 32B preset defined, got %+v ok=%v", p32, ok)
+	}
+
+	// Existing accounts without a preset keep the previous model until Qwen4 is selected.
+	defAcc := core.NewDefaultAccountProfile("LLMDefault", "def@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)
+	defAcc.DeployRecipe = core.RecipeLLMProxy
+	defAcc.EnableLLMModule = true
+	defAcc.WorkloadKind = core.WorkloadLLM
+	if legacy := core.BuildLLMDeployEnv(defAcc); legacy["MODEL_ALIAS"] != "qwen2.5-14b" || legacy["AUTO_REPAIR_LORA"] != "" {
+		t.Fatalf("legacy settings unexpectedly switched models: %v", legacy)
+	}
+	defAcc.LLMPreset = core.LLMPresetQwen4Uncensored
+	defEnv := core.BuildLLMDeployEnv(defAcc)
+	if defEnv["HF_REPO"] != pq4.HFRepo || defEnv["MODEL_ALIAS"] != pq4.ModelAlias || defEnv["AUTO_REPAIR_LORA"] != "1" || !strings.Contains(defEnv["SAMPLING_ARGS"], "--reasoning-effort high") {
+		t.Fatalf("expected Qwen4 Uncensored with full params, got %+v", defEnv)
 	}
 
 	acc := core.NewDefaultAccountProfile("LLMUser", "llm@example.com", core.TierAIUltra, core.AuthSystemDefaultOAuth2)

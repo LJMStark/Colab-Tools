@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Colab Tools Built-in & Reference Remote Script — OpenAI/Anthropic-Compatible LLM Proxy (llama.cpp + authenticated cloudflared)
 # Works out of the box with zero manual Drive upload, and automatically caches binaries/models on Google Drive when mounted.
-# Override any setting via env vars: HF_REPO, MODEL_ALIAS, FORCE_MODEL_FILE, FORCE_CTX, LLAMA_TAG, CLOUDFLARED_VER, LLAMA_PORT.
+# Override any setting via env vars: HF_REPO, MODEL_ALIAS, FORCE_MODEL_FILE, FORCE_CTX, SAMPLING_ARGS, AUTO_REPAIR_LORA, LLAMA_TAG, CLOUDFLARED_VER, LLAMA_PORT.
 set -euo pipefail
 
 LOCK_FILE="/tmp/colab-tools-llm.lock"
@@ -16,10 +16,19 @@ DRIVE_ROOT="${DRIVE_ROOT:-/content/drive/MyDrive/colab-llm}"
 BIN_DIR="/content/bin"
 MODEL_DIR="/content/models"
 HF_REPO="${HF_REPO:-bartowski/Qwen2.5-14B-Instruct-GGUF}"
-LLAMA_TAG="${LLAMA_TAG:-b12676}"
+LLAMA_TAG="${LLAMA_TAG:-b13171}"
 CLOUDFLARED_VER="${CLOUDFLARED_VER:-2026.11.2}"
 PORT="${LLAMA_PORT:-18080}"
 ALIAS="${MODEL_ALIAS:-qwen2.5-14b}"
+AUTO_REPAIR_LORA="${AUTO_REPAIR_LORA:-0}"
+HF_REVISION=main
+if [ "$HF_REPO" = "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF" ] && [ "$AUTO_REPAIR_LORA" = 1 ]; then
+  # v1.8 and v6 share filenames. Never pair an older cached shard with the v6 adapter.
+  HF_REVISION=4facfd43a2c7e86ceca5197a7a20f86cee0939b5
+fi
+export HF_REVISION
+MODEL_DIR="$MODEL_DIR/$HF_REPO/$HF_REVISION"
+DRIVE_MODELS="$DRIVE_ROOT/models/$HF_REPO/$HF_REVISION"
 
 STATUS_FILE="/tmp/colab-tools-status.json"
 LLAMA_PID_FILE="/tmp/colab-tools-llama.pid"
@@ -68,7 +77,7 @@ trap cleanup_on_exit EXIT
 DRIVE_AVAILABLE=0
 if [ "$USE_GOOGLE_DRIVE" = "1" ] && [ -d "/content/drive/MyDrive" ]; then
   DRIVE_AVAILABLE=1
-  mkdir -p "$DRIVE_ROOT/bin" "$DRIVE_ROOT/models" "$DRIVE_ROOT/scripts"
+  mkdir -p "$DRIVE_ROOT/bin" "$DRIVE_MODELS" "$DRIVE_ROOT/scripts"
 fi
 mkdir -p "$BIN_DIR" "$MODEL_DIR"
 
@@ -116,7 +125,8 @@ PY
 
 on_err() {
   local line="$1"
-  write_status "部署中断" "失败" "第 ${line} 行" "0.0" "false" "请查看 /tmp/colab-tools-deploy.log" ""
+  echo "[error] deploy failed on line $line" >&2
+  write_status "部署中断" "失败" "" "0.0" "false" "实例仍在计费。请查看日志后重新部署，或关机。" ""
 }
 trap 'on_err $LINENO' ERR
 
@@ -135,11 +145,13 @@ generate_api_key() {
   printf 'sk-colab-%s\n' "$rand_hex"
 }
 
-write_status "准备运行环境" "20%" "llama.cpp" "0.20" "true" "准备推理引擎与安全通道…"
+rm -f /tmp/public_url.txt /tmp/llama-server.meta
+write_status "准备运行环境" "20%" "" "0.20" "true" "正在准备模型运行环境…"
 BUNDLE="$DRIVE_ROOT/bin/llama-${LLAMA_TAG}-cuda128-bundle.tar.gz"
-if [ ! -x "$BIN_DIR/llama-server" ] || [ ! -x "$BIN_DIR/cloudflared" ]; then
+if [ ! -f "$BIN_DIR/.llama-tag-${LLAMA_TAG}" ] || [ ! -x "$BIN_DIR/llama-server" ] || [ ! -x "$BIN_DIR/cloudflared" ]; then
+  rm -f "$BIN_DIR"/.llama-tag-*
   if [ "$DRIVE_AVAILABLE" = "1" ] && [ -f "$BUNDLE" ] && tar -tzf "$BUNDLE" >/dev/null 2>&1; then
-    echo "[boot] Restoring verified binaries from Google Drive..."
+    echo "[boot] Restoring verified binaries (${LLAMA_TAG}) from Google Drive..."
     tar -xzf "$BUNDLE" -C "$BIN_DIR"
   else
     echo "[boot] Downloading llama.cpp ${LLAMA_TAG} CUDA 12.8 & cloudflared ${CLOUDFLARED_VER}..."
@@ -153,14 +165,16 @@ if [ ! -x "$BIN_DIR/llama-server" ] || [ ! -x "$BIN_DIR/cloudflared" ]; then
     cp -a "$WORK_TMP/extract/cudart-"*/* "$BIN_DIR/"
     curl -fSL --retry 3 -o "$WORK_TMP/cloudflared" \
       "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VER}/cloudflared-linux-amd64" && mv "$WORK_TMP/cloudflared" "$BIN_DIR/cloudflared"
+    chmod +x "$BIN_DIR/llama-server" "$BIN_DIR/cloudflared"
+    touch "$BIN_DIR/.llama-tag-${LLAMA_TAG}"
     if [ "$DRIVE_AVAILABLE" = "1" ]; then
-      chmod +x "$BIN_DIR/llama-server" "$BIN_DIR/cloudflared"
       tar -czf "$WORK_TMP/bundle.tar.gz" -C "$BIN_DIR" .
       tar -tzf "$WORK_TMP/bundle.tar.gz" >/dev/null
       mv "$WORK_TMP/bundle.tar.gz" "${BUNDLE}.tmp" && mv "${BUNDLE}.tmp" "$BUNDLE"
     fi
   fi
   chmod +x "$BIN_DIR/llama-server" "$BIN_DIR/cloudflared"
+  touch "$BIN_DIR/.llama-tag-${LLAMA_TAG}"
 fi
 
 export LD_LIBRARY_PATH="$BIN_DIR:/usr/lib64-nvidia:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
@@ -172,71 +186,203 @@ if [ -n "${COLAB_ALLOCATED_GPU:-}" ] || [ -n "${COLAB_MATCHED_RULE_ID:-}" ]; the
   echo "[profile] Allocated=${COLAB_ALLOCATED_GPU:-$GPU_NAME} Rule=${COLAB_MATCHED_RULE_ID:-default} Repo=${HF_REPO} Alias=${ALIAS}"
 fi
 
-# Auto-pick single-file GGUF matching GPU VRAM when FORCE_MODEL_FILE is not explicitly provided
+# Validate optional explicit FORCE_MODEL_FILE before passing to model resolver
+VALID_FORCE_FILE=""
 if [ -n "${FORCE_MODEL_FILE:-}" ]; then
   if [[ "$FORCE_MODEL_FILE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.gguf$ ]] && [[ "$FORCE_MODEL_FILE" != *".."* ]]; then
-    MODEL_FILE="$FORCE_MODEL_FILE"
+    VALID_FORCE_FILE="$FORCE_MODEL_FILE"
   else
     echo "[warn] Ignoring invalid FORCE_MODEL_FILE=$FORCE_MODEL_FILE"
-    FORCE_MODEL_FILE=""
   fi
 fi
-if [ -z "${MODEL_FILE:-}" ]; then
-  MODEL_FILE="$(python3 - "$HF_REPO" "$VRAM_MB" <<'PY'
-import json, re, sys, urllib.request
-repo, vram_s = sys.argv[1], sys.argv[2]
-vram = int(vram_s or "16000")
-url = f"https://huggingface.co/api/models/{repo}"
+
+# Resolve single-file or multi-shard GGUF (including Qwen4 PLE shard sets & optional Repair LoRA) fitting GPU VRAM budget
+MODEL_PLAN="$(python3 - "$HF_REPO" "$VRAM_MB" "$VALID_FORCE_FILE" "$AUTO_REPAIR_LORA" "$MODEL_DIR" "$DRIVE_MODELS" "$DRIVE_AVAILABLE" <<'PY'
+import json, os, pathlib, re, sys, urllib.request
+
+repo, vram_s, force_file, auto_lora_s, local_dir, drive_dir, drive_avail_s = sys.argv[1:]
+vram_mb = int(vram_s or "16000")
+auto_lora = auto_lora_s == "1"
+shard_re = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.I)
+
+# Fast offline path when user explicitly forced a non-sharded file already cached locally or on Drive
+if force_file and not auto_lora and not shard_re.match(force_file):
+    local_p = pathlib.Path(local_dir) / force_file
+    drive_p = pathlib.Path(drive_dir) / force_file
+    if local_p.is_file() or (drive_avail_s == "1" and drive_p.is_file()):
+        is_q4 = "1" if "qwen4" in (repo + "/" + force_file).lower() else "0"
+        print(json.dumps({"primary": force_file, "shards": [force_file], "lora": "", "qwen4": is_q4}))
+        raise SystemExit(0)
+
+revision = os.environ.get("HF_REVISION", "main")
+url = f"https://huggingface.co/api/models/{repo}/revision/{revision}?blobs=true"
 req = urllib.request.Request(url, headers={"User-Agent": "Colab-Tools/0.3"})
-with urllib.request.urlopen(req, timeout=20) as resp:
+with urllib.request.urlopen(req, timeout=25) as resp:
     doc = json.loads(resp.read().decode("utf-8"))
-files = [
-    s.get("rfilename", "")
-    for s in doc.get("siblings", [])
-    if isinstance(s, dict)
-    and str(s.get("rfilename", "")).lower().endswith(".gguf")
-    and "mmproj" not in str(s.get("rfilename", "")).lower()
-    and not re.search(r"-\d{5}-of-\d{5}\.gguf$", str(s.get("rfilename", "")), re.I)
-]
-if not files:
-    raise SystemExit("no single-file .gguf found in repo " + repo)
-if vram >= 36000:
-    prefs = ("q8_0", "q6_k_l", "q6_k", "q5_k_m", "q4_k_m")
-elif vram >= 20000:
-    prefs = ("q6_k", "q5_k_m", "q4_k_xl", "q4_k_m", "q4_k_s", "iq4_xs")
+
+siblings = [s for s in doc.get("siblings", []) if isinstance(s, dict) and str(s.get("rfilename", "")).lower().endswith(".gguf")]
+size_map = {str(s.get("rfilename", "")): int(s.get("size") or 0) for s in siblings}
+
+# Optional Repair LoRA discovery (e.g. Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf)
+lora_file = ""
+if auto_lora:
+    lora_file = "Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf"
+    if not size_map.get(lora_file):
+        raise SystemExit("missing Qwen4 v6 Repair LoRA")
+    size_map = {fn: size for fn, size in size_map.items()
+                if "/" not in fn and fn.startswith("Qwen4-35B-A3B-Uncensored-") and shard_re.match(fn)}
+
+if force_file:
+    matched = next((fn for fn in size_map if fn == force_file or os.path.basename(fn) == force_file), None)
+    if not matched:
+        raise SystemExit("requested GGUF not found: " + force_file)
+    m = shard_re.match(matched)
+    shards = [matched]
+    if m:
+        prefix, _, total_s = m.group(1), int(m.group(2)), int(m.group(3))
+        cand_shards = [f"{prefix}-{i:05d}-of-{total_s:05d}.gguf" for i in range(1, total_s + 1)]
+        if not all(cs in size_map for cs in cand_shards):
+            raise SystemExit("incomplete GGUF shard set")
+        shards = cand_shards
+        matched = cand_shards[0]
+    is_q4 = "1" if "qwen4" in (repo + "/" + matched).lower() else "0"
+    print(json.dumps({"primary": matched, "shards": shards, "lora": lora_file, "qwen4": is_q4}))
+    raise SystemExit(0)
+
+def is_aux_file(fn: str) -> bool:
+    base = os.path.basename(fn).lower()
+    low = fn.lower()
+    if any(k in base for k in ("mmproj", "imatrix", "lora", "denseonly")) or base.startswith("mtp-") or base.startswith("mtp_"):
+        return True
+    if any(low.startswith(p) for p in ("engram/", "dflash", "mtp/", "lora/")):
+        return True
+    return False
+
+def is_legacy_subdir(fn: str) -> bool:
+    low = fn.lower()
+    return any(low.startswith(p) for p in ("v1/", "v2/", "recompute-", "bf16/", "fp8/", "nvfp4/"))
+
+valid_files = [fn for fn in size_map if not is_aux_file(fn)]
+modern_files = [fn for fn in valid_files if not is_legacy_subdir(fn)]
+pool = modern_files if modern_files else valid_files
+
+# Prefer root-level GGUFs when root already hosts model weights
+root_pool = [fn for fn in pool if "/" not in fn]
+if root_pool:
+    pool = root_pool
+
+candidates = []
+shard_groups = {}
+for fn in sorted(pool):
+    m = shard_re.match(fn)
+    if m:
+        prefix, idx, total = m.group(1), int(m.group(2)), int(m.group(3))
+        shard_groups.setdefault((prefix, total), {})[idx] = fn
+    else:
+        sz = size_map.get(fn, 0)
+        if sz == 0 or sz >= 50 * 1024 * 1024:
+            is_q4 = "qwen4" in (repo + "/" + fn).lower()
+            candidates.append({"primary": fn, "shards": [fn], "gpu_bytes": sz, "qwen4": is_q4})
+
+for (prefix, total), parts in sorted(shard_groups.items()):
+    if total > 0 and set(parts) == set(range(1, total + 1)):
+        ordered = [parts[i] for i in range(1, total + 1)]
+        is_q4 = "qwen4" in (repo + "/" + ordered[0]).lower()
+        # Qwen4 2-shard GGUFs place main weights in shard 1 and the >10GB PLE n-gram table in shard 2 (host lazy-mmap)
+        gpu_bytes = size_map[ordered[0]] if (auto_lora and total == 2) else sum(size_map[x] for x in ordered)
+        candidates.append({"primary": ordered[0], "shards": ordered, "gpu_bytes": gpu_bytes, "qwen4": is_q4})
+
+if not candidates:
+    raise SystemExit("no usable .gguf weights found in repo " + repo)
+
+# Filter by GPU VRAM budget (reserve ~16% for KV cache & CUDA runtime) when blob sizes are known
+budget_bytes = int(max(4.0, (vram_mb / 1024.0) * 0.84) * (1024 ** 3))
+sized = [c for c in candidates if c["gpu_bytes"] > 0]
+if sized:
+    fitting = [c for c in sized if c["gpu_bytes"] <= budget_bytes]
+    if not fitting and auto_lora:
+        raise SystemExit("insufficient GPU memory for Qwen4")
+    active = fitting if fitting else [min(sized, key=lambda c: c["gpu_bytes"])]
 else:
-    prefs = ("q4_k_m", "iq4_xs", "q4_k_s", "q3_k_m")
-print(next((f for p in prefs for f in files if p in f.lower()), files[0]))
+    active = candidates
+
+if vram_mb >= 70000:
+    prefs = ("q8_0", "q8_k_xl", "q6_k_xl", "q6_k_l", "q6_k", "q5_k_xl", "q5_k_m", "q4_k_xl", "q4_k_m")
+elif vram_mb >= 36000:
+    prefs = ("q6_k", "q5_k_xl", "q5_k_m", "q4_k_xl", "q4_k_m", "iq4_xs", "iq4_nl", "q4_k_s", "q8_0")
+elif vram_mb >= 20000:
+    prefs = ("q6_k", "q5_k_m", "q4_k_xl", "q4_k_m", "iq4_xs", "q4_k_s", "iq3_s", "q3_k_xl", "q3_k_m", "iq3_m")
+else:
+    prefs = ("q4_k_m", "iq4_xs", "q4_k_s", "q3_k_m", "iq3_s", "iq3_xxs", "q2_k_xl", "q2_k", "iq2_xs", "iq2_xxs")
+
+chosen = next((c for p in prefs for c in active if p in c["primary"].lower()), active[0])
+print(json.dumps({
+    "primary": chosen["primary"],
+    "shards": chosen["shards"],
+    "lora": lora_file,
+    "qwen4": "1" if chosen["qwen4"] else "0",
+}))
 PY
 )"
-fi
+
+MODEL_FILE="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["primary"])' "$MODEL_PLAN")"
+IS_QWEN4="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["qwen4"])' "$MODEL_PLAN")"
+LORA_REL="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["lora"])' "$MODEL_PLAN")"
+mapfile -t MODEL_SHARDS < <(python3 -c 'import json, sys; [print(s) for s in json.loads(sys.argv[1])["shards"]]' "$MODEL_PLAN")
 
 if [ -n "${FORCE_CTX:-}" ] && [[ "$FORCE_CTX" =~ ^[0-9]+:[a-z0-9_]+([[:space:]]+[0-9]+:[a-z0-9_]+)*$ ]]; then
   CTX_CANDIDATES="$FORCE_CTX"
-elif [ "$VRAM_MB" -ge 36000 ]; then
+elif [ "$VRAM_MB" -ge 70000 ]; then
   CTX_CANDIDATES="131072:q8_0 65536:q8_0 32768:q8_0"
+elif [ "$VRAM_MB" -ge 36000 ]; then
+  CTX_CANDIDATES="131072:q8_0 65536:q8_0 65536:q4_0 32768:q8_0"
 elif [ "$VRAM_MB" -ge 20000 ]; then
-  CTX_CANDIDATES="65536:q8_0 65536:q4_0 32768:q8_0"
+  CTX_CANDIDATES="65536:q8_0 65536:q4_0 32768:q4_0 16384:q4_0"
 else
-  CTX_CANDIDATES="32768:q4_0 16384:q8_0"
+  CTX_CANDIDATES="32768:q4_0 16384:q4_0 8192:q4_0"
 fi
 
-write_status "拉取模型权重" "50%" "$ALIAS" "0.50" "true" "准备 ${MODEL_FILE}…"
-MODEL_BASENAME="$(basename -- "$MODEL_FILE")"
-LOCAL_MODEL="$MODEL_DIR/$MODEL_BASENAME"
-DRIVE_MODEL="$DRIVE_ROOT/models/$MODEL_BASENAME"
-if [ ! -f "$LOCAL_MODEL" ]; then
-  if [ "$DRIVE_AVAILABLE" = "1" ] && [ -f "$DRIVE_MODEL" ]; then
-    echo "[model] Copying $MODEL_BASENAME from Drive to local NVMe..."
-    cp "$DRIVE_MODEL" "${LOCAL_MODEL}.tmp" && mv "${LOCAL_MODEL}.tmp" "$LOCAL_MODEL"
-  else
-    echo "[model] Downloading $MODEL_FILE from HuggingFace ($HF_REPO)..."
-    curl -fSL --retry 3 -o "${LOCAL_MODEL}.tmp" "https://huggingface.co/${HF_REPO}/resolve/main/${MODEL_FILE}"
-    mv "${LOCAL_MODEL}.tmp" "$LOCAL_MODEL"
-    if [ "$DRIVE_AVAILABLE" = "1" ]; then
-      (cp "$LOCAL_MODEL" "${DRIVE_MODEL}.tmp" && mv "${DRIVE_MODEL}.tmp" "$DRIVE_MODEL") 9>&- >/tmp/drive-cache.log 2>&1 &
+fetch_hf_artifact() {
+  local rel_path="$1"
+  local base_name
+  base_name="$(basename -- "$rel_path")"
+  local local_dst="$MODEL_DIR/$base_name"
+  local drive_dst="$DRIVE_MODELS/$base_name"
+  if [ ! -f "$local_dst" ]; then
+    if [ "$DRIVE_AVAILABLE" = "1" ] && [ -f "$drive_dst" ]; then
+      echo "[model] Copying $base_name from Drive to local NVMe..."
+      cp "$drive_dst" "${local_dst}.tmp"
+      mv "${local_dst}.tmp" "$local_dst"
+    else
+      echo "[model] Downloading $rel_path from HuggingFace ($HF_REPO)..."
+      curl -fSL --retry 3 -o "${local_dst}.tmp" "https://huggingface.co/${HF_REPO}/resolve/${HF_REVISION}/${rel_path}"
+      mv "${local_dst}.tmp" "$local_dst"
+      if [ "$DRIVE_AVAILABLE" = "1" ]; then
+        (cp "$local_dst" "${drive_dst}.tmp" && mv "${drive_dst}.tmp" "$drive_dst") 9>&- >>/tmp/drive-cache.log 2>&1 &
+      fi
     fi
   fi
+}
+
+MODEL_BASENAME="$(basename -- "$MODEL_FILE")"
+LOCAL_MODEL="$MODEL_DIR/$MODEL_BASENAME"
+SHARD_TOTAL="${#MODEL_SHARDS[@]}"
+SHARD_IDX=0
+for SHARD_REL in "${MODEL_SHARDS[@]}"; do
+  SHARD_IDX=$((SHARD_IDX + 1))
+  SHARD_BASE="$(basename -- "$SHARD_REL")"
+  if [ "$SHARD_TOTAL" -gt 1 ]; then
+    write_status "下载模型" "50%" "" "0.50" "true" "正在准备第 ${SHARD_IDX} 个文件，共 ${SHARD_TOTAL} 个。"
+  else
+    write_status "拉取模型权重" "50%" "$ALIAS" "0.50" "true" "准备 ${SHARD_BASE}…"
+  fi
+  fetch_hf_artifact "$SHARD_REL"
+done
+
+LOCAL_LORA=""
+if [ -n "$LORA_REL" ]; then
+  fetch_hf_artifact "$LORA_REL"
+  LOCAL_LORA="$MODEL_DIR/$(basename -- "$LORA_REL")"
 fi
 
 # Generate or reuse bearer API key (persisted on Drive when mounted, mirrored to /tmp with 0600 for fast local fetch)
@@ -261,12 +407,45 @@ fi
 stop_managed_pid "$LLAMA_PID_FILE" "llama-server"
 stop_managed_pid "$TUNNEL_PID_FILE" "cloudflared"
 
-TEMPLATE_ARG=()
+EXTRA_LLAMA_ARGS=()
 if [ -n "${CHAT_TEMPLATE_FILE:-}" ] && [ -f "$CHAT_TEMPLATE_FILE" ]; then
-  TEMPLATE_ARG=(--chat-template-file "$CHAT_TEMPLATE_FILE")
+  EXTRA_LLAMA_ARGS+=(--chat-template-file "$CHAT_TEMPLATE_FILE")
+fi
+if [ "$IS_QWEN4" = "1" ]; then
+  EXTRA_LLAMA_ARGS+=(-ot "per_layer_token_embd=CPU" --load-mode mmap --lazy-mode on --no-warmup)
+fi
+if [ -n "$LOCAL_LORA" ] && [ -f "$LOCAL_LORA" ]; then
+  EXTRA_LLAMA_ARGS+=(--lora "$LOCAL_LORA")
+fi
+if [ -n "${SAMPLING_ARGS:-}" ]; then
+  mapfile -t VALID_SAMPLING < <(python3 - "${SAMPLING_ARGS}" <<'PY'
+import re, shlex, sys
+num_flags = {"--temp", "--temperature", "--top-p", "--top-k", "--min-p", "--repeat-penalty", "--presence-penalty"}
+effort_vals = {"off", "low", "medium", "high", "xhigh"}
+num_re = re.compile(r"^-?[0-9]+(?:\.[0-9]+)?$")
+tokens = shlex.split(sys.argv[1])
+out = []
+i = 0
+while i + 1 < len(tokens):
+    k, v = tokens[i], tokens[i + 1]
+    if k in num_flags and num_re.match(v):
+        out.extend([k, v])
+        i += 2
+    elif k == "--reasoning-effort" and v in effort_vals:
+        out.extend([k, v])
+        i += 2
+    else:
+        i += 1
+for item in out:
+    print(item)
+PY
+  )
+  if [ "${#VALID_SAMPLING[@]}" -gt 0 ]; then
+    EXTRA_LLAMA_ARGS+=("${VALID_SAMPLING[@]}")
+  fi
 fi
 
-write_status "启动模型服务" "80%" "llama-server" "0.80" "true" "正在加载显存与 KV 缓存…"
+write_status "启动模型" "80%" "" "0.80" "true" "正在加载模型…"
 READY=0
 CHOSEN_CTX=0
 CHOSEN_KV="q8_0"
@@ -274,15 +453,15 @@ for SPEC in $CTX_CANDIDATES; do
   CTX="${SPEC%%:*}"
   KVQ="${SPEC##*:}"
   [ "$KVQ" = "$CTX" ] && KVQ="q8_0"
-  echo "[llama] Launching ctx=$CTX kv=$KVQ ..."
+  echo "[llama] Launching ctx=$CTX kv=$KVQ extra=${EXTRA_LLAMA_ARGS[*]:-none} ..."
   rm -f /tmp/llama-server.log
   setsid env LD_LIBRARY_PATH="$LD_LIBRARY_PATH" \
     "$BIN_DIR/llama-server" \
     -m "$LOCAL_MODEL" \
     --alias "$ALIAS" \
     --host 127.0.0.1 --port "$PORT" \
-    --api-key "$API_KEY" \
-    -ngl 99 -fa on --jinja "${TEMPLATE_ARG[@]}" \
+    --api-key-file "$LOCAL_KEY_FILE" \
+    -ngl 99 -fa on --jinja "${EXTRA_LLAMA_ARGS[@]}" \
     -c "$CTX" -np 1 -ctk "$KVQ" -ctv "$KVQ" \
     -b 2048 -ub 512 \
     9>&- > /tmp/llama-server.log 2>&1 < /dev/null &
@@ -290,7 +469,7 @@ for SPEC in $CTX_CANDIDATES; do
   LAUNCHED_LLAMA_PID="$SERVER_PID"
   echo "$SERVER_PID" > "$LLAMA_PID_FILE"
 
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 75); do
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then
       break
     fi
@@ -337,7 +516,6 @@ PUBLIC_URL=""
 for _ in $(seq 1 25); do
   PUBLIC_URL=$(grep -oE "https://[a-zA-Z0-9-]+\.trycloudflare\.com" /tmp/cloudflared.log | head -1 || true)
   if [ -n "$PUBLIC_URL" ]; then
-    echo "$PUBLIC_URL" > /tmp/public_url.txt
     break
   fi
   sleep 1
@@ -347,6 +525,44 @@ if [ -z "$PUBLIC_URL" ]; then
   fail_start "cloudflared failed to issue a public HTTPS URL" "代理隧道" "未能生成公网 HTTPS 代理地址"
 fi
 
+if [ "$AUTO_REPAIR_LORA" = 1 ]; then
+  write_status "测试连接" "95%" "" "0.95" "true" "正在检查 Claude Code 能否收到回复…"
+  if ! python3 - "$PUBLIC_URL" "$LOCAL_KEY_FILE" "$ALIAS" <<'PY'
+import json, pathlib, sys, time, urllib.request, urllib.error
+url, key_path, model = sys.argv[1:]
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+client = urllib.request.build_opener(NoRedirect)
+headers = {"Authorization": "Bearer " + pathlib.Path(key_path).read_text().strip(),
+           "anthropic-version": "2023-06-01", "Content-Type": "application/json"}
+data = json.dumps({"model": model, "max_tokens": 16, "stream": False,
+                   "thinking": {"type": "disabled"},
+                   "messages": [{"role": "user", "content": "Reply only OK"}]}).encode()
+for attempt in range(6):
+    try:
+        req = urllib.request.Request(url + "/v1/messages", data=data, headers=headers)
+        with client.open(req, timeout=60) as response:
+            result = json.load(response)
+        if result.get("type") == "message" and any(
+            b.get("type") == "text" and b.get("text", "").strip() for b in result.get("content", [])
+        ):
+            break
+        raise SystemExit("Anthropic probe returned no text")
+    except urllib.error.HTTPError as err:
+        if err.code not in (404, 429, 500, 502, 503, 504, 530):
+            raise SystemExit(f"Anthropic probe HTTP {err.code}")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        pass
+    time.sleep(3)
+else:
+    raise SystemExit("Anthropic probe timed out")
+PY
+  then
+    fail_start "Anthropic request failed" "" "模型未能回复，实例仍在计费。请重新部署或关机。"
+  fi
+fi
+echo "$PUBLIC_URL" > /tmp/public_url.txt
 CLEANUP_ON_FAIL=0
 write_status "大模型已就绪" "在线" "${ALIAS}" "1.0" "unset" "API Key 鉴权保护 · ${MODEL_BASENAME}" "$PUBLIC_URL"
 echo "GPU=$GPU_NAME"

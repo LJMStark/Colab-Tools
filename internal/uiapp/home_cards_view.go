@@ -57,6 +57,9 @@ func (m *MainUI) bentoPowerHero(c *ui.Context, pal Palette, acc core.AccountProf
 		footRight = "仅存临时盘"
 	} else if acc.DeployRecipe == core.RecipeLLMProxy {
 		footRight = "大模型代理"
+		if acc.LLMPreset == core.LLMPresetQwen4Uncensored {
+			actionLabel, footRight = "开机并部署", "Qwen4"
+		}
 	} else if acc.DeployRecipe == core.RecipeNone {
 		footRight = "纯净算力"
 	}
@@ -122,8 +125,12 @@ func (m *MainUI) bentoPowerHero(c *ui.Context, pal Palette, acc core.AccountProf
 		actionLabel = "停止中…"
 		actionTint = nil
 		footRight = ""
+	} else if needsStatusCheck(rt) {
+		stateText, watchText, subLine = "云端状态", "待确认", "可能仍在计费"
+		actionLabel, footRight, actionTint = "暂不重复开机", "", nil
+		orbState = PowerOrbDisabled
 	} else {
-		rateEst := core.PrelaunchRateEstimate(acc)
+		_, rateEst := homeGPUPlan(acc)
 		if hrs, _, hasEst := rt.EstimatedHoursRemaining(acc); hasEst {
 			if acc.IsFreeOnly() {
 				subLine = fmt.Sprintf("%s · 约 %.0fh", rateEst, hrs)
@@ -289,6 +296,11 @@ func (m *MainUI) bentoBillingCU(c *ui.Context, pal Palette, acc core.AccountProf
 	} else if webBilling {
 		footLeft = fmt.Sprintf("网页端扣点 %.2f CU/h", rt.CURatePerHour)
 		footCol = pal.Amber
+	} else if needsStatusCheck(rt) {
+		footLeft = "等待更新"
+		if rt.LastUsageFetchAt != nil {
+			footLeft = "上次更新 " + rt.LastUsageFetchAt.Format("15:04")
+		}
 	} else if balanceFetchFailed {
 		footLeft = "点数读取失败"
 		footCol = pal.Amber
@@ -332,11 +344,6 @@ func (m *MainUI) bentoBillingCU(c *ui.Context, pal Palette, acc core.AccountProf
 
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
 			ui.Text(c, footLeft).FontSize(11).FontFeatures("tnum").TextColor(footCol).Grow(1).MaxLines(1).Ellipsis("…")
-			if balanceFetchFailed {
-				SilentLinkBtn(c, pal, "刷新", &pal.Amber, false, func() {
-					go m.Svc.RefreshAccount(acc.ID, true, false)
-				})
-			}
 			SilentLinkBtn(c, pal, "账单 ›", nil, false, func() {
 				m.Svc.SetSection(app.SectionHistory)
 			})
@@ -380,9 +387,17 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	case core.RecipeLLMProxy:
 		categoryBadge = "大模型"
 		iconCol = pal.Sky
-		if spec, ok := core.LookupLLMPreset(displayAcc.LLMPreset); ok {
+		effPreset := displayAcc.LLMPreset
+		if effPreset == "" && strings.TrimSpace(displayAcc.LLMHFRepo) == "" {
+			effPreset = core.LLMPresetDefault14B
+		}
+		if spec, ok := core.LookupLLMPreset(effPreset); ok {
 			taskTitle = spec.Label
-			taskFoot = spec.Subtitle
+			if displayAcc.AutoSyncCCSwitch {
+				taskFoot = "就绪后自动同步到 CC Switch"
+			} else {
+				taskFoot = spec.Subtitle
+			}
 		} else if _, alias, _, _ := core.EffectiveLLMConfig(displayAcc.LLMPreset, displayAcc.LLMHFRepo, displayAcc.LLMModelAlias, displayAcc.LLMModelFile, displayAcc.LLMContextSize); alias != "" {
 			taskTitle = alias
 			taskFoot = "自定义 GGUF 模型 · 自动同步工具"
@@ -473,17 +488,23 @@ func (m *MainUI) bentoCurrentTask(c *ui.Context, pal Palette, acc core.AccountPr
 	})
 
 	if pickerTrigger.Valid() {
-		m.renderTaskPickerPopover(c, pal, pickerTrigger, acc)
+		m.renderTaskPickerPopover(c, pal, pickerTrigger, acc, rt)
 	}
 }
 
-func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.Element, acc core.AccountProfile) {
+func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.Element, acc core.AccountProfile, rt core.AccountRuntimeState) {
+	// Keep a requested correction pending until the user has read any other alerts.
+	if m.ShowTaskPicker && (m.Svc.ViewState().ProblemCount > 0 || m.Svc.CurrentActionPrompt() != nil) {
+		return
+	}
 	ui.PopoverBase(c, anchor, &m.ShowTaskPicker, func(panel ui.Element) {
 		type taskPickerItem struct {
 			title, subtitle string
 			tint            ui.Color
 			recipe          core.DeployRecipe
 			variant         core.H3Variant
+			llmPreset       string
+			autoCCSwitch    bool
 		}
 		type taskPickerGroup struct {
 			heading string
@@ -496,27 +517,33 @@ func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.E
 			noneSub = "仅抢卡与守护（已配置 Drive 脚本，开机将执行）"
 		}
 
+		effCurLLMPreset := acc.LLMPreset
+		if effCurLLMPreset == "" && strings.TrimSpace(acc.LLMHFRepo) == "" {
+			effCurLLMPreset = core.LLMPresetDefault14B
+		}
+
 		groups := []taskPickerGroup{
 			{
 				heading: "视频创作（ComfyUI）",
 				items: []taskPickerItem{
-					{"H3 Flash 极速版", "6 步快出片 · 24G+ 显卡推荐", pal.Amber, core.RecipeH3Video, core.H3VariantFlash},
-					{"H3 原版 (31B)", "满血双权重 · 需 A100 高配 / G4 / H100", pal.Amber, core.RecipeH3Video, core.H3VariantOriginal},
-					{"轻量 GGUF", "8–15GB 显存 · 适配 L4 / T4 省点", pal.Amber, core.RecipeH3Video, core.H3VariantFlashGGUF},
-					{"自定义 H3", "指定 HF 仓库权重或仅用 Drive 现成模型", pal.Amber, core.RecipeH3Video, core.H3VariantCustom},
-					{"通用 ComfyUI", "纯净画布 · 自由安装节点与工作流", pal.Violet, core.RecipeComfyUIGeneral, ""},
+					{"H3 Flash 极速版", "6 步快出片 · 24G+ 显卡推荐", pal.Amber, core.RecipeH3Video, core.H3VariantFlash, "", false},
+					{"H3 原版 (31B)", "满血双权重 · 需 A100 高配 / G4 / H100", pal.Amber, core.RecipeH3Video, core.H3VariantOriginal, "", false},
+					{"轻量 GGUF", "8–15GB 显存 · 适配 L4 / T4 省点", pal.Amber, core.RecipeH3Video, core.H3VariantFlashGGUF, "", false},
+					{"自定义 H3", "指定 HF 仓库权重或仅用 Drive 现成模型", pal.Amber, core.RecipeH3Video, core.H3VariantCustom, "", false},
+					{"通用 ComfyUI", "纯净画布 · 自由安装节点与工作流", pal.Violet, core.RecipeComfyUIGeneral, "", "", false},
 				},
 			},
 			{
 				heading: "大模型与编程代理",
 				items: []taskPickerItem{
-					{"大模型代理", "兼容 Claude / OpenCode / Codex · 自动同步", pal.Sky, core.RecipeLLMProxy, ""},
+					{"Qwen4 35B 无审查", "自动选精度并配置 CC Switch", pal.Sky, core.RecipeLLMProxy, "", core.LLMPresetQwen4Uncensored, true},
+					{"大模型代理", "Qwen3 / Qwen2.5-Coder / 自定义 GGUF 仓库", pal.Sky, core.RecipeLLMProxy, "", "", false},
 				},
 			},
 			{
 				heading: "其他",
 				items: []taskPickerItem{
-					{noneTitle, noneSub, pal.TextMuted, core.RecipeNone, ""},
+					{noneTitle, noneSub, pal.TextMuted, core.RecipeNone, "", "", false},
 				},
 			},
 		}
@@ -540,6 +567,13 @@ func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.E
 						ui.Text(c, grp.heading).FontSize(10.5).FontWeight(600).TextColor(pal.TextFaint).Padding(1, 8, 1, 8)
 						for _, item := range grp.items {
 							selected := acc.DeployRecipe == item.recipe && (item.recipe != core.RecipeH3Video || acc.H3Variant == item.variant)
+							if selected && item.recipe == core.RecipeLLMProxy {
+								if item.llmPreset != "" {
+									selected = effCurLLMPreset == item.llmPreset
+								} else {
+									selected = effCurLLMPreset != core.LLMPresetQwen4Uncensored
+								}
+							}
 							row := ui.Row(c).FillWidth().Padding(5, 9).Radius(8).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).Focusable()
 							if selected {
 								row.Background(WithAlpha(item.tint, 0.13)).Border(1, WithAlpha(item.tint, 0.36))
@@ -550,6 +584,19 @@ func (m *MainUI) renderTaskPickerPopover(c *ui.Context, pal Palette, anchor ui.E
 								m.ShowTaskPicker = false
 								if item.recipe == core.RecipeH3Video {
 									m.selectH3Preset(acc, item.variant)
+								} else if item.recipe == core.RecipeLLMProxy && item.llmPreset != "" {
+									m.DraftAccountID = ""
+									m.Svc.RequestSelectLLMPreset(acc.ID, item.llmPreset, item.autoCCSwitch)
+								} else if item.recipe == core.RecipeLLMProxy {
+									m.DraftAccountID = ""
+									if !rt.Phase.IsRunning() && effCurLLMPreset == core.LLMPresetQwen4Uncensored {
+										m.Svc.RequestSelectLLMPreset(acc.ID, core.LLMPresetCoder32B, false)
+									} else {
+										m.Svc.RequestSelectTaskPreset(acc.ID, item.recipe, "")
+									}
+									if !rt.Phase.IsRunning() {
+										m.ShowTaskConfig = true
+									}
 								} else {
 									m.DraftAccountID = ""
 									m.Svc.RequestSelectTaskPreset(acc.ID, item.recipe, "")
@@ -588,7 +635,10 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 
 	BentoCard(c, pal, homeBentoCardHeight, func() {
 		if isLLM {
-			ctxBadge := fmt.Sprintf("%dK", rt.ContextLimit/1024)
+			ctxBadge := "自动匹配"
+			if rt.ServerHealthy && rt.ContextLimit > 0 {
+				ctxBadge = fmt.Sprintf("%dK", rt.ContextLimit/1024)
+			}
 			prog := 0.0
 			if rt.Phase.IsRunning() && rt.ServerHealthy {
 				prog = rt.ContextRatio()
@@ -619,19 +669,27 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 
 			ui.Spacer(c)
 
+			det := m.Svc.ViewState().ClientDetection
 			_, allSynced := llmClientSyncStatus(acc, rt)
+			useCCSwitchDirect := acc.AutoSyncCCSwitch || det.CCSwitchInstalled
 			syncLabel := "同步工具"
 			var syncTint *ui.Color
-			if allSynced {
+			if useCCSwitchDirect {
+				syncLabel = "启用 CC Switch"
+			} else if allSynced {
 				syncLabel = "✓ 已同步"
 				syncTint = &pal.Amber
 			}
-			syncDisabled := !rt.Phase.IsRunning() || rt.PublicURL == ""
+			syncDisabled := !rt.Phase.IsRunning() || rt.PublicURL == "" || !rt.ServerHealthy || rt.DeployRunning
 			ui.Row(c).FillWidth().Gap(6).Children(func() {
 				ActionBtn(c, pal, syncLabel, syncTint, "", true, syncDisabled, func() {
-					go m.Svc.SyncAllEnabledClients(acc.ID, false)
+					if useCCSwitchDirect {
+						go m.Svc.ActivateCCSwitchNow(acc.ID)
+					} else {
+						go m.Svc.SyncAllEnabledClients(acc.ID, false)
+					}
 				})
-				ActionBtn(c, pal, "Claude", nil, "", true, syncDisabled, func() {
+				ActionBtn(c, pal, "Claude", nil, "", !useCCSwitchDirect, syncDisabled || rt.LLMKeyURL != rt.PublicURL, func() {
 					m.Svc.LaunchClaudeTerminal(acc.ID)
 				})
 			})
@@ -643,15 +701,13 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 			badge := "仅存临时盘"
 			var alertTint *ui.Color
 			outputOnTemp := rt.IsTempOutputActive(acc)
+			tempCount := rt.TemporaryVideoCount(acc)
 			driveFallbackTemp := rt.Phase.IsRunning() && acc.UseGoogleDrive && rt.DriveMountedKnown && !rt.DriveActuallyMounted
-			newCount := rt.SessionNewVideoCount
-			if newCount == 0 && len(rt.SessionOutputs) > 0 {
-				newCount = len(rt.SessionOutputs)
-			}
+			newCount, partial := observedVideos(rt)
 			hasOutputs := len(rt.SessionOutputs) > 0
 
 			if acc.UseGoogleDrive {
-				badge = "Drive 存片"
+				badge = "计划存 Drive"
 			}
 			if rt.Phase.IsRunning() {
 				if rt.DeployRunning {
@@ -661,21 +717,21 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 					title = "部署中断"
 					badge = "失败"
 					alertTint = &pal.Coral
-				} else if outputOnTemp {
+				} else if tempCount != 0 || outputOnTemp && !hasOutputs || rt.WatchdogDeferredForTempOutputs {
 					alertTint = &pal.Coral
-					tempDisp := newCount
-					if tempDisp <= 0 && rt.TempOutputVideos > 0 {
-						tempDisp = rt.TempOutputVideos
-					}
-					if tempDisp > 0 {
-						badge = fmt.Sprintf("临时盘·%d条(关机清)", tempDisp)
+					if tempCount > 0 {
+						badge = fmt.Sprintf("临时盘·%d条(关机清)", tempCount)
+					} else if tempCount < 0 || rt.WatchdogDeferredForTempOutputs {
+						badge = "临时盘待核对"
 					} else {
 						badge = "仅存临时盘(关机清)"
 					}
+				} else if partial {
+					badge = "清单不完整"
 				} else if newCount > 0 {
 					badge = fmt.Sprintf("已出 %d 条", newCount)
 				} else if rt.ServerHealthy {
-					badge = "Drive 存片"
+					badge = "计划存 Drive"
 				} else {
 					badge = "未部署"
 				}
@@ -687,19 +743,13 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 			if rt.Phase.IsRunning() {
 				if rt.DeployRunning {
 					ringCol = pal.Amber
-					if rt.WorkloadMetricRatio != nil {
+					if rt.WorkloadMetricRatio != nil && !rt.DeployPreLaunch && strings.HasSuffix(rt.WorkloadMetricValue, "%") {
 						prog = *rt.WorkloadMetricRatio
-					} else {
-						prog = 0.25
 					}
 				} else if rt.DeployFailed {
 					ringCol = pal.Coral
 					prog = 0.0
-				} else if rt.WorkloadMetricRatio != nil && rt.ServerHealthy {
-					prog = *rt.WorkloadMetricRatio
-				} else if rt.QueueRunning > 0 {
-					prog = 0.72
-				} else if rt.ServerHealthy {
+				} else if rt.ServerHealthy && rt.QueueRunning+rt.QueuePending == 0 {
 					prog = 1.0
 				}
 			}
@@ -724,11 +774,18 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 								ui.Textf(c, "排队 %d", rt.QueuePending).FontSize(11.5).TextColor(pal.TextMuted).Padding(0, 0, 2, 0).MaxLines(1)
 							})
 						} else if hasOutputs {
-							ui.Textf(c, "新出 %d 条", max(1, newCount)).FontSize(20).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
+							countLabel := "新出 %d 条"
+							if partial {
+								countLabel = "至少 %d 条"
+							}
+							ui.Textf(c, countLabel, max(1, newCount)).FontSize(20).FontWeight(500).FontFeatures("tnum").TextColor(pal.TextPrimary).MaxLines(1)
 							subLoc := "最新：" + rt.SessionOutputs[0].Filename
 							subCol := pal.TextMuted
-							if !rt.SessionOutputs[0].SavedToDrive || outputOnTemp {
-								subLoc = "临时盘 · " + rt.SessionOutputs[0].Filename
+							if !rt.SessionOutputs[0].SavedToDrive {
+								subLoc = "位置待确认 · " + rt.SessionOutputs[0].Filename
+								if latestVideoOnTemp(rt) {
+									subLoc = "临时盘 · " + rt.SessionOutputs[0].Filename
+								}
 								subCol = pal.Coral
 							}
 							ui.Text(c, subLoc).FontSize(11).TextColor(subCol).MaxLines(1).Ellipsis("…")
@@ -748,7 +805,9 @@ func (m *MainUI) bentoWorkloadOutput(c *ui.Context, pal Palette, acc core.Accoun
 						ui.Text(c, subNote).FontSize(11).TextColor(pal.TextFaint).MaxLines(1).Ellipsis("…")
 					}
 				})
-				DrawProgressRing(c, pal, prog, ringCol, 34)
+				if prog > 0 {
+					DrawProgressRing(c, pal, prog, ringCol, 34)
+				}
 			})
 
 			ui.Spacer(c)
@@ -895,7 +954,7 @@ func (m *MainUI) bentoIdleWatchdog(c *ui.Context, pal Palette, acc core.AccountP
 	var alertTint *ui.Color
 	if inTempGrace {
 		iconCol = pal.Amber
-		badge = "护片宽限"
+		badge = "延后关机"
 		alertTint = &pal.Amber
 	} else if acc.AutoShutdownEnabled {
 		iconCol = pal.Cyan
@@ -921,7 +980,7 @@ func (m *MainUI) bentoIdleWatchdog(c *ui.Context, pal Palette, acc core.AccountP
 			} else if !rt.Phase.IsRunning() {
 				metricValueUnit(c, fmt.Sprintf("%d", acc.IdleTimeoutMinutes), 25, pal.TextPrimary, "min", 12.5, pal.TextMuted, 3)
 			} else if inTempGrace {
-				metricValueUnit(c, fmt.Sprintf("宽限 %d", remGraceMin), 21, pal.Amber, "min", 12, pal.Amber, 2)
+				metricValueUnit(c, fmt.Sprintf("还剩 %d", remGraceMin), 21, pal.Amber, "min", 12, pal.Amber, 2)
 			} else if wd.Kind == core.WatchdogPausedNoSignal {
 				ui.Text(c, "暂停").FontSize(22).FontWeight(500).TextColor(pal.Amber).MaxLines(1)
 			} else if rt.ActivitySignal.IsBusy() {
@@ -933,36 +992,13 @@ func (m *MainUI) bentoIdleWatchdog(c *ui.Context, pal Palette, acc core.AccountP
 
 		ui.Spacer(c)
 
-		// 4 borderless soft pills: 关 / 10m / 15m / 40m
-		activeMins := effectiveMins
-		ui.Row(c).FillWidth().Gap(4).Children(func() {
-			ui.Column(c).Grow(1).Children(func() {
-				ChipToggle(c, pal, "关", !acc.AutoShutdownEnabled, true, func() {
-					if acc.QueuePersistentMode {
-						m.Svc.ShowToast("持续守候开启时需保持自动关机保护，请先在「调整策略」关闭持续守候")
-						return
-					}
-					m.updateAccount(acc, func(cp *core.AccountProfile) { cp.AutoShutdownEnabled = false })
-				})
-			})
-			for _, mins := range []int{10, 15, 40} {
-				sel := activeMins == mins && acc.AutoShutdownEnabled
-				ui.Column(c).Grow(1).Children(func() {
-					ChipToggle(c, pal, fmt.Sprintf("%dm", mins), sel, true, func() {
-						m.updateAccount(acc, func(cp *core.AccountProfile) {
-							cp.IdleTimeoutMinutes = mins
-							cp.AutoShutdownEnabled = true
-						})
-					})
-				})
-			}
-		})
+		m.renderIdleChoices(c, pal, acc, effectiveMins, true)
 
 		foot := "已关停卡 · Google 仍回收久闲机"
 		footCol := pal.TextMuted
 		if acc.AutoShutdownEnabled {
 			if inTempGrace {
-				foot = fmt.Sprintf("护片宽限中 · %.2f CU/h", rt.CURatePerHour)
+				foot = fmt.Sprintf("已延后关机 · %.2f CU/h", rt.CURatePerHour)
 				footCol = pal.Amber
 			} else if rt.Phase.IsRunning() {
 				foot = fmt.Sprintf("当前空闲已计时 %s", core.FormatDuration(rt.IdleSeconds))
@@ -971,6 +1007,35 @@ func (m *MainUI) bentoIdleWatchdog(c *ui.Context, pal Palette, acc core.AccountP
 			}
 		}
 		ui.Text(c, foot).FontSize(11).TextColor(footCol).MaxLines(1).Ellipsis("…")
+	})
+}
+
+func (m *MainUI) renderIdleChoices(c *ui.Context, pal Palette, acc core.AccountProfile, activeMins int, compact bool) {
+	off, format := "不自动关机", "%d 分钟"
+	if compact {
+		off, format = "关", "%dm"
+	}
+	ui.Row(c).FillWidth().Gap(4).Children(func() {
+		ui.Column(c).Grow(1).Children(func() {
+			ChipToggle(c, pal, off, !acc.AutoShutdownEnabled, true, func() {
+				if acc.QueuePersistentMode {
+					m.Svc.ShowProblem("暂时无法关闭自动关机", "持续守候需要自动关机。请先在「高级设置」关闭持续守候。")
+					return
+				}
+				m.updateAccount(acc, func(cp *core.AccountProfile) { cp.AutoShutdownEnabled = false })
+			})
+		})
+		for _, mins := range []int{10, 15, 40} {
+			sel := activeMins == mins && acc.AutoShutdownEnabled
+			ui.Column(c).Grow(1).Children(func() {
+				ChipToggle(c, pal, fmt.Sprintf(format, mins), sel, true, func() {
+					m.updateAccount(acc, func(cp *core.AccountProfile) {
+						cp.IdleTimeoutMinutes = mins
+						cp.AutoShutdownEnabled = true
+					})
+				})
+			})
+		}
 	})
 }
 
@@ -1042,11 +1107,11 @@ func renderLLMPresetChips(c *ui.Context, pal Palette, gap float32, curPreset, cu
 	})
 }
 
-func (m *MainUI) validateCustomH3Source(rawRepo, rawFiles, errToast string) (repo, files string, ok bool) {
+func (m *MainUI) validateCustomH3Source(rawRepo, rawFiles, message string) (repo, files string, ok bool) {
 	repo = strings.TrimSpace(rawRepo)
 	files = core.SanitizeCustomHFFiles(rawFiles)
 	if !core.IsValidHFRepo(repo) || files == "" {
-		m.Svc.ShowToast(errToast)
+		m.Svc.ShowProblem("模型来源未保存", message)
 		return "", "", false
 	}
 	return repo, files, true
@@ -1057,23 +1122,23 @@ func (m *MainUI) validateAndParseLLMFields(isCustom bool, rawRepo, rawAlias, raw
 		repo = strings.TrimSpace(rawRepo)
 		alias = strings.TrimSpace(rawAlias)
 		if !core.IsValidHFRepo(repo) {
-			m.Svc.ShowToast(msgs.badRepo)
+			m.Svc.ShowProblem("模型参数未保存", msgs.badRepo)
 			return "", "", "", 0, false
 		}
 		if alias != "" && !core.IsValidModelAlias(alias) {
-			m.Svc.ShowToast(msgs.badAlias)
+			m.Svc.ShowProblem("模型参数未保存", msgs.badAlias)
 			return "", "", "", 0, false
 		}
 	}
 	file = strings.TrimSpace(rawFile)
 	if file != "" && !core.IsValidGGUFFileName(file) {
-		m.Svc.ShowToast(msgs.badFile)
+		m.Svc.ShowProblem("模型参数未保存", msgs.badFile)
 		return "", "", "", 0, false
 	}
 	if ctxRaw := strings.TrimSpace(rawCtx); ctxRaw != "" {
 		v, err := strconv.Atoi(ctxRaw)
 		if err != nil || core.SanitizeLLMContextSize(v) == 0 {
-			m.Svc.ShowToast(msgs.badCtx)
+			m.Svc.ShowProblem("模型参数未保存", msgs.badCtx)
 			return "", "", "", 0, false
 		}
 		ctxSize = v
@@ -1130,18 +1195,28 @@ func (m *MainUI) renderTaskConfigContent(c *ui.Context, pal Palette, acc core.Ac
 		})
 	} else if acc.DeployRecipe == core.RecipeLLMProxy {
 		curPreset := effectiveLLMPresetID(acc.LLMPreset, acc.LLMHFRepo, core.LLMPresetDefault14B)
-		_, effAlias, _, _ := core.EffectiveLLMConfig(acc.LLMPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
+		_, effAlias, _, _ := core.EffectiveLLMConfig(curPreset, acc.LLMHFRepo, acc.LLMModelAlias, acc.LLMModelFile, acc.LLMContextSize)
 		if effAlias == "" {
-			effAlias = "qwen2.5-14b"
+			effAlias = "自定义模型"
 		}
 		SectionCard(c, pal, "大模型代理模型配置", effAlias, func() {
 			renderLLMPresetChips(c, pal, 6, curPreset, "自定义 HF 仓库", func(sp core.LLMPresetSpec) {
 				m.LLMRepoDraft = ""
 				m.LLMAliasDraft = ""
+				m.LLMFileDraft, m.LLMCtxDraft = "", ""
 				m.updateAccount(acc, func(cp *core.AccountProfile) {
+					cp.LLMModelFile, cp.LLMContextSize = "", 0
 					cp.LLMPreset = sp.ID
 					cp.LLMHFRepo = ""
 					cp.LLMModelAlias = ""
+					if sp.ID == core.LLMPresetQwen4Uncensored {
+						cp.AutoSyncCCSwitch = true
+						defName := fmt.Sprintf("Colab (%s)", cp.DisplayName)
+						if strings.TrimSpace(cp.CCSwitchName) == "" || cp.CCSwitchName == defName {
+							cp.CCSwitchName = fmt.Sprintf("%s (%s)", sp.Label, cp.DisplayName)
+							m.CCSwitchNameDraft = cp.CCSwitchName
+						}
+					}
 				})
 			}, func() {
 				m.updateAccount(acc, func(cp *core.AccountProfile) { cp.LLMPreset = core.LLMPresetCustom })
@@ -1196,21 +1271,19 @@ func (m *MainUI) renderTaskConfigContent(c *ui.Context, pal Palette, acc core.Ac
 	}
 }
 
-// renderHomeOptionsDrawer renders the dedicated GPU Strategy, Drive storage & Per-GPU Override rules inspector.
 func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.AccountProfile, rt core.AccountRuntimeState) {
-	isVideo := !acc.EnableLLMModule && (acc.DeployRecipe.IsVideoComfy() || acc.WorkloadKind == core.WorkloadVideo)
-
-	// GPU Strategy & Persistent Queue
-	SectionCard(c, pal, "显卡怎么挑", core.EffectiveGPUPlanSummary(acc), func() {
+	targets, rate := homeGPUPlan(acc)
+	SectionCard(c, pal, "目标显卡", rate, func() {
+		eco := acc
+		eco.GPUStrategy = core.GPUStrategyEcoSaver
 		modes := []struct {
 			mode core.GPUStrategyMode
 			name string
 			desc string
-			tag  string
 		}{
-			{core.GPUStrategyAutoSmart, "智能挑卡", "按所选任务自动配最稳顺位，没货自动顺延", "推荐"},
-			{core.GPUStrategyEcoSaver, "省点模式", "优先 L4 (24G) / T4，每小时约 2.3 CU 最省钱", "省钱"},
-			{core.GPUStrategyCustom, "高级自定义", "自己排多卡顺位与两阶段保底", "老手"},
+			{core.GPUStrategyAutoSmart, "智能选卡", "按当前任务自动排序"},
+			{core.GPUStrategyEcoSaver, "省点模式", "尝试 " + core.QueueTargetsSummary(core.EffectiveQueueTargets(eco))},
+			{core.GPUStrategyCustom, "自定义顺序", "指定显卡和尝试顺序"},
 		}
 		ui.Grid(c).FillWidth().ColumnTracks(ui.Fr(1), ui.Fr(1), ui.Fr(1)).Gap(10).Children(func() {
 			for _, it := range modes {
@@ -1219,46 +1292,69 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 				if sel {
 					bg, border, borderW = WithAlpha(pal.Amber, 0.08), WithAlpha(pal.Amber, 0.72), 1.5
 				}
-				ui.Column(c).FillWidth().Padding(11, 12).Gap(4).Radius(11).Background(bg).Border(borderW, border).Cursor(ui.CursorPointer).OnClick(func() {
+				button := ui.Column(c).FillWidth().Padding(12).Gap(5).Radius(11).Background(bg).Border(borderW, border).
+					Role(ui.RoleButton).Label(it.name).AccessSelected(sel).Focusable().Cursor(ui.CursorPointer)
+				button.OnClick(func() {
 					m.updateAccount(acc, func(cp *core.AccountProfile) { cp.GPUStrategy = it.mode })
 				}).Children(func() {
-					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, it.name).FontSize(13.5).FontWeight(600).TextColor(pal.TextPrimary)
-						ui.Spacer(c)
-						var bt *ui.Color
 						if sel {
-							bt = &pal.Amber
+							ui.Spacer(c)
+							Badge(c, pal, "已选", &pal.Amber)
 						}
-						Badge(c, pal, it.tag, bt)
 					})
-					ui.Text(c, it.desc).FontSize(11.5).TextColor(pal.TextMuted).MaxLines(2)
+					ui.Text(c, it.desc).FontSize(12).TextColor(pal.TextMuted)
 				})
 			}
 		})
 
-		if acc.GPUStrategy == core.GPUStrategyAutoSmart {
-			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
-			m.renderSmartStrategyDetails(c, pal, acc)
-		} else if acc.GPUStrategy == core.GPUStrategyCustom {
+		ui.Text(c, targets).FontSize(12.5).TextColor(pal.TextMuted)
+		if acc.GPUStrategy == core.GPUStrategyCustom {
 			ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
 			m.renderCustomGPUStrategyDetails(c, pal, acc)
 		}
-
-		ui.Box(c).FillWidth().Height(1).Background(pal.Divider)
-		m.renderPersistentQueueSection(c, pal, acc)
 	})
 
-	m.renderGPUOverridesCard(c, pal, acc)
+	idleNote := "应用需保持运行，电脑需保持唤醒"
+	if !acc.AutoShutdownEnabled {
+		idleNote = "请手动关机，避免空闲时继续扣点"
+	}
+	SectionCard(c, pal, "空闲多久后关机", idleNote, func() {
+		m.renderIdleChoices(c, pal, acc, rt.EffectiveSessionIdleTimeout(acc), false)
+	})
 
-	if isVideo {
-		SectionCard(c, pal, "视频存储", "已自动启用本机加密直连与加速", func() {
+	if !acc.EnableLLMModule && (acc.DeployRecipe.IsVideoComfy() || acc.WorkloadKind == core.WorkloadVideo) {
+		SectionCard(c, pal, "", "", func() {
+			note := "如果连接失败，成片会留在临时盘，请在关机前下载。"
+			if !acc.UseGoogleDrive {
+				note = "成片只保存在临时盘，关机后会清空。请在关机前下载。"
+			}
 			settingSwitchRow(c, pal,
-				"成片自动存进 Google Drive",
-				"开启后自动缓存底座模型并实时保存成片，自定义目录可在「设置 → 高级选项」调整。",
-				13.5, 600, 12, 0, false, acc.UseGoogleDrive,
+				"将成片保存到 Google Drive", note,
+				13.5, 600, 12, 10, true, acc.UseGoogleDrive,
 				func(v bool) { m.updateAccount(acc, func(cp *core.AccountProfile) { cp.UseGoogleDrive = v }) },
 			)
 		})
+	}
+
+	if m.advancedHomeOptions == nil {
+		m.advancedHomeOptions = new(acc.EnableGPUOverrides || acc.QueuePersistentMode)
+	}
+	advanced := *m.advancedHomeOptions
+	label := "高级设置 ▾"
+	if advanced {
+		label = "收起高级设置 ▴"
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+		workstationButton(c, pal, label, false, func() { *m.advancedHomeOptions = !advanced })
+		ui.Text(c, "持续守候和显卡指定规则").FontSize(12).TextColor(pal.TextMuted)
+	})
+	if advanced {
+		SectionCard(c, pal, "", "", func() {
+			m.renderPersistentQueueSection(c, pal, acc)
+		})
+		m.renderGPUOverridesCard(c, pal, acc)
 	}
 
 	if rt.Phase.IsRunning() && acc.DeployRecipe.IsVideoComfy() {
@@ -1272,14 +1368,14 @@ func (m *MainUI) renderHomeOptionsDrawer(c *ui.Context, pal Palette, acc core.Ac
 }
 
 func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.AccountProfile) {
-	sub := "未开启（全部显卡按主页默认配置加载）"
+	sub := "未开启，所有显卡都使用默认配置"
 	if acc.EnableGPUOverrides {
-		sub = fmt.Sprintf("已开启 · %d 条显卡规则（未指定显卡走默认配置）", len(acc.GPUOverrides))
+		sub = fmt.Sprintf("已开启 · %d 条规则", len(acc.GPUOverrides))
 	}
-	SectionCard(c, pal, "按抢到的显卡切换配置", sub, func() {
+	SectionCard(c, pal, "显卡指定规则", sub, func() {
 		settingSwitchRow(c, pal,
-			"按抢到的显卡自动切换部署方案",
-			"为指定显卡（如 A100 高配 / A100 标准 / L4）绑定专属视频、大模型或脚本配置；A100 开机前按实测显存区分 80G 与 40G。",
+			"按分配到的显卡切换部署方案",
+			"可为不同显卡指定视频、大模型或脚本。A100 按开机后测得的显存匹配高配或标准规则。",
 			13, 600, 11.5, 10, true, acc.EnableGPUOverrides,
 			func(v bool) { m.updateAccount(acc, func(cp *core.AccountProfile) { cp.EnableGPUOverrides = v }) },
 		)
@@ -1333,7 +1429,7 @@ func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.Acc
 				})
 
 				ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "命中显卡：").FontSize(11.5).TextColor(pal.TextMuted)
+					ui.Text(c, "目标显卡").FontSize(11.5).TextColor(pal.TextMuted)
 					for _, hw := range queueables {
 						inThis := slices.Contains(rule.Accelerators, hw)
 						owner, taken := claimedBy[hw]
@@ -1344,7 +1440,7 @@ func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.Acc
 						}
 						ChipToggle(c, pal, lbl, inThis, false, func() {
 							if takenByOther {
-								m.Svc.ShowToast(fmt.Sprintf("%s 已被其他规则占用，请先在对应规则取消勾选", hw.ShortChipLabel()))
+								m.Svc.ShowProblem("这张显卡已有指定规则", fmt.Sprintf("请先在其他规则中取消勾选 %s，再回到这里选择。", hw.ShortChipLabel()))
 								return
 							}
 							mutateRule(idx, func(r *core.GPUOverrideRule) bool {
@@ -1448,10 +1544,12 @@ func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.Acc
 						})
 					}
 				case rule.DeployRecipe == core.RecipeLLMProxy:
-					curP := effectiveLLMPresetID(rule.LLMPreset, rule.LLMHFRepo, core.LLMPresetCoder14B)
+					curP := effectiveLLMPresetID(rule.LLMPreset, rule.LLMHFRepo, core.LLMPresetDefault14B)
 					renderLLMPresetChips(c, pal, 5, curP, "自定义仓库", func(spec core.LLMPresetSpec) {
 						mutateRule(idx, func(r *core.GPUOverrideRule) bool {
 							r.LLMPreset = spec.ID
+							r.LLMModelFile, r.LLMContextSize = "", 0
+							draft.LLMFile, draft.LLMCtx = "", ""
 							r.LLMHFRepo = ""
 							r.LLMModelAlias = ""
 							draft.LLMRepo = ""
@@ -1510,7 +1608,7 @@ func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.Acc
 								if ps := strings.TrimSpace(draft.RemotePort); ps != "" {
 									p, err := strconv.Atoi(ps)
 									if err != nil || p < 1024 || p > 65535 {
-										m.Svc.ShowToast("端口须在 1024–65535 之间")
+										m.Svc.ShowProblem("启动脚本设置未保存", "请填写 1024 到 65535 之间的端口号。")
 										return false
 									}
 									r.RemoteServicePort = p
@@ -1547,7 +1645,7 @@ func (m *MainUI) renderGPUOverridesCard(c *ui.Context, pal Palette, acc core.Acc
 				})
 			})
 			ui.Spacer(c)
-			ui.Text(c, "每张显卡最多归属一条规则，其余走主页默认配置").FontSize(11.5).TextColor(pal.TextMuted)
+			ui.Text(c, "每张显卡最多选一条规则，未指定的显卡使用默认配置").FontSize(11.5).TextColor(pal.TextMuted)
 		})
 	})
 }
@@ -1935,6 +2033,8 @@ func (m *MainUI) renderAccountsAndMachinesTable(c *ui.Context, pal Palette, sele
 						SilentLinkBtn(c, pal, "开机中…", &pal.Amber, true, nil)
 					case rt.Phase.Kind == core.PhaseStopping:
 						SilentLinkBtn(c, pal, "关机中…", &pal.Coral, true, nil)
+					case needsStatusCheck(rt):
+						SilentLinkBtn(c, pal, "查看", &pal.Amber, false, func() { m.Svc.SelectAccount(acc.ID) })
 					default:
 						SilentLinkBtn(c, pal, "启动", nil, !cliReady, func() {
 							m.Svc.DeployNow(acc.ID)

@@ -17,9 +17,12 @@ import (
 // which unit tests without a tray callback cannot observe at runtime.
 func TestServiceLockedMethodsDoNotReenterLock(t *testing.T) {
 	forbidden := map[string]bool{
-		"notifyUI":         true,
-		"ShowToast":        true,
-		"SendNotification": true,
+		"notifyUI":              true,
+		"ShowToast":             true,
+		"showProblem":           true,
+		"ShowProblem":           true,
+		"ShowProblemWithDetail": true,
+		"SendNotification":      true,
 	}
 
 	files, err := filepath.Glob("*.go")

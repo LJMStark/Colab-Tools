@@ -205,13 +205,10 @@ func (s *Service) CheckForUpdates(manual bool) {
 	s.LastUpdateCheckAt = &now
 	if err != nil {
 		s.UpdateError = err.Error()
-		if manual {
-			toast = "检查更新失败：" + err.Error()
-		}
 		s.mu.Unlock()
 		s.notifyUI()
-		if toast != "" {
-			s.ShowToast(toast)
+		if manual {
+			s.ShowProblemWithDetail("未能检查更新", "当前版本可以继续用。请检查网络后再点版本号重试。", err.Error())
 		}
 		return
 	}
@@ -373,7 +370,7 @@ func (s *Service) prepareStagedUpdate(info updater.ReleaseInfo, manual bool) (bo
 		s.mu.Unlock()
 		s.notifyUI()
 		if active && manual && !manualRequired {
-			s.ShowToast("准备更新失败：" + msg)
+			s.ShowProblemWithDetail("更新未能准备好", "仍在使用当前版本。请稍后点版本号重试。", msg)
 		}
 		return false, msg
 	}
@@ -588,7 +585,7 @@ func (s *Service) RequestInstallUpdate() {
 	}
 	// Never interrupt an in-flight stop/billing-protection operation
 	if stoppingActive {
-		s.ShowToast(fmt.Sprintf("%s 正在关机止损中，请等待关机确认完成后再升级", stoppingNames))
+		s.ShowProblem("请等关机完成再更新", fmt.Sprintf("%s 正在关机，确认停止前可能仍在扣点。", stoppingNames))
 		return
 	}
 
@@ -712,7 +709,7 @@ func (s *Service) performUpdateInstall() {
 		s.UpdateError = msg
 		s.mu.Unlock()
 		s.notifyUI()
-		s.ShowToast("自动升级暂缓：" + msg)
+		s.ShowProblem("已暂缓重启更新", msg)
 		return
 	}
 	if !stagedFilesPresent(s.stagedUpdate) {
@@ -723,7 +720,7 @@ func (s *Service) performUpdateInstall() {
 		s.mu.Unlock()
 		removeDirIfSet(stale)
 		s.notifyUI()
-		s.ShowToast("已暂存的安装包已失效，请再次点击重试下载")
+		s.ShowProblem("安装包已失效", "当前版本可以继续用。请重新点击版本号下载更新。")
 		return
 	}
 	staged := *s.stagedUpdate
@@ -757,7 +754,7 @@ func (s *Service) performUpdateInstall() {
 		s.mu.Unlock()
 		removeDirIfSet(discardDir)
 		s.notifyUI()
-		s.ShowToast("自动升级暂缓：" + msg)
+		s.ShowProblemWithDetail("更新未能完成", "当前版本仍在运行。请稍后再试。", msg)
 	}
 
 	handoverPath, hErr := s.prepareUpgradeHandoverAndFlush(info.Version)
@@ -836,18 +833,8 @@ func (s *Service) handlePostTelemetryHandover(acc core.AccountProfile, expectedE
 	}
 	if checkLLM {
 		go func(account core.AccountProfile, ep string) {
-			ctx, cancel := s.serviceContext()
-			defer cancel()
-			hasKey := false
-			if key, err := s.Vault.LoadLLMAPIKey(account.ID); err == nil && strings.TrimSpace(key) != "" {
-				hasKey = true
-			} else if fetched := s.Engine.FetchRemoteAPIKeySafely(ctx, account); fetched != "" {
-				if s.Vault.SaveLLMAPIKey(account.ID, fetched) == nil {
-					hasKey = true
-				}
-			}
-			// Silently refresh enabled IDE clients if they have not been synced in this new process yet
-			if hasKey {
+			// Sync obtains the key for the restored tunnel and binds it to the current URL.
+			if current := s.StateFor(account.ID); current.ActiveEndpoint == ep && current.PublicURL != "" {
 				s.SyncAllEnabledClients(account.ID, true)
 			}
 			s.mu.Lock()

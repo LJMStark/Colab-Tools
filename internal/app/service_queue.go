@@ -207,7 +207,7 @@ func clearLastError(rt *core.AccountRuntimeState) {
 	rt.LastErrorRaw = ""
 }
 
-func (s *Service) setReconcileError(accountID, title, msg string, markPending bool) {
+func (s *Service) setReconcileError(accountID, title, msg, raw string, markPending bool) {
 	s.mutateAndNotify(func() {
 		rt := s.Runtime[accountID]
 		if markPending {
@@ -215,6 +215,7 @@ func (s *Service) setReconcileError(accountID, title, msg string, markPending bo
 		}
 		rt.LastErrorTitle = title
 		rt.LastError = msg
+		rt.LastErrorRaw = raw
 		rt.LastErrorAction = "reconcile"
 		s.Runtime[accountID] = rt
 	})
@@ -243,7 +244,7 @@ func (s *Service) notifyAllocatedAfterCancel(accountID, hw, actionHint string) {
 	_ = s.refreshAccount(accountID, true)
 	hwLbl := nonEmptyOrDefault(hw, "云端显卡")
 	warn := fmt.Sprintf("取消排队时云端已完成 %s 分配（正在计费），未自动部署；如无需使用%s", hwLbl, actionHint)
-	s.ShowToast(warn)
+	s.ShowProblem("取消排队时已开机", warn)
 	s.SendNotification("排队已取消，但机器已开机计费", warn, true)
 }
 
@@ -314,8 +315,8 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 	defer cancel()
 	sessions, err := s.Engine.FetchSessions(ctx, acc)
 	if err != nil {
-		s.setReconcileError(accountID, "核对云端状态失败，暂不允许重新开卡",
-			fmt.Sprintf("查询云端运行中机器失败（%s），请稍候重试核对以免重复计费。", err.Error()), hasPending)
+		s.setReconcileError(accountID, "暂无法确认云端状态",
+			"未能连上 Google 查询运行中实例（未新扣费）。请检查网络后点「确认状态」重试。", err.Error(), hasPending)
 		return
 	}
 
@@ -350,18 +351,18 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 		if matchedTarget != nil {
 			_ = s.refreshAccount(accountID, true)
 		}
-		s.setReconcileError(accountID, "检测到新增未跟踪云端机器（可能正在计费）",
-			fmt.Sprintf("核对发现 %d 台新增未绑定机器正在运行，为安全起见未自动关机且已暂停新开卡；请前往 Colab 网页核对处理后再点「立即核对状态」。", len(extraAdded)), true)
-		s.SendNotification("检测到新增云端机器（可能正在计费）", "请核对云端运行中机器列表或前往 Colab 网页确认", true)
+		s.setReconcileError(accountID, "发现新增运行中实例（可能正在计费）",
+			fmt.Sprintf("云端出现 %d 台未绑定的运行中实例，已暂停新开机防止多扣费。请点「打开 Colab 网页」关闭多余实例后再点「确认状态」。", len(extraAdded)), "", true)
+		s.SendNotification("发现新增云端实例（可能正在计费）", "请打开 Colab 网页确认是否需要关闭", true)
 		return
 	}
 
 	if matchedTarget != nil {
 		if err := s.clearPendingProvisionIfToken(accountID, expectedToken); err != nil {
-			s.ShowToast("清理本地防重记录失败：" + err.Error())
+			s.ShowProblemWithDetail("未能清理本地申请记录", "云端算力实例仍在运行并计费。请刷新状态，核对运行中的实例。", err.Error())
 		}
 		_ = s.refreshAccount(accountID, true)
-		s.ShowToast(fmt.Sprintf("核对完成：%s 已在云端开机（正在计费）", nonEmptyOrDefault(matchedTarget.Hardware, "云端显卡")))
+		s.ShowToast(fmt.Sprintf("已确认：%s 正在云端运行（计费中）", nonEmptyOrDefault(matchedTarget.Hardware, "云端显卡")))
 		s.notifyUI()
 		return
 	}
@@ -369,14 +370,14 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 	// Startup automatic reconcile right after a crash (<3m since submission) must NOT clear the pending lock
 	// on a single empty listing because Colab backend provisioning can still complete asynchronously.
 	if !manual && hasPending && time.Since(pending.StartedAt) < 3*time.Minute {
-		s.setReconcileError(accountID, "上次开机申请距今不足 3 分钟，暂待二次核实",
-			"云端可能仍在异步分配机器；请稍候再点「立即核对状态」确认未产生计费机器后再重新开卡。", true)
+		s.setReconcileError(accountID, "上次开机申请刚发出，请再确认一次",
+			"云端可能仍在分配算力实例。请稍等片刻点「确认状态」，确认未开机后再重开。", "", true)
 		return
 	}
 
 	if err := s.clearPendingProvisionIfToken(accountID, expectedToken); err != nil {
-		s.setReconcileError(accountID, "更新本地防重记录失败",
-			fmt.Sprintf("云端暂未发现新增机器，但清理本地防重记录失败（%s），请稍候重试核对。", err.Error()), true)
+		s.setReconcileError(accountID, "本地记录更新失败",
+			"云端确认无新开机实例，但更新本地记录失败，请再点一次「确认状态」。", err.Error(), true)
 		return
 	}
 	s.mutateAndNotify(func() {
@@ -384,7 +385,7 @@ func (s *Service) reconcilePendingProvision(accountID string, manual bool) {
 		clearLastError(&cur)
 		s.Runtime[accountID] = cur
 	})
-	s.ShowToast("核对完成：云端暂无新增开机机器，现在可以安全重新申请")
+	s.ShowToast("已确认云端无运行实例，可以放心开机")
 }
 
 // OpenColabWebForAccount guides users to try the Colab web UI for the exact Google account (`authuser`).
@@ -397,7 +398,7 @@ func (s *Service) OpenColabWebForAccount(accountID string) {
 	s.mu.RUnlock()
 
 	if isQueuing && inFlight {
-		s.ShowToast("当前有开机请求在途或正在核账，请先取消并等核对完成后再打开网页")
+		s.ShowProblem("请先确认开机状态", "开机请求已发出，可能开始扣点。请先取消排队并等核对完成后再打开网页。")
 		return
 	}
 	if isQueuing {
@@ -429,12 +430,12 @@ func (s *Service) StartAccountSession(accountID string) {
 	if rt.QueueCircuitBreakTill != nil && rt.QueueCircuitBreakTill.After(time.Now()) {
 		remMin := remainingCooldownMinutes(*rt.QueueCircuitBreakTill)
 		s.mu.Unlock()
-		s.ShowToast(fmt.Sprintf("Google 限流冷静等待中（还剩约 %d 分钟），到期后可继续申请以保护账号", remMin))
+		s.ShowProblem("Google 暂时限制了申请次数", fmt.Sprintf("本次未提交开机申请。请在约 %d 分钟后重试。", remMin))
 		return
 	}
 	if s.ActiveQueueAccountID != "" && s.ActiveQueueAccountID != accountID {
 		s.mu.Unlock()
-		s.ShowToast("已有其他账号在排队拿卡或核对中（单通道防风控）")
+		s.ShowProblem("已有其他账号在申请显卡", "本次未开机，不扣点。请等另一个账号完成排队或状态核对后再试。")
 		return
 	}
 	if s.ActiveQueueAccountID == accountID {
@@ -444,7 +445,7 @@ func (s *Service) StartAccountSession(accountID string) {
 	}
 	if compatErr := core.CheckTaskHardwareCompatibility(acc); compatErr != nil {
 		s.mu.Unlock()
-		s.ShowToast(compatErr.Error())
+		s.showProblem(hardwareProblem(acc.ID, compatErr))
 		return
 	}
 	delete(s.skipNextDriveMount, accountID)
@@ -504,7 +505,7 @@ func (s *Service) StartAccountSession(accountID string) {
 	if showPreDrivePrompt {
 		s.presentDriveAuthPreparingPrompt(acc, true)
 	} else if warnPersistentDrive {
-		s.ShowToast("持续守候已启动：抢到卡后需在 90 秒内点浏览器「允许」挂网盘，若不在电脑前将自动切纯云端运行")
+		s.ShowToast(driveApprovalNote(acc, false))
 	}
 	go s.runPoliteQueue(ctx, acc, token)
 }
@@ -602,9 +603,9 @@ func (s *Service) reconcileUncertainProvision(
 	defer cancelRec()
 
 	for idx, waitDur := range delays {
-		detail := fmt.Sprintf("正在进行第 %d/%d 次云端核账（确认是否已开机）…", idx+1, len(delays))
+		detail := fmt.Sprintf("正在确认云端是否已开机（第 %d/%d 次）…", idx+1, len(delays))
 		if waitDur > 0 {
-			detail = fmt.Sprintf("结果暂未确认，%ds 后进行第 %d/%d 次云端核账…", max(1, int(waitDur.Seconds())), idx+1, len(delays))
+			detail = fmt.Sprintf("%ds 后再次确认云端是否已开机（第 %d/%d 次）…", max(1, int(waitDur.Seconds())), idx+1, len(delays))
 		}
 		s.mutateAndNotify(func() {
 			if s.isQueueTokenOwnerLocked(acc.ID, token) {
@@ -669,7 +670,7 @@ func (s *Service) reconcileUncertainProvision(
 			outcome := core.ProvisionOutcome{
 				Kind:    core.OutcomeUncertain,
 				Code:    "ORPHAN_OR_UNEXPECTED_SESSION",
-				Message: fmt.Sprintf("核账发现 %d 台新增云端机器（可能含未绑定名称的机器正在计费），已暂停自动排队且未自动关机；请查看下方列表或前往 Colab 网页核对后再点「立即核对状态」", len(added)),
+				Message: fmt.Sprintf("发现 %d 台新增云端实例（可能正在计费），已停止排队。请点「打开 Colab 网页」检查后再点「确认状态」。", len(added)),
 			}
 			logQueueOnce("", false, false, core.AllocTagError, outcome.Message)
 			s.handleProvisionFailure(acc, outcome)
@@ -689,14 +690,14 @@ func (s *Service) reconcileUncertainProvision(
 	finalCancelled := wasUserCancel || s.isQueueCancellingLocked(acc.ID, token) || !s.isQueueTokenOwnerLocked(acc.ID, token)
 	s.mu.RUnlock()
 	if finalCancelled {
-		logQueueOnce("", false, false, core.AllocTagCancelled, "排队在途取消，结果待核实")
+		logQueueOnce("", false, false, core.AllocTagCancelled, "排队取消，待确认状态")
 		s.mu.Lock()
 		rt := s.Runtime[acc.ID]
 		rt.Phase = core.InstancePhase{Kind: core.PhaseOffline}
 		rt.PendingProvisionCheck = true
-		rt.PendingProvisionNote = "取消时尚有申请在途，3 次核对暂未查到新机器；请点「立即核对状态」确认后再重新申请。"
-		rt.LastErrorTitle = "已取消排队，但上次申请结果待核实"
-		rt.LastError = "取消时尚有申请在途，3 次核对暂未查到新机器；为防稍后延迟开机扣费，请点右侧「立即核对状态」确认后再重新申请。"
+		rt.PendingProvisionNote = "取消时刚发出申请，暂未查到新实例。为防延迟开机扣费，请稍后点「确认状态」再重开。"
+		rt.LastErrorTitle = "已取消排队，请确认云端未开机"
+		rt.LastError = rt.PendingProvisionNote
 		rt.LastErrorAction = "reconcile"
 		s.Runtime[acc.ID] = rt
 		s.mu.Unlock()
@@ -706,7 +707,7 @@ func (s *Service) reconcileUncertainProvision(
 
 	out := origOutcome
 	if strings.TrimSpace(out.Message) == "" {
-		out.Message = "本次开机申请结果尚未确认，已暂停继续抢卡以防重复计费；请稍候点「立即核对状态」核实。"
+		out.Message = "开机结果暂未确认（已暂停重试防重复扣费）。请稍后点「确认状态」检查。"
 	}
 	out.Kind = core.OutcomeUncertain
 	logQueueOnce(out.Hardware, false, false, core.AllocTagError, out.Message)
@@ -839,10 +840,19 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				return
 			}
 			if sessErr != nil {
+				if isRefreshAuthError(sessErr.Error()) {
+					failQueue(core.ProvisionOutcome{
+						Kind:      core.OutcomeAuthError,
+						Code:      "AUTH",
+						Message:   "Google 登录已过期（未扣费），请点「重新授权」登录后再开机。",
+						RawDetail: sessErr.Error(),
+					}, core.AllocTagError)
+					return
+				}
 				failQueue(core.ProvisionOutcome{
 					Kind:      core.OutcomeUncertain,
 					Code:      "PREFLIGHT_SESSIONS_FAILED",
-					Message:   "开卡前无法确认云端运行中机器列表，为避免重复计费已暂停申请；请检查网络或重新授权后再试",
+					Message:   "尚未提交开机申请。请刷新状态后再试。",
 					RawDetail: sessErr.Error(),
 				}, core.AllocTagError)
 				return
@@ -855,7 +865,7 @@ func (s *Service) runPoliteQueue(ctx context.Context, acc core.AccountProfile, t
 				failQueue(core.ProvisionOutcome{
 					Kind:    core.OutcomeUncertain,
 					Code:    "SESSION_COUNT_MISMATCH",
-					Message: fmt.Sprintf("云端用量显示已有 %d 台活跃机器，但会话列表为空；为防重复开卡已暂停，请先刷新核实", effectiveActiveAssignments),
+					Message: fmt.Sprintf("账号显示已有 %d 台实例在计费，但列表暂未刷出。请点「打开 Colab 网页」或「确认状态」核实。", effectiveActiveAssignments),
 				}, core.AllocTagError)
 				return
 			}
@@ -1195,26 +1205,36 @@ func (s *Service) CancelQueue(accountID string) {
 type provisionFailureMeta struct{ title, notifyTitle, action string }
 
 var provisionFailureTable = map[core.ProvisionOutcomeKind]provisionFailureMeta{
-	core.OutcomeRateLimited:        {"Google 提示请求偏频繁，已自动冷静等待", "请求偏频繁，已暂停自动申请", "rate_limited"},
-	core.OutcomePrecondition412:    {"已有运行中机器，达到同时开机上限", "开机未成功：已有旧机在运行", "stop_existing"},
-	core.OutcomeAuthError:          {"Google 账号需要重新授权", "开机未成功：Google 授权已过期", "reauth"},
-	core.OutcomeUnsupportedTier400: {"当前账号暂不支持所选显卡", "开机未成功：暂不支持所选显卡", "retry"},
-	core.OutcomeBudgetExhausted:    {"没抢到卡，排队已结束", "没抢到卡，排队已结束", "retry"},
-	core.OutcomeCapacity503:        {"热门显卡暂时没货", "没抢到卡，热门显卡暂时没货", "retry"},
-	core.OutcomeUncertain:          {"本次申请结果待核实（已防重复开卡）", "开机结果待核实", "reconcile"},
-	core.OutcomePreSubmitError:     {"提交申请前网络连接失败", "开机未成功：网络连接失败", "retry"},
+	core.OutcomeRateLimited:        {"请求较频繁，暂停申请保护账号", "请求较频繁，已暂停自动申请", "rate_limited"},
+	core.OutcomePrecondition412:    {"已有运行中的算力实例", "开机未成功：已有实例在运行", "stop_existing"},
+	core.OutcomeAuthError:          {"Google 登录已过期", "开机未成功：登录已过期", "reauth"},
+	core.OutcomeUnsupportedTier400: {"当前账号暂不支持所选显卡", "开机未成功：不支持所选显卡", "retry"},
+	core.OutcomeBudgetExhausted:    {"排队结束，暂未抢到目标显卡", "排队结束，暂未抢到显卡", "retry"},
+	core.OutcomeCapacity503:        {"目标显卡暂时没货", "目标显卡暂时没货", "retry"},
+	core.OutcomeUncertain:          {"连接中断，请确认云端是否已开机", "开机状态待确认", "reconcile"},
+	core.OutcomeTransientError:     {"暂时无法确认是否已开机", "开机状态待确认", "reconcile"},
+	core.OutcomePreSubmitError:     {"网络连接失败，申请未发出", "开机未成功：网络连接失败", "retry"},
 }
 
 func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.ProvisionOutcome) {
 	if outcome.Code == "CANCELLED" {
 		return
 	}
-	meta := provisionFailureMeta{"本次申请未成功，可直接重试", "开机未成功", "retry"}
+	meta := provisionFailureMeta{"开机未成功", "开机未成功", "retry"}
 	if mapped, ok := provisionFailureTable[outcome.Kind]; ok {
 		meta = mapped
 	}
 	if outcome.Kind == core.OutcomePreSubmitError && outcome.Code == "PROXY_ERROR" {
-		meta = provisionFailureMeta{"开机请求代理连接失败", "开机代理连接失败", "open_settings"}
+		meta = provisionFailureMeta{"连不上开机代理，申请未发出", "开机代理连接失败", "open_settings"}
+	}
+	if outcome.Code == "PREFLIGHT_SESSIONS_FAILED" {
+		meta = provisionFailureMeta{"暂时查不到云端状态", "暂时查不到云端状态", "refresh"}
+	}
+	problem := Problem{Title: meta.title, Message: outcome.Message, AccountID: acc.ID, RawDetail: outcome.RawDetail}
+	if outcome.Code == "INCOMPATIBLE_HARDWARE" {
+		if conflict := core.CheckTaskHardwareCompatibility(acc); conflict != nil {
+			problem = hardwareProblem(acc.ID, conflict)
+		}
 	}
 
 	_, hasPending := s.getPendingProvision(acc.ID)
@@ -1222,14 +1242,14 @@ func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.P
 	s.mu.Lock()
 	rt := s.Runtime[acc.ID]
 	rt.Phase = core.InstancePhase{Kind: core.PhaseOffline}
-	rt.LastError = outcome.Message
-	rt.LastErrorTitle = meta.title
+	rt.LastError = problem.Message
+	rt.LastErrorTitle = problem.Title
 	rt.LastErrorAction = meta.action
 	rt.LastErrorRaw = outcome.RawDetail
 	rt.LastAllocHadShortage = outcome.Kind == core.OutcomeCapacity503 || outcome.Kind == core.OutcomeBudgetExhausted
 	if outcome.Kind == core.OutcomeUncertain && hasPending {
 		rt.PendingProvisionCheck = true
-		rt.PendingProvisionNote = "本次开机申请结果尚未确认，已停止自动续抢以防重复计费；请稍候点「立即核对状态」或在 Colab 网页确认。"
+		rt.PendingProvisionNote = "刚才申请时连接中断，已停止重试防重复扣费。请点「确认状态」或去 Colab 网页检查。"
 	}
 	needSave := false
 	if outcome.Kind == core.OutcomeRateLimited {
@@ -1256,7 +1276,7 @@ func (s *Service) handleProvisionFailure(acc core.AccountProfile, outcome core.P
 		go s.refreshAccount(acc.ID, true)
 	}
 
-	s.ShowToast(outcome.Message)
+	s.showProblem(problem)
 	s.SendNotification(meta.notifyTitle, nonEmptyOrDefault(outcome.Message, "请打开主控制台查看详细原因"), true)
 }
 
@@ -1266,7 +1286,7 @@ func (s *Service) ClearCooldown(accountID string) {
 	if isRealRateLimitCooldown(rt, time.Now()) {
 		remMin := remainingCooldownMinutes(*rt.QueueCircuitBreakTill)
 		s.mu.Unlock()
-		s.ShowToast(fmt.Sprintf("为保护账号不被封禁，真实限流冷静期不可提前跳过（还剩约 %d 分钟）", remMin))
+		s.ShowProblem("暂时无法跳过等待", fmt.Sprintf("Google 限制了申请次数。请在约 %d 分钟后重试。", remMin))
 		return
 	}
 	rt.QueueCircuitBreakTill = nil

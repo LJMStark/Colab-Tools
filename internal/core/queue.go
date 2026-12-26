@@ -347,11 +347,18 @@ func ParseRetryAfterDuration(text string) time.Duration {
 
 // SanitizeRawErrorSnippet extracts one compact, readable diagnostic line from CLI output.
 func SanitizeRawErrorSnippet(stdout, stderr string) string {
+	isCLINotice := func(ln string) bool {
+		low := strings.ToLower(ln)
+		return strings.HasPrefix(low, "[colab] creating session") ||
+			strings.HasPrefix(low, "[colab] a new version") ||
+			strings.HasPrefix(low, "[colab] new version") ||
+			(strings.HasPrefix(low, "[colab] ") && containsAny(low, "upgrade", "update", "pipx", "uv tool"))
+	}
 	pick := func(raw string) string {
 		lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 		for i := len(lines) - 1; i >= 0; i-- {
 			ln := strings.TrimSpace(lines[i])
-			if ln == "" || strings.HasPrefix(ln, "Traceback ") || strings.HasPrefix(ln, "File \"") || strings.HasPrefix(ln, "[colab] Creating session") {
+			if ln == "" || strings.HasPrefix(ln, "Traceback ") || strings.HasPrefix(ln, "File \"") || isCLINotice(ln) {
 				continue
 			}
 			if len(ln) > 180 {
@@ -377,14 +384,14 @@ type provisionFailureRule struct {
 }
 
 var provisionFailureRules = []provisionFailureRule{
-	{http412Re, []string{"precondition failed", "too many assignments", "allocation refused"}, OutcomePrecondition412, "412", "Google 暂时拒绝了 %s 申请（可能已有运行中机器，或该卡暂时满载）", true},
-	{http400Re, []string{"backend rejected accelerator", "not have quota or entitlement", "bad request"}, OutcomeUnsupportedTier400, "400", "当前账号暂不支持或暂无 %s 配额，将自动改试下一张卡", true},
+	{http412Re, []string{"precondition failed", "too many assignments", "allocation refused"}, OutcomePrecondition412, "412", "当前账号已有运行中的算力实例，达到上限（未新开实例）。可点右侧先关闭旧实例。", true},
+	{http400Re, []string{"backend rejected accelerator", "not have quota or entitlement", "bad request"}, OutcomeUnsupportedTier400, "400", "当前账号暂无 %s 配额（未扣费），将自动改试下一张卡。", true},
 	// Explicit capacity exhaustion: server definitively rejected allocation (0 VMs created).
-	{http503Re, []string{"service unavailable", "insufficient capacity", "cannot connect to gpu backend"}, OutcomeCapacity503, "503", "%s 当前暂时没货，将自动改试下一张卡", true},
+	{http503Re, []string{"service unavailable", "insufficient capacity", "cannot connect to gpu backend"}, OutcomeCapacity503, "503", "%s 暂时没货（未扣费），将自动改试下一张卡。", true},
 	// Provable proxy failure before reaching Google: stop immediately and guide user (never silently bypass proxy).
-	{nil, []string{"proxyerror", "cannot connect to proxy", "unable to connect to proxy", "tunnel connection failed", "missing dependencies for socks", "sockshttpconnectionpool", "sockshttpsconnectionpool"}, OutcomePreSubmitError, "PROXY_ERROR", "开机请求代理连接失败，请到「设置 → 高级选项」检查代理地址与端口（或清空代理）后重试", false},
+	{nil, []string{"proxyerror", "cannot connect to proxy", "unable to connect to proxy", "tunnel connection failed", "missing dependencies for socks", "sockshttpconnectionpool", "sockshttpsconnectionpool"}, OutcomePreSubmitError, "PROXY_ERROR", "连不上你设置的开机代理（未扣费）。请点「检查代理」修改或清空后重试。", false},
 	// Provable pre-submit network failure (DNS / refused / connect timeout before request delivery).
-	{nil, []string{"failed to resolve", "nodename nor servname", "name or service not known", "temporary failure in name resolution", "connection refused", "connecttimeout", "connect timed out", "network is unreachable"}, OutcomePreSubmitError, "PRE_SUBMIT", "申请 %s 前网络连接失败，未向云端重复提交，请检查网络后重试", true},
+	{nil, []string{"failed to resolve", "nodename nor servname", "name or service not known", "temporary failure in name resolution", "connection refused", "connecttimeout", "connect timed out", "network is unreachable"}, OutcomePreSubmitError, "PRE_SUBMIT", "申请 %s 前网络连接失败（未扣费），请检查本机网络后重试。", true},
 }
 
 // ClassifyProvisionFailure classifies a failed `colab new` run against real google-colab-cli 0.8.x outputs.
@@ -396,12 +403,12 @@ func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targe
 		return ProvisionOutcome{Kind: kind, Hardware: targetDisplay, Code: code, Message: msg, RawDetail: raw}
 	}
 	if timedOut {
-		return mkOutcome(OutcomeUncertain, "TIMEOUT", fmt.Sprintf("申请 %s 等待响应超时，结果暂未确认，正在核实云端是否已分配机器以防重复计费", targetDisplay))
+		return mkOutcome(OutcomeUncertain, "TIMEOUT", fmt.Sprintf("申请 %s 等待超时，正在确认云端是否已开机（防止重复扣费）。", targetDisplay))
 	}
 	cleaned := stripSessionBannerLines(stderr) + "\n" + stripSessionBannerLines(stdout)
 	combined := strings.ToLower(cleaned)
 	if containsAny(combined, "abusive", "blocked from accessing") {
-		return mkOutcome(OutcomeRateLimited, "ABUSE_BLOCK", "Google 提示当前账号访问受限，为保护账号先暂停自动申请 15 分钟")
+		return mkOutcome(OutcomeRateLimited, "ABUSE_BLOCK", "Google 暂时限制了申请请求（未新扣费），自动暂停 15 分钟保护账号。")
 	}
 	if http429Re.MatchString(cleaned) || containsAny(combined, "too many requests", "rate limit") {
 		ra := ParseRetryAfterDuration(cleaned)
@@ -409,12 +416,12 @@ func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targe
 		if ra > QueueCircuitBreakerCooldown {
 			waitMin = max(waitMin, int(math.Ceil(ra.Minutes())))
 		}
-		out := mkOutcome(OutcomeRateLimited, "429", fmt.Sprintf("Google 提示请求偏频繁 (429)，已自动冷静等待约 %d 分钟以保护账号", waitMin))
+		out := mkOutcome(OutcomeRateLimited, "429", fmt.Sprintf("请求较频繁（未新扣费），自动暂停约 %d 分钟保护账号。", waitMin))
 		out.RetryAfter = ra
 		return out
 	}
 	if http401403Re.MatchString(cleaned) || containsAny(combined, "unauthorized", "forbidden", "invalid_grant", "reauthenticate", "to authorize colab-cli", "no valid default credentials") {
-		return mkOutcome(OutcomeAuthError, "AUTH", "Google 账号登录已过期或无权限，请去「账号」页重新授权后再开机")
+		return mkOutcome(OutcomeAuthError, "AUTH", "Google 登录已过期（未扣费），请点「重新授权」登录后再开机。")
 	}
 	// Uncertain delivery outcomes MUST be checked before generic 400/503 matching so timeouts/disconnects
 	// are never misclassified as safe-to-retry rejections.
@@ -428,7 +435,7 @@ func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targe
 		case strings.Contains(combined, "gateway timeout") || word504Re.MatchString(cleaned):
 			code = "504"
 		}
-		return mkOutcome(OutcomeUncertain, code, fmt.Sprintf("申请 %s 时网络或网关响应中断，结果待核实，正在确认云端是否已开机以防重复计费", targetDisplay))
+		return mkOutcome(OutcomeUncertain, code, fmt.Sprintf("申请 %s 时连接中断，请点「确认状态」核实是否已开机（防重复扣费）。", targetDisplay))
 	}
 	for _, rule := range provisionFailureRules {
 		if (rule.re != nil && rule.re.MatchString(cleaned)) || containsAny(combined, rule.keywords...) {
@@ -439,7 +446,7 @@ func ClassifyProvisionFailure(exitCode int, timedOut bool, stdout, stderr, targe
 			return mkOutcome(rule.kind, rule.code, msg)
 		}
 	}
-	return mkOutcome(OutcomeTransientError, fmt.Sprintf("ERR_%d", exitCode), fmt.Sprintf("申请 %s 异常中断（退出码 %d），结果待核实以防云端已开机", targetDisplay, exitCode))
+	return mkOutcome(OutcomeTransientError, fmt.Sprintf("ERR_%d", exitCode), fmt.Sprintf("申请 %s 异常退出，请点「确认状态」核实云端是否已开机。", targetDisplay))
 }
 
 func QueueTargetsSummary(targets []AcceleratorOption) string {

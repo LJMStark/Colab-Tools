@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LJMStark/Colab-Tools/internal/colab"
 	"github.com/LJMStark/Colab-Tools/internal/core"
 	"github.com/LJMStark/Colab-Tools/scripts/templates"
 	"github.com/google/uuid"
@@ -24,10 +25,10 @@ func checkIncompatibleA100ForH3Original(deployAcc core.AccountProfile, hwProbe s
 		return false, ""
 	}
 	if vramTotalMB > 0 && vramTotalMB < 64000 {
-		return true, fmt.Sprintf("当前分到的是 A100 %.0fGB（不足以运行 31B H3 原版所需的 80GB 显存），已暂停自动部署；可点下方改用轻量 GGUF，或立即关机止损。", float64(vramTotalMB)/1024.0)
+		return true, fmt.Sprintf("分到 A100 %.0fGB（不够跑 31B 原版），已暂停部署；可改用轻量 GGUF 或立即关机止损。", float64(vramTotalMB)/1024.0)
 	}
 	if actualOpt == core.AccA100Std || vramTotalMB == 0 {
-		return true, "当前分到的是 A100，但未能确认是否为 80GB 显存；为防止 31B 原版爆显存已暂停自动部署，可点下方改用轻量 GGUF，或立即关机止损。"
+		return true, "分到 A100 但未能确认是 80GB 显存，已暂停部署防爆显存；可改用轻量 GGUF 或立即关机止损。"
 	}
 	return false, ""
 }
@@ -122,7 +123,7 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 	notifyTitle := fmt.Sprintf("抢到 %s 了！", hwTitle)
 	notifyBody := fmt.Sprintf("%s 已开机就绪（约 %.2f CU/h），可以开始使用", acc.DisplayName, estRate)
 	if willAutoDeploy {
-		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正在自动装好环境，完成后会自动打开", acc.DisplayName, estRate)
+		notifyBody = fmt.Sprintf("%s 已开机（约 %.2f CU/h），正在部署%s。", acc.DisplayName, estRate, recipeLabelForSession(deployAcc, false))
 	}
 	if incompatibleA100VRAM {
 		if rtAfter.VRAMTotalMB > 0 {
@@ -226,16 +227,18 @@ func (s *Service) handlePostAllocation(acc core.AccountProfile, hardware string,
 	if deployAcc.DeployRecipe == core.RecipeNone && strings.TrimSpace(deployAcc.DriveScriptPath) != "" {
 		svcCtx, cancelSvcCtx := s.serviceContext()
 		defer cancelSvcCtx()
-		mounted, reason := s.runInteractiveDriveMountWithPrompt(svcCtx, deployAcc, "", "", false)
+		mounted, reason, decision := s.runInteractiveDriveMountWithPrompt(svcCtx, deployAcc, "", "", false)
 		if mounted {
 			ok, _, errMsg := s.Engine.RunDriveStartScriptWithEnv(svcCtx, deployAcc, runtimeEnv)
 			if ok {
 				_ = s.refreshAccount(acc.ID, true)
 			} else if errMsg != "" {
-				s.ShowToast("远端启动脚本提示：" + errMsg)
+				s.ShowProblemWithDetail("启动脚本未能运行", "算力实例已开机，仍在计费。请检查脚本和 Drive 连接，不再使用时请关机。", errMsg)
 			}
-		} else if reason != "" {
-			s.ShowToast(reason)
+		} else if decision == driveSkipped {
+			s.ShowToast("已跳过 Drive，本次不运行启动脚本。")
+		} else {
+			s.ShowProblemWithDetail("启动脚本未能运行", "未连接 Drive，算力实例仍在计费。请重新连接 Drive 后再试。", reason)
 		}
 	}
 }
@@ -274,6 +277,29 @@ func buildTaskPresetProfile(acc core.AccountProfile, recipe core.DeployRecipe, v
 	return acc
 }
 
+func buildLLMPresetProfile(acc core.AccountProfile, llmPreset string, autoCCSwitch bool) core.AccountProfile {
+	acc = buildTaskPresetProfile(acc, core.RecipeLLMProxy, "")
+	if llmPreset != "" {
+		acc.LLMPreset = llmPreset
+		acc.LLMHFRepo = ""
+		acc.LLMModelAlias = ""
+		acc.LLMModelFile = ""
+		acc.LLMContextSize = 0
+	}
+	if autoCCSwitch {
+		acc.AutoSyncCCSwitch = true
+		defaultName := fmt.Sprintf("Colab (%s)", acc.DisplayName)
+		if strings.TrimSpace(acc.CCSwitchName) == "" || acc.CCSwitchName == defaultName {
+			if spec, ok := core.LookupLLMPreset(acc.LLMPreset); ok {
+				acc.CCSwitchName = fmt.Sprintf("%s (%s)", spec.Label, acc.DisplayName)
+			} else {
+				acc.CCSwitchName = fmt.Sprintf("Colab Qwen4 (%s)", acc.DisplayName)
+			}
+		}
+	}
+	return acc
+}
+
 func targetTaskPresetLabel(recipe core.DeployRecipe, variant core.H3Variant) string {
 	if recipe == core.RecipeH3Video {
 		if variant == "" {
@@ -284,9 +310,28 @@ func targetTaskPresetLabel(recipe core.DeployRecipe, variant core.H3Variant) str
 	return recipe.DisplayName()
 }
 
+func targetTaskPresetFullLabel(recipe core.DeployRecipe, variant core.H3Variant, llmPreset string) string {
+	if recipe == core.RecipeLLMProxy && llmPreset != "" {
+		if spec, ok := core.LookupLLMPreset(llmPreset); ok {
+			return spec.Label
+		}
+	}
+	return targetTaskPresetLabel(recipe, variant)
+}
+
+// RequestSelectLLMPreset selects a specific built-in LLM preset (such as Qwen4 Uncensored) in one click,
+// optionally enabling and pre-configuring automatic CC Switch integration.
+func (s *Service) RequestSelectLLMPreset(accountID, llmPreset string, autoCCSwitch bool) {
+	s.requestSelectTaskPresetInternal(accountID, core.RecipeLLMProxy, "", llmPreset, autoCCSwitch)
+}
+
 // RequestSelectTaskPreset updates next-boot preferences immediately when idle,
 // or prompts the user to choose "next boot only" vs "redeploy now" when switching modes on a running machine.
 func (s *Service) RequestSelectTaskPreset(accountID string, recipe core.DeployRecipe, variant core.H3Variant) {
+	s.requestSelectTaskPresetInternal(accountID, recipe, variant, "", false)
+}
+
+func (s *Service) requestSelectTaskPresetInternal(accountID string, recipe core.DeployRecipe, variant core.H3Variant, llmPreset string, autoCCSwitch bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
@@ -296,55 +341,73 @@ func (s *Service) RequestSelectTaskPreset(accountID string, recipe core.DeployRe
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		s.applyNextBootPresetOnly(accountID, recipe, variant, false)
+		s.applyNextBootPresetInternal(accountID, recipe, variant, llmPreset, autoCCSwitch, false)
+		if recipe == core.RecipeLLMProxy && llmPreset == core.LLMPresetQwen4Uncensored && autoCCSwitch {
+			s.ShowToast("已选 Qwen4。点「开机并部署」后自动配置 CC Switch。")
+		}
 		return
 	}
 
 	curRecipe, curVariant, _, _ := rt.EffectiveSessionState(acc)
-	sameAsRunning := curRecipe == recipe && (recipe != core.RecipeH3Video || curVariant == variant)
+	sameAsRunning := curRecipe == recipe &&
+		(recipe != core.RecipeH3Video || curVariant == variant) &&
+		(recipe != core.RecipeLLMProxy || llmPreset == "" || rt.SessionLLMPreset == llmPreset)
 	if sameAsRunning {
-		s.applyNextBootPresetOnly(accountID, recipe, variant, false)
+		s.applyNextBootPresetInternal(accountID, recipe, variant, llmPreset, autoCCSwitch, false)
 		return
 	}
 
 	curLabel := rt.EffectiveSessionTaskLabel(acc)
-	targetLabel := targetTaskPresetLabel(recipe, variant)
+	targetLabel := targetTaskPresetFullLabel(recipe, variant, llmPreset)
 	var riskNotes []string
 	if rt.QueueRunning > 0 || rt.QueuePending > 0 {
 		riskNotes = append(riskNotes, fmt.Sprintf("当前有 %d 条正在渲染、%d 条排队中", rt.QueueRunning, rt.QueuePending))
 	}
-	if tempCnt := effectiveTempVideoCount(acc, rt); tempCnt > 0 {
-		riskNotes = append(riskNotes, fmt.Sprintf("云电脑临时盘有 %d 条未存网盘的视频", tempCnt))
+	if tempCnt := rt.TemporaryVideoCount(acc); tempCnt > 0 {
+		riskNotes = append(riskNotes, fmt.Sprintf("临时盘有 %d 条成片，建议先下载", tempCnt))
+	} else if tempCnt < 0 {
+		riskNotes = append(riskNotes, "临时盘成片数量未确认，请先检查")
 	}
-	msg := fmt.Sprintf("当前云端机器正在运行「%s」。你可以只把「%s」设为下次开机使用（完全不影响当前任务与关机计时），也可以立刻在当前机器原地重装切过去。", curLabel, targetLabel)
+	msg := fmt.Sprintf("「%s」正在运行并计费。现在切换会中断当前任务。", curLabel)
 	if len(riskNotes) > 0 {
-		msg += "\n\n注意：" + strings.Join(riskNotes, "，") + "。若选择立刻重装，正在进行的渲染会被中断，建议先保存或仅改下次开机。"
+		msg += "\n\n" + strings.Join(riskNotes, "，") + "。"
 	}
 	s.PresentActionPrompt(&core.UserActionPrompt{
-		ID:               uuid.New().String(),
-		Kind:             core.PromptSwitchModeWhileRunning,
-		AccountID:        accountID,
-		ExpectedEndpoint: rt.ActiveEndpoint,
-		Title:            fmt.Sprintf("当前正在运行「%s」，如何切换到「%s」？", curLabel, targetLabel),
-		Message:          msg,
-		PrimaryLabel:     "只改下次开机",
-		SecondaryLabel:   "立刻重装切过去",
-		CancelLabel:      "取消",
-		TargetRecipe:     recipe,
-		TargetH3Variant:  variant,
+		ID:                 uuid.New().String(),
+		Kind:               core.PromptSwitchModeWhileRunning,
+		AccountID:          accountID,
+		ExpectedEndpoint:   rt.ActiveEndpoint,
+		Title:              fmt.Sprintf("切换到「%s」", targetLabel),
+		Message:            msg,
+		PrimaryLabel:       "只改下次开机",
+		SecondaryLabel:     "立刻重装切过去",
+		CancelLabel:        "取消",
+		TargetRecipe:       recipe,
+		TargetH3Variant:    variant,
+		TargetLLMPreset:    llmPreset,
+		TargetAutoCCSwitch: autoCCSwitch,
 	})
 }
 
 func (s *Service) applyNextBootPresetOnly(accountID string, recipe core.DeployRecipe, variant core.H3Variant, showNotice bool) {
+	s.applyNextBootPresetInternal(accountID, recipe, variant, "", false, showNotice)
+}
+
+func (s *Service) applyNextBootPresetInternal(accountID string, recipe core.DeployRecipe, variant core.H3Variant, llmPreset string, autoCCSwitch, showNotice bool) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
 	}
-	updated := buildTaskPresetProfile(acc, recipe, variant)
+	var updated core.AccountProfile
+	if recipe == core.RecipeLLMProxy && (llmPreset != "" || autoCCSwitch) {
+		updated = buildLLMPresetProfile(acc, llmPreset, autoCCSwitch)
+	} else {
+		updated = buildTaskPresetProfile(acc, recipe, variant)
+	}
 	s.updateAccountProfile(updated, false)
 	s.ClearAccountError(accountID)
 	if showNotice {
-		s.ShowToast(fmt.Sprintf("已设为下次开机使用「%s」，当前运行任务与倒计时不受影响", targetTaskPresetLabel(recipe, variant)))
+		s.ShowToast(fmt.Sprintf("已设为下次开机使用「%s」，当前运行任务不受影响", targetTaskPresetFullLabel(recipe, variant, llmPreset)))
 	}
 }
 
@@ -353,24 +416,36 @@ func (s *Service) validateH3DeployEnv(acc core.AccountProfile) bool {
 		return true
 	}
 	if _, err := core.BuildDeployEnv(acc); err != nil {
-		s.ShowToast(err.Error())
+		if s.StateFor(acc.ID).Phase.IsRunning() {
+			s.ShowProblem("自定义 H3 参数不完整", "云端仍在计费。"+err.Error())
+		} else {
+			s.showProblem(Problem{
+				Title: "自定义 H3 参数不完整", Message: "本次未开机，不扣点。\n" + err.Error(),
+				AccountID: acc.ID, Action: EditModel,
+			})
+		}
 		return false
 	}
 	return true
 }
 
-func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecipe, variant core.H3Variant, expectedEndpoint string) {
+func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecipe, variant core.H3Variant, llmPreset string, autoCCSwitch bool, expectedEndpoint string) {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return
 	}
 	rtSnap := s.StateFor(accountID)
 	if isEndpointStale(rtSnap, expectedEndpoint) {
-		s.ShowToast("云端机器状态已变化，已取消本次过期切换")
+		s.ShowProblem("本次切换已取消", "算力实例状态已变化。请核对正在运行的任务后再试。")
 		return
 	}
 
-	updated := buildTaskPresetProfile(acc, recipe, variant)
+	var updated core.AccountProfile
+	if recipe == core.RecipeLLMProxy && (llmPreset != "" || autoCCSwitch) {
+		updated = buildLLMPresetProfile(acc, llmPreset, autoCCSwitch)
+	} else {
+		updated = buildTaskPresetProfile(acc, recipe, variant)
+	}
 	if !s.validateH3DeployEnv(updated) {
 		return
 	}
@@ -389,7 +464,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 		stopErr := s.Engine.StopRemoteManagedServices(stopCtx, oldSessAcc)
 		cancelStop()
 		if stopErr != nil {
-			s.ShowToast(stopErr.Error())
+			s.ShowProblemWithDetail("未能切换部署方案", "无法确认原服务已停止。请检查运行详情，算力实例可能仍在计费。", stopErr.Error())
 			return
 		}
 	}
@@ -433,8 +508,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	cur.DeployFailed = false
 	cur.DeployError = ""
 	cur.ServerHealthy = false
-	cur.PublicURL = ""
-	cur.LLMURLBoundEndpoint = ""
+	resetModelConnection(&cur)
 	cur.DisplayUIURL = ""
 	cur.AutoOpenedEndpoint = ""
 	cur.QueueRunning = 0
@@ -455,7 +529,7 @@ func (s *Service) redeploySwitchedMode(accountID string, recipe core.DeployRecip
 	} else if updated.EnableLLMModule {
 		s.launchLLMDeployFlow(updated)
 	} else {
-		s.ShowToast("画布与模型服务已关闭，云电脑仍在计费，不用时请点上方关机")
+		s.ShowProblem("算力实例仍在计费", "画布与模型服务已关闭。不再使用时，请回到主页关机。")
 	}
 }
 
@@ -484,7 +558,7 @@ func (s *Service) DeployNow(accountID string) {
 		if rt.SessionMatchedRuleID != "" && rt.SessionAllocatedOpt != "" {
 			target, _ = core.ResolveProfileForAccelerator(acc, rt.SessionAllocatedOpt)
 		}
-		go s.redeploySwitchedMode(accountID, target.DeployRecipe, target.H3Variant, rt.ActiveEndpoint)
+		go s.redeploySwitchedMode(accountID, target.DeployRecipe, target.H3Variant, target.LLMPreset, target.AutoSyncCCSwitch, rt.ActiveEndpoint)
 		return
 	}
 	eff := core.SessionEffectiveProfile(acc, rt)
@@ -500,7 +574,7 @@ func (s *Service) DeployNow(accountID string) {
 				s.Runtime[accountID] = cur
 			}
 		})
-		s.ShowToast(reason)
+		s.ShowProblem("算力实例已开机，仍在计费", reason)
 		return
 	}
 	if !s.validateH3DeployEnv(eff) {
@@ -527,7 +601,8 @@ func (s *Service) RedeployWithUpdatedParams(accountID string) {
 		s.DeployNow(accountID)
 		return
 	}
-	go s.redeploySwitchedMode(accountID, acc.DeployRecipe, acc.H3Variant, rt.ActiveEndpoint)
+	// The saved profile already contains the user's model file and context overrides.
+	go s.redeploySwitchedMode(accountID, acc.DeployRecipe, acc.H3Variant, "", false, rt.ActiveEndpoint)
 }
 
 func (s *Service) bringMainWindowToFront() {
@@ -614,44 +689,60 @@ func (s *Service) clearDriveAuthPromptLocked(accountID string) {
 
 func (s *Service) driveAuthSecondaryLabel(acc core.AccountProfile, isRemount bool) string {
 	if isRemount {
-		return "取消挂载"
+		return "暂不连接"
 	}
 	if acc.EnableLLMModule {
-		return "跳过挂载，用内置脚本启动"
+		return "跳过云盘，直接启动"
 	}
 	if !acc.DeployRecipe.IsVideoComfy() {
-		return "跳过挂载（不跑 Drive 脚本）"
+		return "跳过云盘"
 	}
-	return "先不挂，纯云端跑"
+	return "改用临时盘"
+}
+
+const driveApprovalTimeout = 90 * time.Second
+
+func driveApprovalNote(acc core.AccountProfile, isRemount bool) string {
+	switch {
+	case isRemount:
+		return "重新连接不会转移已有成片。请先下载临时盘里的文件。"
+	case acc.EnableLLMModule:
+		if acc.QueuePersistentMode {
+			return fmt.Sprintf("授权页打开后 %d 秒内未确认，将跳过 Drive 继续启动。", int(driveApprovalTimeout.Seconds()))
+		}
+		return "连接后可复用 Drive 里的模型。跳过也会继续启动。"
+	case !acc.DeployRecipe.IsVideoComfy():
+		return "连接后可读取 Drive 里的启动脚本。"
+	case acc.QueuePersistentMode:
+		return fmt.Sprintf("授权页打开后 %d 秒内未确认，将改用临时盘。关机前请下载成片。", int(driveApprovalTimeout.Seconds()))
+	default:
+		return "如改用临时盘，请先下载成片。关机会清空临时盘。"
+	}
 }
 
 func (s *Service) buildDriveAuthPreparingPrompt(acc core.AccountProfile, startingMachine, isRemount bool) *core.UserActionPrompt {
-	step1 := "第 1 步（进行中）：正在连接云端机器获取授权链接，就绪后会自动拉起浏览器…"
+	step1 := "第 1 步：正在获取授权链接，稍后自动打开浏览器…"
 	if startingMachine {
-		step1 = "第 1 步（进行中）：正在申请云端机器并准备授权链接（约 15 秒），就绪后会自动拉起浏览器…"
-	}
-	intro := "Google 每次新开机挂载云盘都需确认一次授权，请先别离开电脑："
-	if isRemount {
-		intro = "重新挂载 Google Drive 需确认一次授权，请先别离开电脑："
-	} else if acc.EnableLLMModule {
-		intro = "挂载 Google Drive 可复用已下载的模型缓存或自定义启动脚本（跳过也会自动用内置脚本启动）："
-	} else if !acc.DeployRecipe.IsVideoComfy() {
-		intro = "挂载 Google Drive 后才会自动执行云盘上的启动脚本，请先别离开电脑："
+		step1 = "第 1 步：开机后将自动打开浏览器授权页…"
 	}
 	msg := fmt.Sprintf(
-		"授权账号：%s\n%s\n%s\n第 2 步：在自动弹出的浏览器页面核对上方账号并点击「允许 / Allow」。\n第 3 步：网页提示授权完成后，回到这里点击「我已点完允许，继续」。",
+		"账号：%s\n%s\n%s\n第 2 步：核对账号，点击「允许」。\n第 3 步：回到这里点击「我已允许」。",
 		driveAuthAccountLabel(acc),
-		intro,
+		driveApprovalNote(acc, isRemount),
 		step1,
 	)
+	secondary := s.driveAuthSecondaryLabel(acc, isRemount)
+	if isRemount {
+		secondary = ""
+	}
 	return &core.UserActionPrompt{
 		ID:             uuid.New().String(),
 		Kind:           core.PromptDriveAuth,
 		AccountID:      acc.ID,
-		Title:          "请稍留片刻：即将自动打开浏览器授权 Google Drive",
+		Title:          "即将打开浏览器授权 Google Drive",
 		Message:        msg,
-		SecondaryLabel: s.driveAuthSecondaryLabel(acc, isRemount),
-		CancelLabel:    "收起提醒",
+		SecondaryLabel: secondary,
+		CancelLabel:    "收起",
 	}
 }
 
@@ -675,13 +766,21 @@ func (s *Service) canOccupyDriveAuthPromptLocked(accountID string) bool {
 	return s.actionPrompt.Kind == core.PromptDriveAuth && s.actionPrompt.AccountID == accountID
 }
 
+type driveMountDecision uint8
+
+const (
+	driveNotSkipped driveMountDecision = iota
+	driveSkipped
+	driveApprovalExpired
+)
+
 func (s *Service) runInteractiveDriveMountWithPrompt(
 	parentCtx context.Context,
 	acc core.AccountProfile,
 	flowToken string,
 	expectedEndpoint string,
 	isRemount bool,
-) (bool, string) {
+) (bool, string, driveMountDecision) {
 	mountCtx, cancelMount := context.WithCancel(parentCtx)
 	mountToken := uuid.New().String()
 	prepPrompt := s.buildDriveAuthPreparingPrompt(acc, false, isRemount)
@@ -697,7 +796,7 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		s.mu.Unlock()
 		cancelMount()
 		s.notifyUI()
-		return false, "已跳过 Google Drive，直接纯云端运行"
+		return false, "", driveSkipped
 	}
 	if prev, ok := s.driveMountCancels[acc.ID]; ok && prev.cancel != nil {
 		prevCancel = prev.cancel
@@ -731,20 +830,15 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		}
 	}()
 
-	title := "需要你授权 Google Drive（已自动打开浏览器）"
+	title := "请在浏览器允许访问 Google Drive"
 	secondaryLabel := s.driveAuthSecondaryLabel(acc, isRemount)
-	cancelLabel := "取消"
-	intro := "请按以下 3 步完成授权，完成后模型、工作流与新成片将自动连接 Google Drive："
 	if isRemount {
-		title = "重新授权 Google Drive（已自动打开浏览器）"
-		cancelLabel = "关闭"
-		intro = "请按以下 3 步重新挂载 Google Drive（挂载成功后如需让运行中的 ComfyUI 切换输出目录，请再点「重新部署」）："
-	} else if acc.EnableLLMModule {
-		intro = "请按以下 3 步完成授权以复用云盘缓存或自定义脚本（若跳过将直接以内置脚本纯云端启动）："
-	} else if !acc.DeployRecipe.IsVideoComfy() {
-		intro = "请按以下 3 步完成授权，完成后将继续运行云盘上的启动脚本（若跳过将不执行该脚本）："
+		title = "请重新授权 Google Drive"
 	}
 
+	// The engine runs the authorization callback separately. Both declining and
+	// timing out answer false, but only the latter calls for a warning.
+	decision := driveNotSkipped // guarded by s.mu
 	mounted, reason := s.Engine.EnsureDriveMountedInteractive(mountCtx, acc, func(authURL string) bool {
 		if strings.TrimSpace(authURL) == "" {
 			return false
@@ -776,9 +870,9 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 			signalDriveAuth(s.driveAuthResultCh, false)
 			s.driveAuthResultCh = ch
 			msg := fmt.Sprintf(
-				"授权账号：%s\n%s\n第 1 步：切换到刚自动打开的浏览器页面（如未弹出请点下方蓝色按钮）。\n第 2 步：确认页面登录的是上方 Google 账号，点击「允许 / Allow」。\n第 3 步：网页提示授权成功后，切回这里点击「我已点完允许，继续」。",
+				"账号：%s\n%s\n第 1 步：切到自动打开的浏览器。\n第 2 步：核对账号，点击「允许」。\n第 3 步：回到这里点击「我已允许」。",
 				driveAuthAccountLabel(acc),
-				intro,
+				driveApprovalNote(acc, isRemount),
 			)
 			s.actionPrompt = &core.UserActionPrompt{
 				ID:             uuid.New().String(),
@@ -787,9 +881,8 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 				Title:          title,
 				Message:        msg,
 				URL:            authURL,
-				PrimaryLabel:   "我已点完允许，继续",
+				PrimaryLabel:   "我已允许",
 				SecondaryLabel: secondaryLabel,
-				CancelLabel:    cancelLabel,
 			}
 			opener = s.URLOpener
 			s.mu.Unlock()
@@ -801,19 +894,26 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 		if opener != nil {
 			opener(authURL)
 		}
-		s.SendNotification("请到浏览器点击「允许」挂载 Google Drive", fmt.Sprintf("授权账号：%s。点完允许后回到 Colab Tools 点「我已点完允许，继续」", driveAuthAccountLabel(acc)), true)
+		s.SendNotification("请在浏览器允许访问 Google Drive", fmt.Sprintf("核对账号 %s 后点击「允许」，再回到 Colab Tools 点「我已允许」。", driveAuthAccountLabel(acc)), true)
 
 		var timeoutCh <-chan time.Time
 		if acc.QueuePersistentMode && !isRemount {
-			autoSkip := time.NewTimer(90 * time.Second)
+			autoSkip := time.NewTimer(driveApprovalTimeout)
 			defer autoSkip.Stop()
 			timeoutCh = autoSkip.C
 		}
 		select {
 		case proceed := <-ch:
+			if !proceed {
+				s.mu.Lock()
+				decision = driveSkipped
+				s.mu.Unlock()
+			}
 			return proceed
 		case <-timeoutCh:
-			s.ShowToast("持续守候 90 秒内未确认 Drive 授权，已自动切纯云端继续运行（请记得手动下载成片）")
+			s.mu.Lock()
+			decision = driveApprovalExpired
+			s.mu.Unlock()
 			return false
 		case <-mountCtx.Done():
 			return false
@@ -821,16 +921,20 @@ func (s *Service) runInteractiveDriveMountWithPrompt(
 			return false
 		}
 	})
-	if !mounted {
-		s.mu.Lock()
-		skippedDuringPrep := s.skipNextDriveMount[acc.ID]
-		delete(s.skipNextDriveMount, acc.ID)
-		s.mu.Unlock()
-		if skippedDuringPrep {
-			return false, "已跳过 Google Drive，直接纯云端运行"
-		}
+	if mounted {
+		return true, "", driveNotSkipped
 	}
-	return mounted, reason
+	s.mu.Lock()
+	result := decision
+	if s.skipNextDriveMount[acc.ID] {
+		result = driveSkipped
+		delete(s.skipNextDriveMount, acc.ID)
+	}
+	s.mu.Unlock()
+	if result == driveApprovalExpired {
+		reason = "授权超时，已跳过 Drive 继续启动。"
+	}
+	return false, reason, result
 }
 
 func (s *Service) cancelDeployFlowLocked(accountID string) {
@@ -964,6 +1068,9 @@ func (s *Service) launchBuiltinDeployFlow(acc core.AccountProfile, extraEnv map[
 	cur.DeployFailed = false
 	cur.DeployError = ""
 	cur.DeployNotifiedFailEndpoint = ""
+	if cur.LastError == "" {
+		cur.LastErrorRaw = ""
+	}
 	cur.DeployStartingUntil = time.Now().Add(120 * time.Second)
 	cur.WorkloadMetricLabel = "正在部署"
 	cur.WorkloadMetricValue = "5%"
@@ -972,6 +1079,7 @@ func (s *Service) launchBuiltinDeployFlow(acc core.AccountProfile, extraEnv map[
 	cur.WorkloadMetricRatio = &initRatio
 	cur.WorkloadDetail = spec.initDetail
 	cur.AutoOpenedEndpoint = ""
+	cur.H3Workflow = core.H3WorkflowTarget{}
 	cur.SessionLocked = true
 	spec.initSession(&cur)
 	if cur.SessionIdleTimeoutMin < 5 {
@@ -988,26 +1096,31 @@ func (s *Service) launchBuiltinDeployFlow(acc core.AccountProfile, extraEnv map[
 			s.ShowToast(spec.mountStartToast)
 		}
 		var reason string
-		mounted, reason = s.runInteractiveDriveMountWithPrompt(flowCtx, acc, flowToken, expectedEndpoint, false)
+		var decision driveMountDecision
+		mounted, reason, decision = s.runInteractiveDriveMountWithPrompt(flowCtx, acc, flowToken, expectedEndpoint, false)
 		s.mu.Lock()
 		if !s.isDeployFlowOwnerLocked(acc.ID, flowToken, expectedEndpoint) || flowCtx.Err() != nil {
 			s.mu.Unlock()
 			return
 		}
-		var mountToast string
+		var mountMessage string
 		if st, ok := s.Runtime[acc.ID]; ok {
 			st.DriveMountedKnown = true
 			st.DriveActuallyMounted = mounted
-			mountToast = spec.onDriveMounted(&st, mounted, reason)
+			mountMessage = spec.onDriveMounted(&st, mounted, reason)
 			s.Runtime[acc.ID] = st
 		} else {
 			var dummy core.AccountRuntimeState
-			mountToast = spec.onDriveMounted(&dummy, mounted, reason)
+			mountMessage = spec.onDriveMounted(&dummy, mounted, reason)
 		}
 		s.mu.Unlock()
 		s.notifyUI()
-		if mountToast != "" {
-			s.ShowToast(mountToast)
+		if mountMessage != "" && decision != driveSkipped {
+			title := "未连接 Google Drive"
+			if decision == driveApprovalExpired {
+				title = "Google Drive 授权超时"
+			}
+			s.ShowProblem(title, mountMessage)
 		}
 	}
 
@@ -1056,7 +1169,7 @@ func (s *Service) launchVideoDeployFlow(acc core.AccountProfile) {
 func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv map[string]string) {
 	envVars, err := core.BuildDeployEnv(acc)
 	if err != nil {
-		s.ShowToast(err.Error())
+		s.ShowProblem("自定义 H3 未能部署", "云端仍在计费。"+err.Error())
 		return
 	}
 	initDetail := fmt.Sprintf("正在向云端发送 %s 部署脚本…", acc.H3Variant.DisplayName())
@@ -1077,12 +1190,9 @@ func (s *Service) launchVideoDeployFlowWithEnv(acc core.AccountProfile, extraEnv
 		mountStartToast: "正在挂载 Google Drive（复用模型并自动存成片）…",
 		onDriveMounted: func(st *core.AccountRuntimeState, mounted bool, reason string) string {
 			if !mounted {
-				if reason == "" {
-					reason = "Google Drive 暂未完成授权，先直接云端运行（成片请记得保存）"
-				}
 				st.EffectiveOutputDir = "/content/output"
-				st.WorkloadDetail = reason
-				return reason
+				st.WorkloadDetail = "未连接 Drive，成片只存临时盘。请在关机前下载。"
+				return "本次成片只存临时盘。请在关机前下载，关机后临时盘会清空。"
 			}
 			st.WatchdogDeferredForTempOutputs = false
 			if acc.DriveOutputDir != "" {
@@ -1128,6 +1238,8 @@ func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv m
 		initUnit:            "大模型代理",
 		initDetail:          "正在准备云端大模型代理环境…",
 		initSession: func(rt *core.AccountRuntimeState) {
+			resetModelConnection(rt)
+			rt.ServerHealthy = false
 			rt.SessionIsVideoComfy = false
 			rt.SessionRecipe = core.RecipeLLMProxy
 			rt.SessionWorkloadKind = core.WorkloadLLM
@@ -1140,7 +1252,10 @@ func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv m
 			return ""
 		},
 		beforePush: func(flowCtx context.Context, flowToken, expectedEndpoint string, mounted bool) bool {
-			// If user placed a custom start_server.sh on Drive, honor it first.
+			// An older Drive script can silently ignore the pinned Qwen4 weights and adapter.
+			if acc.LLMPreset == core.LLMPresetQwen4Uncensored {
+				return false
+			}
 			customScript := strings.TrimSpace(acc.DriveScriptPath)
 			if !mounted || customScript == "" || !s.Engine.RemoteFileExists(flowCtx, acc, customScript) {
 				return false
@@ -1164,13 +1279,9 @@ func (s *Service) launchLLMDeployFlowWithEnv(acc core.AccountProfile, extraEnv m
 			s.mu.Unlock()
 			s.clearDeployFlowIfToken(acc.ID, flowToken)
 			if ok {
-				if key := s.Engine.FetchRemoteAPIKeySafely(context.Background(), acc); key != "" {
-					_ = s.Vault.SaveLLMAPIKey(acc.ID, key)
-				}
 				_ = s.refreshAccount(acc.ID, true)
-				s.SyncAllEnabledClients(acc.ID, true)
 			} else if errMsg != "" {
-				s.ShowToast("远端启动脚本提示：" + errMsg)
+				s.ShowProblemWithDetail("启动脚本未能运行", "算力实例已开机，仍在计费。请检查脚本和 Drive 连接，不再使用时请关机。", errMsg)
 			}
 			s.notifyUI()
 			return true
@@ -1191,15 +1302,13 @@ func (s *Service) handleDeployPushFailure(acc core.AccountProfile, flowToken, ex
 		s.mu.Unlock()
 		return
 	}
-	errMsg := strings.TrimSpace(err.Error())
-	if errMsg == "" {
-		errMsg = "未能把部署脚本送到云端机器"
-	}
+	errMsg := "未能启动部署，实例仍在计费。请重新部署或关机。"
 	st := s.Runtime[acc.ID]
 	st.DeployPreLaunch = false
 	st.DeployRunning = false
 	st.DeployFailed = true
 	st.DeployError = errMsg
+	st.LastErrorRaw = colab.SanitizeCLIErrorOutput(err.Error())
 	st.DeployStartingUntil = time.Time{}
 	st.WorkloadMetricLabel = "部署中断"
 	st.WorkloadMetricValue = "失败"
@@ -1210,8 +1319,7 @@ func (s *Service) handleDeployPushFailure(acc core.AccountProfile, flowToken, ex
 	s.Runtime[acc.ID] = st
 	s.mu.Unlock()
 	s.notifyUI()
-	s.ShowToast("送出部署脚本失败：" + errMsg)
-	s.SendNotification("云端部署未能启动", fmt.Sprintf("%s 推送部署脚本失败：%s", acc.DisplayName, errMsg), true)
+	s.SendNotification("部署未启动", acc.DisplayName+" "+errMsg, true)
 }
 
 func (s *Service) RemountDriveNow(accountID string) {
@@ -1221,14 +1329,14 @@ func (s *Service) RemountDriveNow(accountID string) {
 	}
 	rt := s.StateFor(accountID)
 	if !rt.Phase.IsRunning() {
-		s.ShowToast("云端机器未运行")
+		s.ShowProblem("无法重新连接 Drive", "算力实例尚未运行，请先回到主页开机。")
 		return
 	}
 	expectedEndpoint := rt.ActiveEndpoint
 	s.ShowToast("正在重新挂载 Google Drive…")
 	svcCtx, cancelSvcCtx := s.serviceContext()
 	defer cancelSvcCtx()
-	mounted, reason := s.runInteractiveDriveMountWithPrompt(svcCtx, acc, "", "", true)
+	mounted, reason, decision := s.runInteractiveDriveMountWithPrompt(svcCtx, acc, "", "", true)
 	s.mu.Lock()
 	hasTempVideos := false
 	if cur, exists := s.Runtime[accountID]; exists && cur.ActiveEndpoint == expectedEndpoint {
@@ -1239,9 +1347,11 @@ func (s *Service) RemountDriveNow(accountID string) {
 	}
 	s.mu.Unlock()
 	s.notifyUI()
-	if mounted {
+	if decision == driveSkipped {
+		s.ShowToast("本次暂不连接 Drive。")
+	} else if mounted {
 		if hasTempVideos {
-			s.ShowToast("Google Drive 已挂载；当前运行中的 ComfyUI 既有成片仍在临时盘 /content/output，请先保存或重新部署切换目录")
+			s.ShowProblem("已有成片仍在临时盘", "已连接 Drive。请先下载这些成片，再重新部署以更改保存位置。")
 		} else {
 			s.ShowToast("Google Drive 已挂载；如需让运行中的 ComfyUI 切换输出目录到 Drive，请点击「重新部署」")
 		}
@@ -1249,7 +1359,7 @@ func (s *Service) RemountDriveNow(accountID string) {
 		if reason == "" {
 			reason = "Google Drive 暂未完成挂载，当前仍使用云端临时盘"
 		}
-		s.ShowToast(reason)
+		s.ShowProblem("未能重新连接 Drive", reason)
 	}
 }
 

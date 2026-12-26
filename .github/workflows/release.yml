@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.3.34)"
+        description: "Release tag to publish (vX.Y.Z, matching mygo.json)"
         required: true
         type: string
 

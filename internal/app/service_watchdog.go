@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 func (s *Service) recordHistory(rec core.HistoryRecord) {
 	if s.History != nil {
 		if err := s.History.AddRecord(rec); err != nil {
-			s.ShowToast("保存账单记录失败：" + err.Error())
+			s.ShowProblemWithDetail("账单记录未保存", "本机记录可能不完整。请检查可用空间，并到 Colab 网页核对实际用量。", err.Error())
 		}
 	}
 }
@@ -67,16 +68,6 @@ func isEndpointStale(rt core.AccountRuntimeState, expectedEndpoint string) bool 
 	return !rt.Phase.IsRunning() || (expectedEndpoint != "" && rt.ActiveEndpoint != "" && rt.ActiveEndpoint != expectedEndpoint)
 }
 
-func effectiveTempVideoCount(acc core.AccountProfile, rt core.AccountRuntimeState) int {
-	if rt.TempOutputVideos > 0 {
-		return rt.TempOutputVideos
-	}
-	if rt.IsTempOutputActive(acc) && rt.SessionNewVideoCount > 0 {
-		return rt.SessionNewVideoCount
-	}
-	return 0
-}
-
 func resetIdleState(rt *core.AccountRuntimeState) {
 	rt.IdleSeconds = 0
 	rt.WarnedForCurrentIdle = false
@@ -84,7 +75,13 @@ func resetIdleState(rt *core.AccountRuntimeState) {
 	rt.TempGuardGraceUntil = time.Time{}
 }
 
-// resetEndpointTelemetryAndDeploy clears non-locked endpoint telemetry and deploy bookkeeping fields.
+func resetModelConnection(rt *core.AccountRuntimeState) {
+	rt.PublicURL, rt.LLMURLBoundEndpoint, rt.LLMKeyURL = "", "", ""
+	rt.CCSwitchSynced, rt.OpenCodeSynced, rt.CodexSynced = false, false, false
+	rt.ModelAlias, rt.ModelFile, rt.ContextLimit, rt.KVQuant = "", "", 0, ""
+	rt.AutoOpenedEndpoint = ""
+}
+
 // Locked Session* profile fields remain directly written in applyServerSnapshotLocked for AST parity checks.
 func resetEndpointTelemetryAndDeploy(rt *core.AccountRuntimeState) {
 	rt.GPUName = ""
@@ -93,8 +90,7 @@ func resetEndpointTelemetryAndDeploy(rt *core.AccountRuntimeState) {
 	rt.RAMUsedMB = 0
 	rt.RAMTotalMB = 0
 	rt.GPUUtilPercent = 0
-	rt.PublicURL = ""
-	rt.LLMURLBoundEndpoint = ""
+	resetModelConnection(rt)
 	rt.DisplayUIURL = ""
 	rt.ServerHealthy = false
 	rt.DeployRunning = false
@@ -108,6 +104,8 @@ func resetEndpointTelemetryAndDeploy(rt *core.AccountRuntimeState) {
 	rt.RenderedVideoCount = 0
 	rt.SessionNewVideoCount = 0
 	rt.SessionOutputs = nil
+	rt.H3Workflow = core.H3WorkflowTarget{}
+	rt.VideoResult = nil
 	rt.DownloadingOutput = false
 	rt.AutoOpenedEndpoint = ""
 	rt.DriveMountedKnown = false
@@ -178,6 +176,11 @@ func recipeLabelForSession(acc core.AccountProfile, downgraded bool) string {
 			return core.H3VariantFlashGGUF.DisplayName() + "（自动降级）"
 		}
 		return acc.H3Variant.DisplayName()
+	}
+	if acc.DeployRecipe == core.RecipeLLMProxy || acc.EnableLLMModule {
+		if spec, ok := core.LookupLLMPreset(acc.LLMPreset); ok {
+			return spec.Label
+		}
 	}
 	return acc.DeployRecipe.DisplayName()
 }
@@ -255,6 +258,7 @@ func buildInFlightRecordLocked(acc core.AccountProfile, rt core.AccountRuntimeSt
 		ConsumedCU:               estCU,
 		FallbackUsed:             rt.SessionFallbackUsed,
 		ModelDowngraded:          rt.SessionModelDowngraded,
+		VideoResult:              videoResultSnapshot(acc, rt),
 		StartBalance:             rt.SessionStartBalance,
 		StartBalanceValid:        rt.SessionStartBalanceValid,
 		Adopted:                  rt.SessionAdopted,
@@ -347,6 +351,7 @@ func buildClosedSessionRecordLocked(
 		ShutdownReason:  reason,
 		FallbackUsed:    rt.SessionFallbackUsed,
 		ModelDowngraded: rt.SessionModelDowngraded,
+		VideoResult:     videoResultSnapshot(acc, *rt),
 	}
 
 	rt.SessionStartedAt = time.Time{}
@@ -415,6 +420,7 @@ func buildClosedRecordFromInFlight(
 		ShutdownReason:  reason,
 		FallbackUsed:    entry.FallbackUsed,
 		ModelDowngraded: entry.ModelDowngraded,
+		VideoResult:     entry.VideoResult.Clone(),
 		Detail:          "重启后由运行记录自动补记",
 	}
 }
@@ -441,7 +447,9 @@ func (s *Service) applyServerSnapshotLocked(
 	prevBalanceValid := rt.LastUsageFetchAt != nil
 	prevUptime := rt.SessionUptimeSec
 
-	rt.LastError = ""
+	if !rt.PendingProvisionCheck {
+		clearLastError(&rt)
+	}
 	if usage != nil {
 		rt.CUBalance = usage.Balance
 		rt.CURatePerHour = usage.RatePerHour
@@ -538,6 +546,9 @@ func (s *Service) applyServerSnapshotLocked(
 			// Clear prior endpoint hardware telemetry so a newly assigned GPU never inherits an old 80GB VRAM reading
 			resetEndpointTelemetryAndDeploy(&rt)
 			rt.SessionLocked = true
+			if inFlight != nil && inFlight.Endpoint == primary.Endpoint {
+				rt.VideoResult = inFlight.VideoResult.Clone()
+			}
 			if inFlight != nil && inFlight.Endpoint == primary.Endpoint && inFlight.SessionRecipe != "" {
 				rt.SessionRecipe = inFlight.SessionRecipe
 				rt.SessionH3Variant = inFlight.SessionH3Variant
@@ -647,6 +658,7 @@ func (s *Service) applyServerSnapshotLocked(
 					rt.ActiveHardware = inFlight.Hardware
 				}
 				if rt.SessionStartedAt.IsZero() && inFlight != nil && !inFlight.StartedAt.IsZero() {
+					rt.VideoResult = inFlight.VideoResult.Clone()
 					rt.SessionStartedAt = inFlight.StartedAt
 					rt.SessionUptimeSec = max(inFlight.LastUptimeSec, int(now.Sub(inFlight.StartedAt).Seconds()))
 					rt.SessionStartBalance = inFlight.StartBalance
@@ -655,8 +667,8 @@ func (s *Service) applyServerSnapshotLocked(
 					rt.SessionMeasuredSingleRate = inFlight.MeasuredSingleRate
 					rt.SessionLastSampleAt = now
 				}
-				rt.LastErrorTitle = "当前机器仍在云端计费（名称记录已脱离）"
-				rt.LastError = "检测到原机器仍在云端运行并计费，请核对或在 Colab 网页端及时关机止损。"
+				rt.LastErrorTitle = "当前算力实例仍在云端计费"
+				rt.LastError = "该实例已转为网页托管，本软件无法直接关机。请点「打开 Colab 网页」手动终止以防继续扣费。"
 				rt.LastErrorAction = "open_colab_web"
 				s.Runtime[accountID] = rt
 				nextInFlight = buildInFlightRecordLocked(acc, rt, now)
@@ -673,11 +685,7 @@ func (s *Service) applyServerSnapshotLocked(
 			if hwLbl == "" {
 				hwLbl = "云端显卡"
 			}
-			if rec.ShutdownReason == core.ShutdownCapReached {
-				rt.LastUnexpectedStopMsg = fmt.Sprintf("刚才的 %s 在 %s 达到单次运行时长上限自动停机，可在「记录」查看账单", hwLbl, now.Format("15:04"))
-			} else {
-				rt.LastUnexpectedStopMsg = fmt.Sprintf("刚才的 %s 在 %s 被 Google 服务端回收停机（非本软件关机），点右侧可立即重开", hwLbl, now.Format("15:04"))
-			}
+			rt.LastUnexpectedStopMsg = fmt.Sprintf("%s 时，云端列表里已找不到 %s。请打开 Colab 检查是否仍在计费。", now.Format("15:04"), hwLbl)
 		} else {
 			rt.LastUnexpectedStopMsg = ""
 		}
@@ -751,7 +759,7 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 	now := time.Now()
 	s.mu.Lock()
 	rt := s.Runtime[acc.ID]
-	if rt.ActiveEndpoint != expectedEndpoint {
+	if rt.ActiveEndpoint != expectedEndpoint || !sameSession(rt, liveRT) {
 		s.mu.Unlock()
 		return
 	}
@@ -775,7 +783,10 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 	if tel.UptimeSeconds > 0 {
 		rt.SessionUptimeSec = tel.UptimeSeconds
 	}
-	if tel.PublicURL != "" {
+	if tel.PublicURL != "" && !rt.DeployPreLaunch && !tel.DeployAlive {
+		if rt.PublicURL != "" && rt.PublicURL != tel.PublicURL {
+			resetModelConnection(&rt)
+		}
 		rt.PublicURL = tel.PublicURL
 		rt.LLMURLBoundEndpoint = expectedEndpoint
 	}
@@ -799,6 +810,7 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 	inStartingGrace := !rt.DeployStartingUntil.IsZero() && now.Before(rt.DeployStartingUntil)
 	deployFailed := core.IsDeployFailedStatus(tel.StatusPayload) && !tel.DeployAlive && !tel.Healthy
 
+	wasDeploying := rt.DeployRunning && !rt.DeployPreLaunch
 	if rt.DeployPreLaunch {
 		rt.DeployRunning = true
 	} else if tel.DeployAlive {
@@ -821,6 +833,10 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 		rt.DeployRunning = false
 	}
 	rt.RenderedVideoCount = tel.RenderedVideoCount
+	outputsChanged := tel.SessionNewVideos != nil &&
+		(rt.SessionNewVideoCount != *tel.SessionNewVideos || !slices.Equal(rt.SessionOutputs, tel.SessionOutputs))
+	tempChanged := tel.TempOutputVideos != nil && (!rt.TempOutputScanKnown || rt.TempOutputVideos != *tel.TempOutputVideos ||
+		rt.VideoResult != nil && rt.VideoResult.TempCount != *tel.TempOutputVideos)
 	if tel.SessionNewVideos != nil {
 		rt.SessionNewVideoCount = *tel.SessionNewVideos
 		rt.SessionOutputs = tel.SessionOutputs
@@ -884,7 +900,7 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 		rt.SessionIsVideoComfy = true
 	}
 
-	sessionRecipe, sessionVariant, _, sessionEnableLLM := rt.EffectiveSessionState(acc)
+	sessionRecipe, _, _, sessionEnableLLM := rt.EffectiveSessionState(acc)
 	if !sessionEnableLLM {
 		applySignal := func(src core.ActivitySignalSource, busy bool) {
 			rt.SignalSource = src
@@ -922,7 +938,11 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 		}
 	}
 
-	shouldAutoOpenComfy := sessionRecipe.IsVideoComfy() &&
+	rt.H3Workflow = core.H3WorkflowTarget{}
+	if tel.H3Workflow != nil && sessionRecipe == core.RecipeH3Video && !sessionEnableLLM && !rt.DeployRunning {
+		rt.H3Workflow = *tel.H3Workflow
+	}
+	shouldAutoOpenComfy := rt.Phase.IsRunning() && sessionRecipe.IsVideoComfy() &&
 		!sessionEnableLLM &&
 		tel.ComfyQueue != nil &&
 		!rt.DeployRunning &&
@@ -930,7 +950,7 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 		rt.AutoOpenedEndpoint != expectedEndpoint
 	shouldSyncLLMReady := sessionEnableLLM &&
 		tel.Healthy &&
-		rt.PublicURL != "" &&
+		tel.PublicURL != "" && rt.PublicURL == tel.PublicURL && rt.ModelAlias != "" && rt.ContextLimit > 0 &&
 		!rt.DeployRunning &&
 		!rt.DeployPreLaunch &&
 		rt.AutoOpenedEndpoint != expectedEndpoint
@@ -938,8 +958,21 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 		rt.AutoOpenedEndpoint = expectedEndpoint
 	}
 
+	var videoSnapshot *core.HistoryRecord
+	if outputsChanged || tempChanged {
+		rt.VideoResult = videoResultSnapshot(acc, rt)
+		if rt.VideoResult != nil {
+			if tel.TempOutputVideos != nil {
+				rt.VideoResult.TempCount = *tel.TempOutputVideos
+			}
+			videoSnapshot = buildInFlightRecordLocked(acc, rt, now)
+		}
+	}
 	s.Runtime[acc.ID] = rt
 	s.mu.Unlock()
+	if videoSnapshot != nil {
+		s.upsertInFlight(*videoSnapshot)
+	}
 	s.notifyUI()
 
 	if shouldNotifyDeployFail {
@@ -948,23 +981,39 @@ func (s *Service) fetchAndApplyTelemetry(acc core.AccountProfile, expectedEndpoi
 	}
 	if shouldAutoOpenComfy {
 		s.cancelDeployWatcher(acc.ID)
-		go func() {
-			variantLabel := sessionVariant.DisplayName()
-			if sessionRecipe == core.RecipeComfyUIGeneral {
-				variantLabel = sessionRecipe.DisplayName()
+		label, workflowID := "画布", ""
+		if wasDeploying && rt.H3Workflow.Valid() && rt.QueueRunning+rt.QueuePending == 0 && rt.SessionNewVideoCount == 0 {
+			workflowID = rt.H3Workflow.ID
+			label = "起步模板"
+			if rt.H3Workflow.Kind == core.H3WorkflowSaved {
+				label = "最近保存的工作流"
 			}
-			s.SendNotification("ComfyUI 已装好，正在打开", fmt.Sprintf("%s 的 %s 已启动，正在通过本机加密通道打开画布", acc.DisplayName, variantLabel), true)
-			s.OpenComfyUI(acc.ID)
+		}
+		go func() {
+			s.SendNotification("ComfyUI 已就绪", fmt.Sprintf("%s 正在打开%s。请在画布中确认后点「运行」。", acc.DisplayName, label), true)
+			s.openCanvas(acc.ID, expectedEndpoint, workflowID)
 		}()
 	}
 	if shouldSyncLLMReady {
 		s.cancelDeployWatcher(acc.ID)
 		go func() {
-			if key := s.Engine.FetchRemoteAPIKeySafely(context.Background(), acc); key != "" {
-				_ = s.Vault.SaveLLMAPIKey(acc.ID, key)
-			}
 			s.SyncAllEnabledClients(acc.ID, true)
-			s.SendNotification("大模型代理已就绪", fmt.Sprintf("%s 的 %s 已上线，可直接同步工具或拉起终端", acc.DisplayName, rt.ModelAlias), true)
+			current := s.StateFor(acc.ID)
+			if current.PublicURL != rt.PublicURL || current.ActiveEndpoint != expectedEndpoint {
+				return
+			}
+			body := fmt.Sprintf("%s 的 %s 已上线。", acc.DisplayName, rt.ModelAlias)
+			if acc.AutoSyncCCSwitch {
+				switch {
+				case current.CCSwitchSynced:
+					body = "已同步到 CC Switch。点「启用 CC Switch」即可切换。"
+				case !s.ViewState().ClientDetection.CCSwitchInstalled:
+					body = "请先打开一次 CC Switch，再点「启用 CC Switch」。"
+				default:
+					body = "CC Switch 同步失败。点「启用 CC Switch」重试。"
+				}
+			}
+			s.SendNotification("模型已就绪", body, true)
 		}()
 	}
 }
@@ -976,7 +1025,7 @@ func (s *Service) pollRunningLLMSlots() {
 		if !rt.EffectiveSessionEnableLLM(acc) {
 			continue
 		}
-		if !rt.Phase.IsRunning() || rt.PublicURL == "" || rt.LLMURLBoundEndpoint != rt.ActiveEndpoint {
+		if !rt.Phase.IsRunning() || rt.PublicURL == "" || rt.LLMURLBoundEndpoint != rt.ActiveEndpoint || rt.LLMKeyURL != rt.PublicURL {
 			continue
 		}
 		apiKey, _ := s.Vault.LoadLLMAPIKey(acc.ID)
@@ -1027,7 +1076,34 @@ func (s *Service) StopAccountSession(accountID, specificSession, reason string) 
 	_ = s.stopAccountSessionVerified(accountID, specificSession, reason)
 }
 
+func (s *Service) stopIdentityIssue(acc core.AccountProfile, runningTarget *core.ColabSessionItem) string {
+	email := strings.TrimSpace(acc.Email)
+	if acc.AuthMode == core.AuthIsolatedVaultADC || email == "" {
+		return ""
+	}
+	if who, ok := s.Engine.Whoami(context.Background(), acc); ok {
+		if strings.EqualFold(strings.TrimSpace(who.Email), email) {
+			return ""
+		}
+		return "本机默认账号与开机账号不符"
+	}
+	if runningTarget != nil && runningTarget.Endpoint != "" {
+		if sessions, err := s.Engine.FetchSessions(context.Background(), acc); err == nil {
+			for _, sess := range sessions {
+				if !sess.IsOrphan && sess.Name == runningTarget.Name && sess.Endpoint == runningTarget.Endpoint {
+					return ""
+				}
+			}
+		}
+	}
+	return "暂时无法核对本机默认账号"
+}
+
 func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason string) bool {
+	return s.stopSessionWithFeedback(accountID, specificSession, reason, s.ShowProblem)
+}
+
+func (s *Service) stopSessionWithFeedback(accountID, specificSession, reason string, reportFailure func(string, string)) bool {
 	s.mu.Lock()
 	idx := s.findAccountIndexLocked(accountID)
 	if idx < 0 {
@@ -1067,7 +1143,9 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 	}
 	shouldFlushVideo := prevPhase.IsRunning() && acc.UseGoogleDrive &&
 		(prevRT.SessionIsVideoComfy || (!acc.EnableLLMModule && acc.DeployRecipe.IsVideoComfy()))
+	var beforeStop *core.HistoryRecord
 	if targetSession == acc.SessionName {
+		beforeStop = buildInFlightRecordLocked(acc, prevRT, time.Now())
 		rt := prevRT
 		rt.Phase = core.InstancePhase{Kind: core.PhaseStopping, Detail: "停止计费实例…"}
 		s.Runtime[accountID] = rt
@@ -1080,6 +1158,47 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 	}()
 	s.notifyUI()
 
+	failStop := func(title, raw string) bool {
+		s.mu.Lock()
+		rt, exists := s.Runtime[accountID]
+		if !exists || !sameSession(rt, prevRT) {
+			s.mu.Unlock()
+			return false
+		}
+		if targetSession == acc.SessionName && rt.Phase.Kind == core.PhaseStopping {
+			if prevPhase.IsRunning() {
+				rt.Phase = prevPhase
+			} else {
+				rt.Phase = core.InstancePhase{Kind: core.PhaseError, Detail: title}
+			}
+		}
+		rt.LastErrorTitle = title
+		rt.LastError = "原算力实例可能仍在扣点。请用开机账号打开 Colab 网页检查。"
+		rt.LastErrorAction = "open_colab_web"
+		rt.LastErrorRaw = raw
+		s.Runtime[accountID] = rt
+		s.mu.Unlock()
+		msg := fmt.Sprintf("%s %s。%s", acc.DisplayName, title, rt.LastError)
+		reportFailure(title, acc.DisplayName+" · "+rt.LastError)
+		s.SendNotification(title, msg, true)
+		return false
+	}
+	if beforeStop != nil && beforeStop.VideoResult != nil {
+		s.upsertInFlight(*beforeStop)
+	}
+	target := &core.ColabSessionItem{Name: targetSession, Endpoint: targetEndpoint}
+	canStop := func() bool {
+		if issue := s.stopIdentityIssue(acc, target); issue != "" {
+			return failStop(issue+"，未执行关机", "")
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		rt, exists := s.Runtime[accountID]
+		return exists && sameSession(rt, prevRT)
+	}
+	if !canStop() {
+		return false
+	}
 	flushFailed := false
 	if targetSession == acc.SessionName {
 		s.cancelDeployFlow(accountID)
@@ -1090,6 +1209,9 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 				flushFailed = true
 			}
 			cancelFlush()
+			if !canStop() {
+				return false
+			}
 		}
 		s.StopSSHTunnel(accountID)
 	}
@@ -1097,78 +1219,115 @@ func (s *Service) stopAccountSessionVerified(accountID, specificSession, reason 
 
 	// Independent authoritative server-side verification
 	usage, sessions, verifyErr := s.Engine.FetchUsageAndSessions(context.Background(), acc)
+	if verifyErr == nil {
+		if issue := s.stopIdentityIssue(acc, nil); issue != "" {
+			return failStop(issue+"，未能确认关机", "")
+		}
+	}
+	inFlight := s.inFlightForAccount(accountID)
+	if targetEndpoint == "" && inFlight != nil && inFlight.SessionName == targetSession {
+		targetEndpoint = inFlight.Endpoint
+	}
+	stillAlive, stillOrphan := false, false
+	for _, sess := range sessions {
+		if sess.Name == targetSession || (targetEndpoint != "" && strings.TrimSpace(sess.Endpoint) == targetEndpoint) {
+			stillAlive, stillOrphan = true, sess.IsOrphan
+			break
+		}
+	}
+	if verifyErr == nil && targetEndpoint == "" && !stillAlive && len(sessions) > 0 {
+		verifyErr = fmt.Errorf("缺少原实例标识，无法排除仍在运行的会话")
+	}
 	if verifyErr != nil {
-		s.mu.Lock()
-		rt := s.Runtime[accountID]
-		if targetSession == acc.SessionName && rt.Phase.Kind == core.PhaseStopping {
-			if prevPhase.IsRunning() {
-				rt.Phase = prevPhase
-			} else {
-				rt.Phase = core.InstancePhase{Kind: core.PhaseError, Detail: "停机后核验失败"}
-			}
-		}
-		rt.LastError = verifyErr.Error()
-		s.Runtime[accountID] = rt
-		s.mu.Unlock()
-		s.notifyUI()
-		extra := ""
+		raw := verifyErr.Error()
 		if stopRes.ExitCode != 0 {
-			extra = fmt.Sprintf("（停机命令返回码 %d）", stopRes.ExitCode)
+			raw = fmt.Sprintf("stop exit %d · %s", stopRes.ExitCode, raw)
 		}
-		msg := fmt.Sprintf("警告：%s 会话 %s 停机后未能从服务端核验%s，请前往 Colab 网页确认！", acc.DisplayName, targetSession, extra)
-		s.ShowToast(msg)
-		s.SendNotification("停机未能核验", msg, true)
+		return failStop("未能确认关机", raw)
+	}
+	s.mu.Lock()
+	if rt, exists := s.Runtime[accountID]; !exists || !sameSession(rt, prevRT) {
+		s.mu.Unlock()
 		return false
 	}
 
 	shutdownHint := core.ShutdownReason("")
-	if targetSession == acc.SessionName {
+	if targetSession == acc.SessionName && !stillAlive && targetEndpoint != "" {
 		shutdownHint = mapShutdownReason(reason)
 	}
-	inFlight := s.inFlightForAccount(accountID)
-	s.mu.Lock()
 	ep, isRunning, closedRec, nextInFlight := s.applyServerSnapshotLocked(accountID, acc, usage, sessions, inFlight, time.Now(), true, shutdownHint)
+	if shutdownHint != "" && closedRec != nil && closedRec.Endpoint == targetEndpoint && closedRec.SessionName == targetSession {
+		closedRec.ShutdownReason = shutdownHint
+		if closedRec.VideoResult != nil {
+			closedRec.VideoResult.StopVerified = true
+		}
+	}
+	if stillAlive && !stillOrphan {
+		current := s.Runtime[accountID]
+		current.LastErrorTitle = "还不能确认是否已关机"
+		current.LastError = "云端仍有同名会话或原算力实例，可能继续计费。请打开 Colab 网页检查。"
+		current.LastErrorAction = "open_colab_web"
+		s.Runtime[accountID] = current
+	}
 	s.mu.Unlock()
 	s.commitSnapshotHistory(acc, closedRec, nextInFlight, true)
 	if isRunning {
 		go s.fetchAndApplyTelemetry(acc, ep)
 	}
 
-	stillAlive := false
-	stillOrphan := false
-	for _, sess := range sessions {
-		if !sess.IsOrphan && sess.Name == targetSession {
-			stillAlive = true
-			break
-		}
-		if targetEndpoint != "" && strings.TrimSpace(sess.Endpoint) == targetEndpoint {
-			stillAlive = true
-			stillOrphan = sess.IsOrphan
-			break
-		}
-	}
 	flushWarnSuffix := ""
 	if flushFailed {
-		flushWarnSuffix = "（注意：关机前工作流最终同步未完成，请核对 Drive）"
+		flushWarnSuffix = "\n工作流未完成最后一次同步，请在 Drive 核对。"
 		s.SendNotification("工作流最终同步未完成", fmt.Sprintf("%s 已继续执行关机止损，但关机前最后一次工作流同步到 Drive 失败，请核对最新工作流是否已保存。", acc.DisplayName), true)
 	}
 	if stillAlive {
-		msg := fmt.Sprintf("警告：%s 会话 %s 仍出现在服务端，请前往 Colab 网页确认停机！", acc.DisplayName, targetSession)
+		msg := fmt.Sprintf("%s 的会话 %s 可能仍在扣点。请到 Colab 网页核对并手动断开。", acc.DisplayName, targetSession)
 		if stillOrphan {
-			msg = fmt.Sprintf("警告：%s 的原云端机器仍在计费运行（已被 Colab 转为网页托管），请立即前往 Colab 网页手动断开！", acc.DisplayName)
+			msg = fmt.Sprintf("%s 的算力实例已转到 Colab 网页，仍在扣点。请到网页手动断开。", acc.DisplayName)
 		}
-		s.ShowToast(msg + flushWarnSuffix)
+		reportFailure("未能确认关机", msg+flushWarnSuffix)
 		s.SendNotification("停机核验异常", msg, true)
 		return false
+	} else if flushFailed {
+		s.ShowProblem("工作流最终同步未完成", fmt.Sprintf("%s 已确认关机。请在 Google Drive 中核对最新工作流是否已保存。", targetSession))
 	} else if reason != "" {
-		s.ShowToast(fmt.Sprintf("%s：%s 已确认关机止损%s", reason, targetSession, flushWarnSuffix))
+		s.ShowToast(fmt.Sprintf("%s：%s 已确认关机止损", reason, targetSession))
 	} else {
-		s.ShowToast(fmt.Sprintf("%s 已确认关机止损%s", targetSession, flushWarnSuffix))
+		s.ShowToast(fmt.Sprintf("%s 已确认关机止损", targetSession))
 	}
 	return true
 }
 
+// Collect the result of one user action before presenting it. In particular,
+// "stop and quit" must explain both the failed stop and why the app stayed open.
+type stopFailures []Problem
+
+func (failures *stopFailures) add(title, message string) {
+	*failures = append(*failures, Problem{Title: title, Message: message})
+}
+
+func (s *Service) reportStopFailures(failures stopFailures, consequence string) {
+	title := "未能确认关机"
+	lines := []string{consequence}
+	switch len(failures) {
+	case 0:
+		lines = append(lines, "算力实例可能仍在扣点，请在 Colab 网页核对。")
+	case 1:
+		title = failures[0].Title
+		lines = append(lines, failures[0].Message)
+	default:
+		for _, p := range failures {
+			lines = append(lines, p.Title+"。"+p.Message)
+		}
+	}
+	s.ShowProblem(title, strings.Join(lines, "\n"))
+}
+
 func (s *Service) StopAccountManagedSessions(accountID string) bool {
+	return s.stopAccountManagedSessions(accountID, "")
+}
+
+func (s *Service) stopAccountManagedSessions(accountID, consequence string) bool {
 	acc, ok := s.accountByID(accountID)
 	if !ok {
 		return true
@@ -1178,24 +1337,26 @@ func (s *Service) StopAccountManagedSessions(accountID string) bool {
 	s.mu.RUnlock()
 
 	if len(sessions) == 0 {
-		if acc.AuthMode != core.AuthIsolatedVaultADC && strings.TrimSpace(acc.Email) != "" {
-			if who, ok := s.Engine.Whoami(context.Background(), acc); ok && !strings.EqualFold(strings.TrimSpace(who.Email), strings.TrimSpace(acc.Email)) {
-				s.ShowToast(fmt.Sprintf("本机默认 colab CLI 当前已切换为 %s（非 %s），已中止自动停机防止误停其他账号", who.Email, acc.Email))
-				return false
-			}
-		}
 		sessions = append(sessions, acc.SessionName)
 	}
 	allStopped := true
+	var failures stopFailures
 	for _, name := range sessions {
-		if !s.stopAccountSessionVerified(accountID, name, "停止旧会话") {
+		if !s.stopSessionWithFeedback(accountID, name, "停止旧会话", failures.add) {
 			allStopped = false
 		}
+	}
+	if !allStopped {
+		s.reportStopFailures(failures, consequence)
 	}
 	return allStopped
 }
 
 func (s *Service) StopAllManagedSessions() bool {
+	return s.stopAllManagedSessions("")
+}
+
+func (s *Service) stopAllManagedSessions(consequence string) bool {
 	type target struct {
 		accID   string
 		session string
@@ -1211,27 +1372,29 @@ func (s *Service) StopAllManagedSessions() bool {
 
 	if len(targets) == 0 {
 		if orphans := s.TotalOrphanSessionCount(); orphans > 0 {
-			s.ShowToast(fmt.Sprintf("还有 %d 台在 Colab 网页开的机器无法直接关闭，请去 Colab 网页手动断开", orphans))
+			s.ShowProblem("需要在网页上关机", fmt.Sprintf("还有 %d 台算力实例在 Colab 网页运行，可能继续扣点。请在网页上手动断开。", orphans))
 		}
 		return true
 	}
 	allVerified := true
+	var failures stopFailures
 	for _, t := range targets {
-		if !s.stopAccountSessionVerified(t.accID, t.session, "全部关机止损") {
+		if !s.stopSessionWithFeedback(t.accID, t.session, "全部关机止损", failures.add) {
 			allVerified = false
 		}
 	}
 	stillManaged := s.TotalManagedRunningSessionCount()
 	orphans := s.TotalOrphanSessionCount()
-	if stillManaged > 0 || orphans > 0 {
-		var parts []string
-		if stillManaged > 0 {
-			parts = append(parts, fmt.Sprintf("%d 台机器未能确认关机", stillManaged))
-		}
-		if orphans > 0 {
-			parts = append(parts, fmt.Sprintf("%d 台 Colab 网页开的机器需去网页关闭", orphans))
-		}
-		s.ShowToast("关机提示：" + strings.Join(parts, "，"))
+	if stillManaged > len(failures) {
+		failures.add("仍有算力实例需要核对", fmt.Sprintf("还有 %d 台算力实例可能在扣点，请在 Colab 网页核对。", stillManaged))
+	}
+	if orphans > 0 {
+		failures.add("需要在网页上关机", fmt.Sprintf("还有 %d 台算力实例在 Colab 网页运行，可能继续扣点。请在网页上手动断开。", orphans))
+	}
+	if !allVerified || stillManaged > 0 {
+		s.reportStopFailures(failures, consequence)
+	} else if orphans > 0 {
+		s.reportStopFailures(failures, "")
 	} else {
 		s.ShowToast(fmt.Sprintf("已关闭全部 %d 台云端机器", len(targets)))
 	}
@@ -1259,7 +1422,7 @@ func (s *Service) ResetIdleTimer(accountID string) {
 		s.Runtime[accountID] = rt
 	}
 	s.mu.Unlock()
-	s.ShowToast("已续命，空闲计时器清零")
+	s.ShowToast("已重新计算空闲时间")
 }
 
 func (s *Service) handleOneSecondTick(now time.Time) {
@@ -1270,7 +1433,6 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 		id, name, endpoint string
 		videos             int
 		rate               float64
-		driveDisabled      bool
 		graceMinutes       int
 		hasDownloadable    bool
 	}
@@ -1326,12 +1488,9 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 					if !rt.WatchdogDeferredForTempOutputs {
 						rt.WatchdogDeferredForTempOutputs = true
 						rt.TempGuardGraceUntil = now.Add(grace)
-						vidCount := effectiveTempVideoCount(*acc, rt)
-						if vidCount == 0 && rt.TempOutputVideos >= 0 {
-							vidCount = rt.RenderedVideoCount
-						}
+						vidCount := rt.TemporaryVideoCount(*acc)
 						hasDL := len(rt.SessionOutputs) > 0 || rt.TempOutputVideos != 0
-						toTempGuard = append(toTempGuard, tempGuardItem{acc.ID, acc.DisplayName, rt.ActiveEndpoint, vidCount, rt.CURatePerHour, !acc.UseGoogleDrive, graceMins, hasDL})
+						toTempGuard = append(toTempGuard, tempGuardItem{acc.ID, acc.DisplayName, rt.ActiveEndpoint, vidCount, rt.CURatePerHour, graceMins, hasDL})
 					} else if !rt.TempGuardGraceUntil.IsZero() && !now.Before(rt.TempGuardGraceUntil) {
 						if rt.DownloadingOutput {
 							// Keep the machine alive while user is actively downloading the temporary video.
@@ -1352,36 +1511,33 @@ func (s *Service) handleOneSecondTick(now time.Time) {
 	s.mu.Unlock()
 
 	for _, w := range toWarn {
-		s.SendNotification("即将空闲关机", fmt.Sprintf("%s 将在约 %d 分钟后自动关机止损，可在主控台点击「续命」", w.name, w.rem), true)
+		s.SendNotification("即将自动关机", fmt.Sprintf("%s 将在约 %d 分钟后关机。要继续使用，请在主页点「重新计时」。", w.name, w.rem), true)
 	}
 	for _, tg := range toTempGuard {
-		cause := "未挂载 Google Drive"
-		if tg.driveDisabled {
-			cause = "当前已关闭自动存网盘"
-		}
-		vidDesc := fmt.Sprintf("%d 条视频", tg.videos)
+		vidDesc := fmt.Sprintf("临时盘有 %d 条成片", tg.videos)
 		if tg.videos <= 0 {
-			vidDesc = "未确认数量的临时视频"
+			vidDesc = "临时盘成片数量未确认"
 		}
-		msg := fmt.Sprintf(
-			"检测到 %s 的云电脑临时盘（%s）还有 %s，关机后会永久清空。\n当前机器仍在计费（约 %.2f CU/h），已为你宽限 %d 分钟。请尽快下回本机，超时无人处理将自动关机止损。",
-			tg.name, cause, vidDesc, tg.rate, tg.graceMinutes,
-		)
-		s.SendNotification("暂缓自动关机：临时盘有未保存视频", msg, true)
-		primaryLbl := "一键下回本机（重置计时）"
+		usage := "仍可能扣点"
+		if tg.rate > 0 {
+			usage = fmt.Sprintf("账号用量约 %.2f CU/h", tg.rate)
+		}
+		primaryLbl := "全部下载"
 		if !tg.hasDownloadable {
-			primaryLbl = "打开画布保存（重置计时）"
+			primaryLbl = "打开画布保存"
 		}
+		msg := fmt.Sprintf("%s，关机会清空临时盘。\n%s · %s\n已宽限 %d 分钟。点「%s」会重新计时。", vidDesc, tg.name, usage, tg.graceMinutes, primaryLbl)
+		s.SendNotification("自动关机已延后", msg, true)
 		s.PresentActionPrompt(&core.UserActionPrompt{
 			ID:                  uuid.New().String(),
 			Kind:                core.PromptTempOutputGuard,
 			AccountID:           tg.id,
 			ExpectedEndpoint:    tg.endpoint,
-			Title:               fmt.Sprintf("已宽限 %d 分钟：临时盘有未保存视频", tg.graceMinutes),
+			Title:               "自动关机已延后",
 			Message:             msg,
 			PrimaryLabel:        primaryLbl,
-			SecondaryLabel:      "放弃视频，立刻关机",
-			CancelLabel:         fmt.Sprintf("稍后处理（%d 分钟后关机）", tg.graceMinutes),
+			SecondaryLabel:      "直接关机",
+			CancelLabel:         "稍后处理",
 			HasDownloadableTemp: tg.hasDownloadable,
 		})
 	}
@@ -1533,7 +1689,7 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		if driveCh != nil {
 			signalDriveAuth(driveCh, action == "primary")
 		} else if action == "secondary" {
-			s.ShowToast("已切换为纯云端运行，本次不再等待 Google Drive 授权")
+			s.ShowToast("本次将跳过 Drive，继续启动。")
 		}
 	case core.PromptComfyHelp:
 		if promptCopy.AccountID == "" {
@@ -1559,13 +1715,13 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		switch action {
 		case "primary":
 			if stale {
-				s.ShowToast("云端机器已切换或已关机，已取消本次过期停机确认")
+				s.ShowProblem("未执行这次关机", "云端机器已切换或已关机，已取消本次过期停机确认。请先核对当前算力实例。")
 				return
 			}
 			go s.StopAccountSession(promptCopy.AccountID, promptCopy.SessionName, "")
 		case "secondary":
 			if stale {
-				s.ShowToast("云端机器已停机或已切换，无法执行过期保存操作")
+				s.ShowProblem("未能保存成片", "算力实例已停机或已切换。请先在记录中核对成片位置。")
 				return
 			}
 			s.triggerTempSave(promptCopy.AccountID, promptCopy.HasDownloadableTemp)
@@ -1582,8 +1738,7 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		case "primary":
 			go func(accID string) {
 				s.CancelQueue(accID)
-				if !s.StopAccountManagedSessions(accID) {
-					s.ShowToast("未能确认该账号云端机器已完全停机，为防计费失控已保留账号配置，请先在 Colab 网页确认")
+				if !s.stopAccountManagedSessions(accID, "已保留账号配置。") {
 					return
 				}
 				s.RemoveAccount(accID)
@@ -1595,8 +1750,7 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		switch action {
 		case "primary":
 			go func() {
-				if !s.StopAllManagedSessions() {
-					s.ShowToast("仍有云端机器未能确认停机，已暂缓退出以保持监控")
+				if !s.stopAllManagedSessions("已暂缓退出，应用会继续监控。") {
 					return
 				}
 				if quitFn != nil {
@@ -1611,7 +1765,7 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 	case core.PromptTempOutputGuard:
 		if promptCopy.AccountID != "" && (action == "primary" || action == "secondary") {
 			if isEndpointStale(curRT, promptCopy.ExpectedEndpoint) {
-				s.ShowToast("原云端机器已停机或已切换，已忽略过期护片操作")
+				s.ShowProblem("未执行这次成片保护操作", "原算力实例已停机或已切换。请到记录中查看成片位置。")
 				return
 			}
 			switch action {
@@ -1628,13 +1782,13 @@ func (s *Service) ResolveActionPromptByID(promptID, action string) {
 		}
 		switch action {
 		case "primary":
-			s.applyNextBootPresetOnly(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, true)
+			s.applyNextBootPresetInternal(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, promptCopy.TargetLLMPreset, promptCopy.TargetAutoCCSwitch, true)
 		case "secondary":
 			if isEndpointStale(curRT, promptCopy.ExpectedEndpoint) {
-				s.ShowToast("云端机器已停机或已切换，已取消过期原地重装")
+				s.ShowProblem("已取消原地重装", "算力实例已停机或已切换。请先核对当前实例，再决定是否重新部署。")
 				return
 			}
-			go s.redeploySwitchedMode(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, promptCopy.ExpectedEndpoint)
+			go s.redeploySwitchedMode(promptCopy.AccountID, promptCopy.TargetRecipe, promptCopy.TargetH3Variant, promptCopy.TargetLLMPreset, promptCopy.TargetAutoCCSwitch, promptCopy.ExpectedEndpoint)
 		}
 	case core.PromptWebStopGuide:
 		if action == "primary" && promptCopy.AccountID != "" {
@@ -1663,15 +1817,16 @@ func sessionStopRiskSummary(acc core.AccountProfile, rt core.AccountRuntimeState
 	if rt.QueuePending > 0 {
 		parts = append(parts, fmt.Sprintf("%d 条排队等待", rt.QueuePending))
 	}
-	if tempCnt := effectiveTempVideoCount(acc, rt); tempCnt > 0 {
-		parts = append(parts, fmt.Sprintf("%d 条视频仅存在云电脑上（关机后永久清空）", tempCnt))
-	} else if rt.TempOutputScanKnown && rt.TempOutputVideos < 0 {
-		parts = append(parts, "云电脑临时盘存在未确认成片（关机后永久清空）")
+	tempCnt := rt.TemporaryVideoCount(acc)
+	if tempCnt > 0 {
+		parts = append(parts, fmt.Sprintf("临时盘有 %d 条成片，关机会清空临时盘", tempCnt))
+	} else if tempCnt < 0 {
+		parts = append(parts, "临时盘成片数量未确认，关机会清空临时盘")
 	}
 	if len(parts) == 0 {
 		return "", false, false
 	}
-	return "⚠ " + strings.Join(parts, "，") + "。", true, len(rt.SessionOutputs) > 0
+	return strings.Join(parts, "，") + "。", true, tempCnt != 0
 }
 
 func (s *Service) aggregateManagedStopRisks() string {
@@ -1685,9 +1840,9 @@ func (s *Service) aggregateManagedStopRisks() string {
 		}
 		totalRun += rt.QueueRunning
 		totalPend += rt.QueuePending
-		if cnt := effectiveTempVideoCount(acc, rt); cnt > 0 {
+		if cnt := rt.TemporaryVideoCount(acc); cnt > 0 {
 			totalTemp += cnt
-		} else if rt.TempOutputScanKnown && rt.TempOutputVideos < 0 {
+		} else if cnt < 0 {
 			unknownTemp = true
 		}
 	}
@@ -1699,9 +1854,10 @@ func (s *Service) aggregateManagedStopRisks() string {
 		parts = append(parts, fmt.Sprintf("%d 条排队中", totalPend))
 	}
 	if totalTemp > 0 {
-		parts = append(parts, fmt.Sprintf("%d 条视频仅存在云电脑临时盘（关机将清空）", totalTemp))
-	} else if unknownTemp {
-		parts = append(parts, "云电脑临时盘存在未确认视频（关机将清空）")
+		parts = append(parts, fmt.Sprintf("临时盘有 %d 条成片（关机会清空）", totalTemp))
+	}
+	if unknownTemp {
+		parts = append(parts, "部分临时盘的成片数量未确认（关机会清空）")
 	}
 	if len(parts) == 0 {
 		return ""
@@ -1720,7 +1876,11 @@ func (s *Service) RequestConfirmStopSession(accountID, specificSession string) {
 		if !rt.Phase.IsRunning() {
 			return
 		}
-		msg := fmt.Sprintf("账号「%s」本次已运行 %s（当前约 %.2f CU/h）。确认关机后会立即释放云端显卡并停止计费。", acc.DisplayName, core.FormatStopwatch(rt.SessionUptimeSec), rt.CURatePerHour)
+		msg := fmt.Sprintf("账号「%s」已运行 %s", acc.DisplayName, core.FormatStopwatch(rt.SessionUptimeSec))
+		if rt.CURatePerHour > 0 {
+			msg += fmt.Sprintf("，账号用量约 %.2f CU/h", rt.CURatePerHour)
+		}
+		msg += "。关机后会复查结果，确认前仍可能扣点。"
 		primaryLbl := "确认关机止损"
 		secondaryLbl := ""
 		riskLine, hasRisk, hasDownloadable := sessionStopRiskSummary(acc, rt)
@@ -1728,7 +1888,7 @@ func (s *Service) RequestConfirmStopSession(accountID, specificSession string) {
 			msg = riskLine + "\n\n" + msg
 			primaryLbl = "放弃并立刻关机"
 			if hasDownloadable {
-				secondaryLbl = "先下回本机"
+				secondaryLbl = "先下载到本机"
 			} else if !rt.EffectiveSessionEnableLLM(acc) {
 				secondaryLbl = "先打开画布保存"
 			}
@@ -1785,7 +1945,7 @@ func (s *Service) RequestWebStopGuide(accountID string, sess core.ColabSessionIt
 		machineInfo = fmt.Sprintf("%s（%s）", spec, rh)
 	}
 	msg := fmt.Sprintf(
-		"当前机器：%s · 账号：%s\n这台机器不是由当前软件启动的，无法在这里直接关机，请按以下 3 步到 Colab 网页关闭：\n第 1 步：点击下方「打开 Colab 网页」，先核对页面右上角登录的是上方账号，再打开任意一个笔记本。\n第 2 步：点击顶部菜单「代码执行程序 → 管理会话」（英文界面为 Runtime → Manage sessions）。\n第 3 步：在列表中核对笔记本名称与显卡型号（%s），确认无误后点击右侧「终止 / TERMINATE」即可停止扣点。",
+		"实例：%s · 账号：%s\n该实例是在网页端启动的，需去 Colab 网页手动关闭：\n第 1 步：点下方「打开 Colab 网页」，核对页面右上角登录的是上方账号并打开任意笔记本。\n第 2 步：点顶部菜单「代码执行程序 → 管理会话」（Runtime → Manage sessions）。\n第 3 步：核对笔记本名称与显卡型号（%s），点右侧「终止 / TERMINATE」停止扣费。",
 		machineInfo,
 		driveAuthAccountLabel(acc),
 		hw,
@@ -1805,7 +1965,7 @@ func (s *Service) RequestConfirmStopAll() {
 	n := s.TotalManagedRunningSessionCount()
 	if n == 0 {
 		if orphans := s.TotalOrphanSessionCount(); orphans > 0 {
-			s.ShowToast(fmt.Sprintf("还有 %d 台在 Colab 网页开的机器无法直接关闭，请去 Colab 网页手动断开", orphans))
+			s.ShowProblem("需要在网页上关机", fmt.Sprintf("还有 %d 台算力实例在 Colab 网页运行，可能继续扣点。请在网页上手动断开。", orphans))
 		}
 		return
 	}
@@ -1838,7 +1998,7 @@ func (s *Service) RequestConfirmRemoveAccount(accountID string) {
 
 	_, hasPendingProvisionDisk := s.getPendingProvision(accountID)
 	if inFlightOrActive || hasPendingProvisionDisk {
-		s.ShowToast(fmt.Sprintf("账号「%s」仍有在途或待核实的开机申请，请先核对云端是否已开机后再移除，以免丢失凭据无法关机", acc.DisplayName))
+		s.ShowProblem("暂时无法移除账号", fmt.Sprintf("账号「%s」还有开机申请待核实。请先在 Colab 网页核对运行状态，关机后再移除。", acc.DisplayName))
 		return
 	}
 	if managedCount == 0 && !rt.Phase.IsQueuing() && !rt.Phase.IsBusy() && !hasPendingInFlight {

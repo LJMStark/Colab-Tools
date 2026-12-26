@@ -30,6 +30,9 @@ func historyKPICard(c *ui.Context, pal Palette, dot ui.Color, title string, valu
 
 func historyStatusBadge(pal Palette, rec core.HistoryRecord) (string, *ui.Color) {
 	if rec.Kind == core.HistoryKindSession {
+		if rec.VideoResult != nil && !rec.VideoResult.StopVerified {
+			return "停机未核实", &pal.Amber
+		}
 		label := rec.ShutdownReason.DisplayName()
 		if label == "" {
 			label = "已结束"
@@ -214,7 +217,7 @@ func (m *MainUI) renderHistoryPage(c *ui.Context, pal Palette) {
 				go func() {
 					outPath, err := m.Svc.ExportHistoryCSV(f)
 					if err != nil {
-						m.Svc.ShowToast("导出记录失败：" + err.Error())
+						m.Svc.ShowProblemWithDetail("记录未能导出", "原有记录仍在。请检查下载目录的可用空间和写入权限，再点「导出 CSV」。", err.Error())
 						return
 					}
 					if outPath != "" {
@@ -329,6 +332,10 @@ func (m *MainUI) renderHistoryRow(c *ui.Context, pal Palette, rec core.HistoryRe
 				ui.Text(c, sub).FontSize(11.5).FontFeatures("tnum").TextColor(pal.TextMuted).MaxLines(1).Ellipsis("…")
 			})
 		})
+
+		if rec.VideoResult != nil && !rec.InFlight {
+			SmallActionButton(c, pal, "查看成片", nil, false, func() { m.videoRecord = &rec })
+		}
 
 		// 中列：运行时长 或 抢卡轮次耗时
 		if rec.Kind == core.HistoryKindSession {
